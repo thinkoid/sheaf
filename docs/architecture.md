@@ -19,11 +19,11 @@ The architecture rests on four coordinated pillars:
    whenever macros perturb state), ABI-faithful trait/container fast-paths, and
    per-TU isolated preprocessing paired with a content-addressed ODR
    instantiation cache.
-3. **Itanium-native SSA IR (`sheaf::ir`)**: a flat value-typed SSA IR with
+3. **Itanium-native SSA IR (`xf::ir`)**: a flat value-typed SSA IR with
    real function addresses, indirect calls, `Invoke`/`LandingPad`/`Resume`
    exception handling, explicit ELF linkage/COMDAT metadata, target psABI call
    signatures, real variadics, and first-class C++11 atomics.
-4. **Oracle-guided dual backend**: Stage 1 pipes `sheaf::ir` into a thin LLVM
+4. **Oracle-guided dual backend**: Stage 1 pipes `xf::ir` into a thin LLVM
    IR emitter for early ELF/DWARF/LSDA bring-up, peak release optimization, and
    differential verification; Stage 2 implements a parallel per-function SSA
    optimizer, linear-scan register allocator, and direct ELF emitter behind the
@@ -37,7 +37,9 @@ The architecture rests on four coordinated pillars:
 
 - **Languages accepted**: ISO C11/C23 and ISO C++20/C++23 (with GNU/Clang
   compiler builtins required to consume unmodified host system headers).
-- **Implementation language**: ISO C++23, built with Meson and Ninja.
+- **Implementation language**: ISO C++23, built with Meson and Ninja. Root
+  C++ namespace is `xf` (reads as *sheaf*; avoids collision with `<elf.h>`
+  `SHF_*` section flags), with `XF_` macro prefix.
 - **Target platforms**: Linux LP64 ELF on AArch64 (AAPCS64) and x86-64
   (System V AMD64).
 - **ABI and ecosystem contract**:
@@ -68,10 +70,10 @@ The architecture rests on four coordinated pillars:
 ```mermaid
 flowchart LR
     Src["C/C++23 Source"] --> LexPP["Fast Lexer + Preprocessor"]
-    Img["sheaf-img Pre-tokenized Headers"] --> LexPP
+    Img["xf-img Pre-tokenized Headers"] --> LexPP
     LexPP --> ParseSema["Flat-Arena Parser + Demand Sema / Templates"]
     Cache["Cross-TU ODR Cache"] <--> ParseSema
-    ParseSema --> Lower["AST -> sheaf::ir Lowering + Release AstArena"]
+    ParseSema --> Lower["AST -> xf::ir Lowering + Release AstArena"]
     Lower --> Verify["IR::verify()"]
     Verify --> S1["Stage 1: Thin LLVM IR Emitter (Oracle / Release)"]
     Verify --> S2["Stage 2: Parallel SSA Opt + Linear-Scan Native ELF"]
@@ -108,7 +110,7 @@ from Phase 0.
   - Open-addressing hash table (`<= 0.5` load factor) packs a 32-bit hash tag
     into each 64-bit slot so negative probes reject without touching string
     memory.
-  - Supports a read-only `base` overlay mapped straight from `sheaf-img` binary
+  - Supports a read-only `base` overlay mapped straight from `xf-img` (`.xfi`) binary
     header images with zero copying and zero re-interning.
 
 ### 3.2 Compact tokens, raw lexer, and preprocessor
@@ -166,7 +168,7 @@ from Phase 0.
 - **Direct-mapped memos with differential self-checks**:
   - Small fixed-size pointer-hashed direct-mapped caches (`InstCache`,
     `ConceptCache`, `OverloadCache`) sit in front of full canonical tables.
-  - Building with `-Dsheaf_verify_memo=true` (`SHEAF_VERIFY_MEMO`) asserts that
+  - Building with `-Dverify_memo=true` (`XF_VERIFY_MEMO`) asserts that
     every cache hit matches a fresh uncached evaluation, making memo invalidation
     bugs immediately detectable during development.
 
@@ -179,7 +181,7 @@ header parsing plus concept/trait instantiation accounts for ~2.5x–3x of
 frontend CPU even on a single unity file. `sheaf` addresses this without
 forking the standard library ABI:
 
-1. **Compiler-owned pre-tokenized header image (`sheaf-img`)**:
+1. **Compiler-owned pre-tokenized header image (`xf-img`, `.xfi`)**:
    - Pre-tokenizes host `libc++` / `libstdc++` headers into a columnar binary
      image keyed by `(stdlib_path, dialect, target_triple, abi_flags)`.
    - On `#include <...>`, if preprocessor state is clean (no conflicting user
@@ -203,9 +205,9 @@ forking the standard library ABI:
 
 ---
 
-## 5. Target-Neutral SSA IR (`sheaf::ir`) and Itanium/psABI Contract
+## 5. Target-Neutral SSA IR (`xf::ir`) and Itanium/psABI Contract
 
-`sheaf::ir` is designed from Phase 3 for standard ELF and Itanium C++ ABI
+`xf::ir` is designed from Phase 3 for standard ELF and Itanium C++ ABI
 interoperability so no closed-world representation ever has to be ripped out
 later.
 
@@ -218,7 +220,7 @@ later.
 - **Mandatory verifier (`IR::verify()`)**: validates CFG structure, terminator
   placement, SSA dominance, operand types, ABI signatures, and relocation
   integrity after lowering and after every optimization pass.
-- **Textual round-trip format**: human-readable `.sir` printer and parser so
+- **Textual round-trip format**: human-readable `.xir` printer and parser so
   backend passes, ABI lowering, and codegen bugs can be tested and reduced
   independently of the C++ frontend.
 
@@ -254,7 +256,7 @@ later.
 
 ### 6.1 Stage 1: Thin LLVM IR Emitter (`--backend=llvm`)
 
-Stage 1 translates verified `sheaf::ir` directly to LLVM IR (`.ll` / bitcode /
+Stage 1 translates verified `xf::ir` directly to LLVM IR (`.ll` / bitcode /
 LLVM C-API) and invokes LLVM's optimization and object-emission pipeline.
 
 - **Role during bring-up**: eliminates ELF, DWARF, `.eh_frame`/LSDA, and
@@ -262,13 +264,13 @@ LLVM C-API) and invokes LLVM's optimization and object-emission pipeline.
   Itanium C++ ABI, exceptions, templates, C++23, and host `libc++`).
 - **Permanent role**: remains available as the peak-optimization release tier
   (`-O3`) and as the **bit-for-bit behavioral oracle** for Stage 2. Because
-  Stage 1 and Stage 2 consume the exact same verified `sheaf::ir`, any
+  Stage 1 and Stage 2 consume the exact same verified `xf::ir`, any
   behavioral mismatch between `--backend=llvm` and `--backend=native` isolates
   a backend defect immediately.
 
 ### 6.2 Stage 2: Native Parallel SSA + Linear-Scan Backend (`--backend=native`)
 
-Once `sheaf::ir` passes full C++23 and `slang` under Stage 1, Stage 2 replaces
+Once `xf::ir` passes full C++23 and `slang` under Stage 1, Stage 2 replaces
 LLVM on the critical compile-time path:
 
 - **Per-function parallel SSA pipeline**: `mem2reg`/SROA, CFG simplification,
@@ -287,7 +289,7 @@ LLVM on the critical compile-time path:
 Every phase is gated by automated differential verification before moving on:
 
 1. **Internal self-checks**: `static_assert` size/layout budgets, `IR::verify()`
-   on every IR output, `SHEAF_VERIFY_MEMO` cache-consistency checks, and
+   on every IR output, `XF_VERIFY_MEMO` cache-consistency checks, and
    ASan/UBSan test builds.
 2. **Differential ABI and language probes**: randomized and targeted C/C++23
    programs compiled with both `sheaf` and Clang/GCC (and cross-linked

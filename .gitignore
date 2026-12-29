@@ -5,7 +5,8 @@
 *.ll
 *.bc
 *.s
-*.simg
+*.xfi
+*.xir
 compile_commands.json
 .cache/
 notes.txt

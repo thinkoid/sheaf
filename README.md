@@ -15,11 +15,11 @@ linkers (`mold`, `lld`, `ld`).
   bracket-linked tokens, demand-driven parsing and instantiation, RAII undo-log
   rollback, pre-tokenized stdlib header images, and cross-TU ODR instantiation
   sharing.
-- **Middle-end**: target-neutral, value-typed SSA IR (`sheaf::ir`) designed
+- **Middle-end**: target-neutral, value-typed SSA IR (`xf::ir`) designed
   from day one for Itanium C++ ABI, real function addresses, psABI signatures,
   variadics, exception handling, and C++11 atomics.
 - **Tiered backend**:
-  - **Stage 1 (Oracle / Release tier)**: thin `sheaf::ir` → LLVM IR emitter
+  - **Stage 1 (Oracle / Release tier)**: thin `xf::ir` → LLVM IR emitter
     piped into the LLVM backend for early ELF/DWARF/LSDA bring-up, peak `-O2`/
     `-O3` release codegen, and bit-for-bit behavioral verification.
   - **Stage 2 (Native fast tier)**: parallel per-function SSA optimizer and

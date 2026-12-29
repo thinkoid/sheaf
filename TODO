@@ -22,21 +22,21 @@ Design rationale and invariants live in [docs/architecture.md](docs/architecture
 - [ ] Implement `<= 24 B` `Token` (`static_assert` layout) with pre-linked bracket distances (`()`, `{}`, `[]`) and `LazyBody` raw spans.
 - [ ] Implement fast-path raw lexer (direct-mapped identifier cache, parallel chunk lexing for large files, zero-copy bypass when no `#`/macros).
 - [ ] Implement ISO C23/C++23 preprocessor (`maybe_macro` fast bitmap, include-guard cache, context-keyed header replay, `#embed`, `_Pragma`, `__has_*`).
-- [ ] Implement binary token-image writer/reader (`sheaf-img`) for zero-copy pre-tokenized header overlays.
+- [ ] Implement binary token-image writer/reader (`xf-img`, `.xfi`) for zero-copy pre-tokenized header overlays.
 - **Exit gate:** `-E` output matches Clang on system C/C++23 headers and synthetic macro edge cases; raw lex throughput >= 500 MB/s single-thread.
 
 ### Phase 2 — Flat-Arena AST, Parser, and C Core Sema (`docs/architecture.md` §3.3, §3.4)
 - [ ] Implement cache-compact `Expr` (`<= 64 B`) and `Stmt` (`<= 56 B`) in a bulk-releasable `AstArena` with intrusive canonical `Type` chains.
-- [ ] Implement recursive-descent C11/C23 parser with O(1) bracket skip, tentative parse rollback via `UndoLog`, and `SHEAF_VERIFY_MEMO` check hook.
+- [ ] Implement recursive-descent C11/C23 parser with O(1) bracket skip, tentative parse rollback via `UndoLog`, and `XF_VERIFY_MEMO` check hook.
 - [ ] Implement C core semantic analysis (declarations, scopes, types, struct/union/bitfield layout, conversions, constant evaluation, diagnostics).
 - **Exit gate:** parses and type-checks system `<stdio.h>`/`<stdlib.h>` and C89/C11 corpus with 0 false rejects; AST memory <= 4x source size.
 
-### Phase 3 — `sheaf::ir`, psABI, and Stage 1 LLVM IR Oracle Backend (`docs/architecture.md` §5, §6.1)
-- [ ] Implement `sheaf::ir` (flat value-typed SSA, explicit `Phi`, `Alloca`, `FuncAddr`, indirect `Call`, `Invoke`/`LandingPad`/`Resume`, linkage/COMDAT, `AbiSig`, real variadics, C++11 atomics/fences).
+### Phase 3 — `xf::ir`, psABI, and Stage 1 LLVM IR Oracle Backend (`docs/architecture.md` §5, §6.1)
+- [ ] Implement `xf::ir` (flat value-typed SSA, explicit `Phi`, `Alloca`, `FuncAddr`, indirect `Call`, `Invoke`/`LandingPad`/`Resume`, linkage/COMDAT, `AbiSig`, real variadics, C++11 atomics/fences).
 - [ ] Implement `IR::verify()` (SSA dominance, operand types, CFG terminators, ABI signatures) and textual IR printer/parser for standalone backend tests.
-- [ ] Implement AST → `sheaf::ir` lowering for the full C core (control flow, bitfields, aggregate copies, variadics, static initializers, function relocs).
+- [ ] Implement AST → `xf::ir` lowering for the full C core (control flow, bitfields, aggregate copies, variadics, static initializers, function relocs).
 - [ ] Implement AAPCS64 and System V AMD64 `AbiSig` classification (`Direct`, `Coerce`/HFA, `ByVal`, `Indirect`, `SRet`, `va_list`).
-- [ ] Implement thin `sheaf::ir` → LLVM IR emitter (`.ll`/bitcode/C-API) and single-TU `-c` driver invoking `mold`/`lld`.
+- [ ] Implement thin `xf::ir` → LLVM IR emitter (`.ll`/bitcode/C-API) and single-TU `-c` driver invoking `mold`/`lld`.
 - **Exit gate:** compile and link C libraries (`libccittfax`, `libfaxtiff`, glibc `printf`/`qsort`/callback/struct-by-value ABI probes) with `mold`; 100% bit-identical differential pass against Clang on AArch64 and x86-64.
 
 ### Phase 4 — C++ Core, Itanium C++ ABI, and Exceptions (`docs/architecture.md` §3.4, §5)
@@ -49,13 +49,13 @@ Design rationale and invariants live in [docs/architecture.md](docs/architecture
 ### Phase 5 — Template Engine, C++23 Conformance, and Host Stdlib (`docs/architecture.md` §3.4, §4)
 - [ ] Implement demand-driven token-replay template engine (class/function/variable/alias templates, partial specialization, variadic packs, CTAD, SFINAE via `UndoLog`).
 - [ ] Implement `seq`-timestamped two-phase name lookup, ADL, C++20 concepts/constraints (`requires`, subsumption), `<=>`, and C++23 features (`deducing this`, `if consteval`, `static operator()`).
-- [ ] Implement direct-mapped instantiation/concept/overload caches guarded by `SHEAF_VERIFY_MEMO`.
+- [ ] Implement direct-mapped instantiation/concept/overload caches guarded by `XF_VERIFY_MEMO`.
 - [ ] Implement required GCC/Clang compiler type-trait and library builtins for unmodified host `libc++` and `libstdc++`.
-- [ ] Build pre-tokenized stdlib image generator (`sheaf-img`) + clean-preprocessor-state interception with automatic fallback to text parsing.
+- [ ] Build pre-tokenized stdlib image generator (`xf-img`) + clean-preprocessor-state interception with automatic fallback to text parsing.
 - **Exit gate:** compile `taks` (C++20/23) and `MikePopoloski/slang` (140 C++23 TUs) against host `libc++`, link with `libfmt.a` + `libCatch2.a` via `mold`, pass all 33,583 Catch2 assertions; beat Clang's deduplicated frontend CPU floor (`75.9 s` on `slang`) by >= 4x.
 
 ### Phase 6 — Stage 2 Native Parallel SSA + Linear-Scan Backend (`docs/architecture.md` §6.2)
-- [ ] Implement `sheaf::ir` SSA optimization pipeline (mem2reg/SROA, simplify-CFG, GVN/LVN, constant/copy prop, DCE/DSE, LICM, targeted inlining) running in parallel per function.
+- [ ] Implement `xf::ir` SSA optimization pipeline (mem2reg/SROA, simplify-CFG, GVN/LVN, constant/copy prop, DCE/DSE, LICM, targeted inlining) running in parallel per function.
 - [ ] Implement AArch64 and x86-64 instruction selection, liveness, linear-scan register allocator (splitting + coalescing), and ABI prologue/epilogue lowering.
 - [ ] Implement direct ELF `.o` relocatable object emitter (`.text`, `.data`, `.rodata`, COMDAT groups, relocations, `.eh_frame`/LSDA, DWARF line/info).
 - [ ] Wire `--backend=native` (default dev/fast `-O0`/`-O1`/`-O2`) alongside `--backend=llvm` (oracle and release `-O3`).

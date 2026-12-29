@@ -11,7 +11,7 @@ x86-64 / System V AMD64) with Itanium C++ ABI and host library interop.
   local workstation paths, or discussion meta. State design decisions as
   impersonal facts.
 - **Build system**: Meson and Ninja only (no CMake). Implementation language is
-  ISO C++23.
+  ISO C++23. Root namespace is `xf` (pronounced *sheaf*); macro prefix is `XF_`.
 - **Git hygiene**: default branch is `master`, fast-forward only. Stage by
   explicit path. Commit or push only on explicit instruction.
 
@@ -23,9 +23,9 @@ x86-64 / System V AMD64) with Itanium C++ ABI and host library interop.
   RAII `UndoLog` rollback with no `setjmp`/`longjmp`). Enforce size and layout
   budgets with `static_assert`.
 - Every memoization table and fast-path cache must support a differential
-  verification mode (`SHEAF_VERIFY_MEMO`) that cross-checks cached results
+  verification mode (`XF_VERIFY_MEMO`) that cross-checks cached results
   against uncached recomputation.
-- Every `sheaf::ir` producer and transformation pass must satisfy
+- Every `xf::ir` producer and transformation pass must satisfy
   `IR::verify()` (SSA dominance, types, terminators, ABI signatures).
 - Keep `TODO` structured, terse, and phase-gated; place extended design
   rationale in `docs/`.
