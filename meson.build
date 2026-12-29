@@ -45,11 +45,39 @@ xf_support_dep = declare_dependency(
     dependencies: [threads_dep],
 )
 
+xf_lex_sources = files(
+    'src/lex/token.cc',
+    'src/lex/lexer.cc',
+    'src/lex/token_image.cc',
+    'src/lex/pp.cc',
+)
+
+libxf_lex = static_library(
+    'xf_lex',
+    xf_lex_sources,
+    include_directories: xf_inc,
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+
+xf_lex_dep = declare_dependency(
+    link_with: libxf_lex,
+    include_directories: xf_inc,
+    dependencies: [xf_support_dep],
+)
+
 xf_exe = executable(
     'xf',
     files('src/driver/main.cc'),
     cpp_args: xf_cpp_args,
-    dependencies: [xf_support_dep],
+    dependencies: [xf_lex_dep],
+)
+
+xf_img_exe = executable(
+    'xf-img',
+    files('src/tools/xf_img.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_lex_dep],
 )
 
 subdir('tests')

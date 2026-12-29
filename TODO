@@ -19,11 +19,11 @@ Design rationale and invariants live in [docs/architecture.md](docs/architecture
 - **Exit gate (passed):** 6/6 tests clean under GCC 16 (`debugoptimized`, 0 warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1`); microbenchmarks pinned (`arena_64B` `2.90 ns/alloc` / `22.1 GB/s`, `slab_48B` `4.18 ns/pair`, `interner` `36.6 ns/insert`, `13.2 ns/find`, `12.0 ns/base-overlay`).
 
 ### Phase 1 — Lexer, Preprocessor, and Pre-Tokenized Header Seam (`docs/architecture.md` §3.2, §4)
-- [ ] Implement `<= 24 B` `Token` (`static_assert` layout) with pre-linked bracket distances (`()`, `{}`, `[]`) and `LazyBody` raw spans.
-- [ ] Implement fast-path raw lexer (direct-mapped identifier cache, parallel chunk lexing for large files, zero-copy bypass when no `#`/macros).
-- [ ] Implement ISO C23/C++23 preprocessor (`maybe_macro` fast bitmap, include-guard cache, context-keyed header replay, `#embed`, `_Pragma`, `__has_*`).
-- [ ] Implement binary token-image writer/reader (`xf-img`, `.xfi`) for zero-copy pre-tokenized header overlays.
-- **Exit gate:** `-E` output matches Clang on system C/C++23 headers and synthetic macro edge cases; raw lex throughput >= 500 MB/s single-thread.
+- [x] Implement `<= 24 B` `Token` (`static_assert` layout) with pre-linked bracket distances (`()`, `{}`, `[]`) and `LazyBody` raw spans.
+- [x] Implement fast-path raw lexer (direct-mapped identifier cache, parallel chunk lexing for large files, zero-copy bypass when no `#`/macros).
+- [x] Implement ISO C23/C++23 preprocessor (`maybe_macro` fast bitmap, include-guard cache, context-keyed header replay, `#embed`, `_Pragma`, `__has_*`).
+- [x] Implement binary token-image writer/reader (`xf-img`, `.xfi`) for zero-copy pre-tokenized header overlays.
+- **Exit gate (passed):** 10/10 tests clean under GCC 16 (`debugoptimized`, 0 warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1`); `xf -E -P` matches Clang token-for-token on C++23 macro torture suite and preprocesses system `<stdint.h>`/`<limits.h>`/`<stdio.h>` cleanly into `clang -fsyntax-only`; raw lex throughput `601–626 MB/s` (`172–179 Mtok/s`) single-thread warm (`243 MB/s` cold `mmap`).
 
 ### Phase 2 — Flat-Arena AST, Parser, and C Core Sema (`docs/architecture.md` §3.3, §3.4)
 - [ ] Implement cache-compact `Expr` (`<= 64 B`) and `Stmt` (`<= 56 B`) in a bulk-releasable `AstArena` with intrusive canonical `Type` chains.

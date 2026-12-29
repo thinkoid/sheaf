@@ -1,0 +1,182 @@
+#pragma once
+
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "xf/lex/token.hh"
+#include "xf/lex/token_image.hh"
+#include "xf/support/diag.hh"
+#include "xf/support/interner.hh"
+#include "xf/support/pod_vec.hh"
+#include "xf/support/small_vec.hh"
+#include "xf/support/source_map.hh"
+#include "xf/support/types.hh"
+
+namespace xf {
+
+struct pp_config_t {
+    bool                                               cpp_mode             = true;
+    bool                                               seed_host_predefines = true;
+    bool                                               link_brackets        = true;
+    std::vector<std::string>                           include_dirs;
+    std::vector<std::string>                           system_dirs;
+    std::vector<std::pair<std::string, std::string>>   defines;
+    std::vector<std::string>                           undefs;
+    const token_image_file_t*                          header_image         = nullptr;
+};
+
+struct macro_def_t {
+    sym_id_t             name         = sym_invalid;
+    bool                 is_func_like = false;
+    bool                 is_variadic  = false;
+    bool                 is_builtin   = false;
+    sym_id_t             va_param     = sym_invalid;
+    std::vector<sym_id_t> params;
+    std::vector<token_t> body;
+};
+
+class preprocessor_t {
+public:
+    preprocessor_t(source_map_t&  sm,
+                   interner_t&    interner,
+                   diag_engine_t& diag,
+                   pp_config_t    cfg = {});
+
+    void define_object(std::string_view name, std::string_view value);
+    void define_from_cli(std::string_view spec);
+    void undef(std::string_view name);
+    bool is_defined(sym_id_t sym) const noexcept;
+
+    std::vector<token_t> preprocess_file(file_id_t root_file);
+
+    u64 include_guard_skips() const noexcept { return m_guard_skips; }
+    u64 header_cache_hits() const noexcept { return m_cache_hits; }
+    u64 image_overlay_hits() const noexcept { return m_image_hits; }
+
+private:
+    struct cond_frame_t {
+        bool parent_active = true;
+        bool this_active   = true;
+        bool branch_taken  = false;
+        bool seen_else     = false;
+    };
+
+    struct cached_file_t {
+        file_id_t          file_id        = file_invalid;
+        pod_vec_t<token_t> tokens;
+        bool               has_directives = false;
+        sym_id_t           guard_sym      = sym_invalid;
+        bool               pragma_once    = false;
+    };
+
+    struct active_file_t {
+        file_id_t   file_id    = file_invalid;
+        std::string canonical_path;
+        std::string dir;
+        int         search_idx = -1; // index into search path for #include_next
+        u32         line_bias  = 0;  // adjusted by #line
+        std::string line_file;
+    };
+
+    struct resolved_header_t {
+        bool                     found        = false;
+        bool                     from_image   = false;
+        std::string              path;
+        std::string              dir;
+        int                      search_idx   = -1;
+        std::span<const token_t> image_tokens;
+    };
+
+    using hide_set_t = small_vec_t<sym_id_t, 4>;
+
+    void seed_predefined_macros();
+    void register_macro(macro_def_t def);
+    void unregister_macro(sym_id_t name);
+
+    bool is_maybe_macro(sym_id_t sym) const noexcept {
+        return sym < m_maybe_macro.size() && m_maybe_macro[sym] != 0;
+    }
+
+    u32  intern_hide_set(const hide_set_t& hs);
+    u32  union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym);
+    bool hidden_in(u32 hs_idx, sym_id_t sym) const noexcept;
+
+    void process_token_stream(std::span<const token_t> toks,
+                              active_file_t&           ctx,
+                              std::vector<token_t>&    out);
+
+    void handle_directive(std::span<const token_t> line,
+                          active_file_t&           ctx,
+                          std::vector<cond_frame_t>& conds,
+                          std::vector<token_t>&    out);
+
+    bool cond_is_active(const std::vector<cond_frame_t>& conds) const noexcept;
+
+    void expand_stream(std::span<const token_t> input,
+                       const active_file_t&     ctx,
+                       std::vector<token_t>&    out,
+                       bool                     in_if_expr = false);
+
+    bool expand_one_macro(const token_t&           inv_tok,
+                          const macro_def_t&       def,
+                          std::vector<token_t>&    stream,
+                          std::size_t&             pos,
+                          const active_file_t&     ctx,
+                          std::vector<token_t>&    produced);
+
+    token_t stringify_tokens(std::span<const token_t> toks, u32 offset, u8 flags);
+    token_t paste_tokens(const token_t& lhs, const token_t& rhs, u32 offset);
+
+    bool eval_if_expr(std::span<const token_t> expr_toks, const active_file_t& ctx);
+    void eval_special_if_ops(std::span<const token_t> raw,
+                             const active_file_t&     ctx,
+                             std::vector<token_t>&    out);
+
+    resolved_header_t resolve_header(std::string_view     header_name,
+                                     bool                 is_angled,
+                                     bool                 is_next,
+                                     const active_file_t& ctx);
+
+    bool parse_include_target(std::span<const token_t> args,
+                              const active_file_t&     ctx,
+                              std::string&             out_name,
+                              bool&                    out_angled);
+
+    void handle_include(std::span<const token_t> args,
+                        bool                     is_next,
+                        const active_file_t&     ctx,
+                        std::vector<token_t>&    out);
+
+    void handle_embed(std::span<const token_t> args,
+                      const active_file_t&     ctx,
+                      std::vector<token_t>&    out);
+
+    void handle_pragma_tokens(std::span<const token_t> toks, const active_file_t& ctx);
+
+    static sym_id_t detect_include_guard(std::span<const token_t> toks) noexcept;
+
+    source_map_t&                               m_sm;
+    interner_t&                                 m_interner;
+    diag_engine_t&                              m_diag;
+    pp_config_t                                 m_cfg;
+    std::unordered_map<sym_id_t, macro_def_t>   m_macros;
+    std::vector<u8>                             m_maybe_macro;
+    std::vector<hide_set_t>                     m_hide_sets;
+    std::unordered_map<std::string, cached_file_t> m_file_cache;
+    std::unordered_set<std::string>                m_pragma_once;
+    std::string                                    m_base_file;
+    u32                                         m_include_depth = 0;
+    u64                                         m_counter       = 0;
+    u64                                         m_guard_skips   = 0;
+    u64                                         m_cache_hits    = 0;
+    u64                                         m_image_hits    = 0;
+};
+
+// Format a preprocessed token stream into valid C/C++ text (for `-E`).
+std::string format_preprocessed(std::span<const token_t> tokens, const interner_t& interner);
+
+} // namespace xf

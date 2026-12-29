@@ -1,0 +1,2047 @@
+#include "xf/lex/pp.hh"
+
+#include <algorithm>
+#include <cassert>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+#include "xf/lex/lexer.hh"
+
+namespace xf {
+
+namespace {
+
+constexpr u32 placemarker_aux = 0xffffffffu;
+
+token_t make_placemarker() noexcept {
+    return token_t{tok_kind_t::other, tf_none, 0u, 0u, sym_invalid, placemarker_aux, 0};
+}
+
+bool is_placemarker(const token_t& t) noexcept {
+    return t.kind == tok_kind_t::other && t.sym == sym_invalid && t.aux == placemarker_aux;
+}
+
+std::string parent_dir(const std::string& path) {
+    std::filesystem::path p(path);
+    if (p.has_parent_path())
+        return p.parent_path().string();
+
+    return ".";
+}
+
+std::string normalize_path(const std::filesystem::path& p) {
+    std::error_code       ec;
+    std::filesystem::path can = std::filesystem::weakly_canonical(p, ec);
+    if (!ec)
+        return can.string();
+
+    return p.lexically_normal().string();
+}
+
+bool file_exists_regular(const std::filesystem::path& p) noexcept {
+    std::error_code ec;
+
+    return std::filesystem::is_regular_file(p, ec) && !ec;
+}
+
+bool parse_int_literal(std::string_view s, u64& out_val, bool& out_unsigned) noexcept {
+    if (s.empty())
+        return false;
+
+    std::size_t i = 0;
+    u64         base = 10u;
+
+    if (s[0] == '0' && s.size() > 1u) {
+        if (s[1] == 'x' || s[1] == 'X') {
+            base = 16u;
+            i    = 2u;
+        } else if (s[1] == 'b' || s[1] == 'B') {
+            base = 2u;
+            i    = 2u;
+        } else if (s[1] >= '0' && s[1] <= '7') {
+            base = 8u;
+            i    = 1u;
+        }
+    }
+
+    u64 val = 0;
+    for (; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '\'')
+            continue;
+
+        u64 digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<u64>(c - '0');
+        } else if (base == 16u && c >= 'a' && c <= 'f') {
+            digit = static_cast<u64>(10 + (c - 'a'));
+        } else if (base == 16u && c >= 'A' && c <= 'F') {
+            digit = static_cast<u64>(10 + (c - 'A'));
+        } else {
+            break;
+        }
+
+        if (digit >= base)
+            break;
+        val = val * base + digit;
+    }
+
+    bool is_u = false;
+    for (; i < s.size(); ++i) {
+        if (s[i] == 'u' || s[i] == 'U')
+            is_u = true;
+    }
+
+    if (!is_u && val > static_cast<u64>(INT64_MAX))
+        is_u = true;
+
+    out_val      = val;
+    out_unsigned = is_u;
+
+    return true;
+}
+
+bool parse_char_literal(std::string_view s, u64& out_val) noexcept {
+    std::size_t q = s.find('\'');
+    if (q == std::string_view::npos || q + 1u >= s.size())
+        return false;
+
+    std::size_t i = q + 1u;
+    u64         v = 0;
+
+    if (s[i] == '\\' && i + 1u < s.size()) {
+        ++i;
+        char e = s[i++];
+        switch (e) {
+        case 'n':  v = '\n'; break;
+        case 'r':  v = '\r'; break;
+        case 't':  v = '\t'; break;
+        case 'v':  v = '\v'; break;
+        case 'f':  v = '\f'; break;
+        case 'a':  v = '\a'; break;
+        case 'b':  v = '\b'; break;
+        case '\\': v = '\\'; break;
+        case '\'': v = '\''; break;
+        case '"':  v = '"'; break;
+        case '?':  v = '?'; break;
+        case 'x': {
+            while (i < s.size() && s[i] != '\'') {
+                char c = s[i];
+                if (c >= '0' && c <= '9')
+                    v = (v << 4) | static_cast<u64>(c - '0');
+                else if (c >= 'a' && c <= 'f')
+                    v = (v << 4) | static_cast<u64>(10 + (c - 'a'));
+                else if (c >= 'A' && c <= 'F')
+                    v = (v << 4) | static_cast<u64>(10 + (c - 'A'));
+                else
+                    break;
+                ++i;
+            }
+            break;
+        }
+        default:
+            if (e >= '0' && e <= '7') {
+                v = static_cast<u64>(e - '0');
+                for (int k = 0; k < 2 && i < s.size() && s[i] >= '0' && s[i] <= '7'; ++k, ++i)
+                    v = (v << 3) | static_cast<u64>(s[i] - '0');
+            } else {
+                v = static_cast<u8>(e);
+            }
+            break;
+        }
+    } else {
+        v = static_cast<u8>(s[i]);
+    }
+
+    out_val = v;
+
+    return true;
+}
+
+std::string unescape_string_lit(std::string_view s) {
+    std::size_t q0 = s.find('"');
+    std::size_t q1 = s.rfind('"');
+    if (q0 == std::string_view::npos || q1 <= q0)
+        return {};
+
+    std::string out;
+    out.reserve(q1 - q0 - 1u);
+    for (std::size_t i = q0 + 1u; i < q1; ++i) {
+        if (s[i] == '\\' && i + 1u < q1 && (s[i + 1u] == '"' || s[i + 1u] == '\\')) {
+            out.push_back(s[i + 1u]);
+            ++i;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+
+    return out;
+}
+
+struct pp_val_t {
+    u64  val         = 0;
+    bool is_unsigned = false;
+};
+
+class if_expr_parser_t {
+public:
+    if_expr_parser_t(std::span<const token_t> toks,
+                     const interner_t&        interner,
+                     bool                     cpp_mode) noexcept
+        : m_toks(toks),
+          m_interner(interner),
+          m_cpp_mode(cpp_mode) {}
+
+    bool evaluate() noexcept {
+        if (m_toks.empty())
+            return false;
+
+        pp_val_t r = parse_comma(true);
+
+        return r.val != 0;
+    }
+
+private:
+    bool at_end() const noexcept { return m_pos >= m_toks.size(); }
+
+    tok_kind_t peek_kind() const noexcept {
+        return at_end() ? tok_kind_t::eof : m_toks[m_pos].kind;
+    }
+
+    bool match(tok_kind_t k) noexcept {
+        if (peek_kind() == k) {
+            ++m_pos;
+            return true;
+        }
+
+        return false;
+    }
+
+    pp_val_t parse_comma(bool eval) noexcept {
+        pp_val_t lhs = parse_ternary(eval);
+        while (match(tok_kind_t::comma))
+            lhs = parse_ternary(eval);
+
+        return lhs;
+    }
+
+    pp_val_t parse_ternary(bool eval) noexcept {
+        pp_val_t cond = parse_log_or(eval);
+        if (!match(tok_kind_t::question))
+            return cond;
+
+        bool     take_lhs = eval && (cond.val != 0);
+        bool     take_rhs = eval && (cond.val == 0);
+        pp_val_t lhs      = parse_comma(take_lhs);
+        match(tok_kind_t::colon);
+        pp_val_t rhs      = parse_ternary(take_rhs);
+
+        bool res_u = lhs.is_unsigned || rhs.is_unsigned;
+
+        return pp_val_t{take_lhs ? lhs.val : rhs.val, res_u};
+    }
+
+    pp_val_t parse_log_or(bool eval) noexcept {
+        pp_val_t lhs = parse_log_and(eval);
+        while (match(tok_kind_t::pipe_pipe)) {
+            bool     need_rhs = eval && (lhs.val == 0);
+            pp_val_t rhs      = parse_log_and(need_rhs);
+            lhs               = pp_val_t{(lhs.val != 0 || (need_rhs && rhs.val != 0)) ? 1u : 0u, false};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_log_and(bool eval) noexcept {
+        pp_val_t lhs = parse_bit_or(eval);
+        while (match(tok_kind_t::amp_amp)) {
+            bool     need_rhs = eval && (lhs.val != 0);
+            pp_val_t rhs      = parse_bit_or(need_rhs);
+            lhs               = pp_val_t{(lhs.val != 0 && need_rhs && rhs.val != 0) ? 1u : 0u, false};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_bit_or(bool eval) noexcept {
+        pp_val_t lhs = parse_bit_xor(eval);
+        while (match(tok_kind_t::pipe)) {
+            pp_val_t rhs = parse_bit_xor(eval);
+            lhs          = pp_val_t{lhs.val | rhs.val, lhs.is_unsigned || rhs.is_unsigned};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_bit_xor(bool eval) noexcept {
+        pp_val_t lhs = parse_bit_and(eval);
+        while (match(tok_kind_t::caret)) {
+            pp_val_t rhs = parse_bit_and(eval);
+            lhs          = pp_val_t{lhs.val ^ rhs.val, lhs.is_unsigned || rhs.is_unsigned};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_bit_and(bool eval) noexcept {
+        pp_val_t lhs = parse_eq(eval);
+        while (match(tok_kind_t::amp)) {
+            pp_val_t rhs = parse_eq(eval);
+            lhs          = pp_val_t{lhs.val & rhs.val, lhs.is_unsigned || rhs.is_unsigned};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_eq(bool eval) noexcept {
+        pp_val_t lhs = parse_rel(eval);
+        for (;;) {
+            if (match(tok_kind_t::eq_eq)) {
+                pp_val_t rhs = parse_rel(eval);
+                lhs          = pp_val_t{lhs.val == rhs.val ? 1u : 0u, false};
+            } else if (match(tok_kind_t::bang_eq)) {
+                pp_val_t rhs = parse_rel(eval);
+                lhs          = pp_val_t{lhs.val != rhs.val ? 1u : 0u, false};
+            } else {
+                break;
+            }
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_rel(bool eval) noexcept {
+        pp_val_t lhs = parse_shift(eval);
+        for (;;) {
+            tok_kind_t k = peek_kind();
+            if (k != tok_kind_t::less && k != tok_kind_t::less_eq
+                && k != tok_kind_t::greater && k != tok_kind_t::greater_eq) {
+                break;
+            }
+            ++m_pos;
+
+            pp_val_t rhs   = parse_shift(eval);
+            bool     uns   = lhs.is_unsigned || rhs.is_unsigned;
+            bool     truth = false;
+
+            if (uns) {
+                if (k == tok_kind_t::less)       truth = lhs.val < rhs.val;
+                if (k == tok_kind_t::less_eq)    truth = lhs.val <= rhs.val;
+                if (k == tok_kind_t::greater)    truth = lhs.val > rhs.val;
+                if (k == tok_kind_t::greater_eq) truth = lhs.val >= rhs.val;
+            } else {
+                i64 a = static_cast<i64>(lhs.val);
+                i64 b = static_cast<i64>(rhs.val);
+                if (k == tok_kind_t::less)       truth = a < b;
+                if (k == tok_kind_t::less_eq)    truth = a <= b;
+                if (k == tok_kind_t::greater)    truth = a > b;
+                if (k == tok_kind_t::greater_eq) truth = a >= b;
+            }
+            lhs = pp_val_t{truth ? 1u : 0u, false};
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_shift(bool eval) noexcept {
+        pp_val_t lhs = parse_add(eval);
+        for (;;) {
+            if (match(tok_kind_t::less_less)) {
+                pp_val_t rhs = parse_add(eval);
+                u64      sh  = rhs.val & 63u;
+                lhs          = pp_val_t{lhs.val << sh, lhs.is_unsigned};
+            } else if (match(tok_kind_t::greater_greater)) {
+                pp_val_t rhs = parse_add(eval);
+                u64      sh  = rhs.val & 63u;
+                u64      res = lhs.is_unsigned
+                                   ? (lhs.val >> sh)
+                                   : static_cast<u64>(static_cast<i64>(lhs.val) >> sh);
+                lhs          = pp_val_t{res, lhs.is_unsigned};
+            } else {
+                break;
+            }
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_add(bool eval) noexcept {
+        pp_val_t lhs = parse_mul(eval);
+        for (;;) {
+            if (match(tok_kind_t::plus)) {
+                pp_val_t rhs = parse_mul(eval);
+                lhs          = pp_val_t{lhs.val + rhs.val, lhs.is_unsigned || rhs.is_unsigned};
+            } else if (match(tok_kind_t::minus)) {
+                pp_val_t rhs = parse_mul(eval);
+                lhs          = pp_val_t{lhs.val - rhs.val, lhs.is_unsigned || rhs.is_unsigned};
+            } else {
+                break;
+            }
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_mul(bool eval) noexcept {
+        pp_val_t lhs = parse_unary(eval);
+        for (;;) {
+            tok_kind_t k = peek_kind();
+            if (k != tok_kind_t::star && k != tok_kind_t::slash && k != tok_kind_t::percent)
+                break;
+            ++m_pos;
+
+            pp_val_t rhs = parse_unary(eval);
+            bool     uns = lhs.is_unsigned || rhs.is_unsigned;
+
+            if (!eval) {
+                lhs = pp_val_t{0u, uns};
+                continue;
+            }
+
+            if (k == tok_kind_t::star) {
+                lhs = pp_val_t{lhs.val * rhs.val, uns};
+            } else if (rhs.val == 0) {
+                lhs = pp_val_t{0u, uns};
+            } else if (k == tok_kind_t::slash) {
+                if (uns) {
+                    lhs = pp_val_t{lhs.val / rhs.val, true};
+                } else {
+                    i64 a = static_cast<i64>(lhs.val);
+                    i64 b = static_cast<i64>(rhs.val);
+                    lhs   = pp_val_t{static_cast<u64>((a == INT64_MIN && b == -1) ? INT64_MIN : a / b), false};
+                }
+            } else {
+                if (uns) {
+                    lhs = pp_val_t{lhs.val % rhs.val, true};
+                } else {
+                    i64 a = static_cast<i64>(lhs.val);
+                    i64 b = static_cast<i64>(rhs.val);
+                    lhs   = pp_val_t{static_cast<u64>((a == INT64_MIN && b == -1) ? 0 : a % b), false};
+                }
+            }
+        }
+
+        return lhs;
+    }
+
+    pp_val_t parse_unary(bool eval) noexcept {
+        if (match(tok_kind_t::plus))
+            return parse_unary(eval);
+        if (match(tok_kind_t::minus)) {
+            pp_val_t v = parse_unary(eval);
+            return pp_val_t{static_cast<u64>(-static_cast<i64>(v.val)), v.is_unsigned};
+        }
+        if (match(tok_kind_t::tilde)) {
+            pp_val_t v = parse_unary(eval);
+            return pp_val_t{~v.val, v.is_unsigned};
+        }
+        if (match(tok_kind_t::bang)) {
+            pp_val_t v = parse_unary(eval);
+            return pp_val_t{v.val == 0 ? 1u : 0u, false};
+        }
+
+        return parse_primary(eval);
+    }
+
+    pp_val_t parse_primary(bool eval) noexcept {
+        if (match(tok_kind_t::l_paren)) {
+            pp_val_t v = parse_comma(eval);
+            match(tok_kind_t::r_paren);
+            return v;
+        }
+
+        if (at_end())
+            return pp_val_t{0u, false};
+
+        const token_t& tok = m_toks[m_pos++];
+        if (tok.kind == tok_kind_t::pp_number) {
+            u64  v   = 0;
+            bool uns = false;
+            parse_int_literal(m_interner.view(tok.sym), v, uns);
+            return pp_val_t{v, uns};
+        }
+        if (tok.kind == tok_kind_t::char_lit) {
+            u64 v = 0;
+            parse_char_literal(m_interner.view(tok.sym), v);
+            return pp_val_t{v, false};
+        }
+        if (tok.kind == tok_kind_t::ident && m_cpp_mode && tok.sym == sym_kw_true)
+            return pp_val_t{1u, false};
+
+        return pp_val_t{0u, false};
+    }
+
+    std::span<const token_t> m_toks;
+    const interner_t&        m_interner;
+    bool                     m_cpp_mode;
+    std::size_t              m_pos = 0;
+};
+
+bool needs_separator(const token_t& prev, const token_t& cur, const interner_t& interner) noexcept {
+    if (cur.has_space())
+        return true;
+
+    auto is_word = [](tok_kind_t k) noexcept {
+        return k == tok_kind_t::ident || k == tok_kind_t::pp_number;
+    };
+
+    if (is_word(prev.kind) && is_word(cur.kind))
+        return true;
+    if (prev.kind == tok_kind_t::ident
+        && (cur.kind == tok_kind_t::str_lit || cur.kind == tok_kind_t::char_lit)) {
+        return true;
+    }
+
+    std::string_view a = token_spelling(prev, interner);
+    std::string_view b = token_spelling(cur, interner);
+    if (a.empty() || b.empty())
+        return false;
+
+    char ca = a.back();
+    char cb = b.front();
+
+    if ((ca == '+' && (cb == '+' || cb == '='))
+        || (ca == '-' && (cb == '-' || cb == '=' || cb == '>'))
+        || (ca == '<' && (cb == '<' || cb == '='))
+        || (ca == '>' && (cb == '>' || cb == '='))
+        || (ca == '=' && cb == '=')
+        || (ca == '!' && cb == '=')
+        || (ca == '&' && (cb == '&' || cb == '='))
+        || (ca == '|' && (cb == '|' || cb == '='))
+        || (ca == ':' && cb == ':')
+        || (ca == '.' && (cb == '.' || cb == '*' || (cb >= '0' && cb <= '9')))
+        || (ca == '/' && (cb == '/' || cb == '*' || cb == '='))
+        || (ca == '*' && cb == '=')
+        || (ca == '%' && cb == '=')
+        || (ca == '^' && cb == '=')
+        || (ca == '#' && cb == '#')) {
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace
+
+preprocessor_t::preprocessor_t(source_map_t&  sm,
+                               interner_t&    interner,
+                               diag_engine_t& diag,
+                               pp_config_t    cfg)
+    : m_sm(sm),
+      m_interner(interner),
+      m_diag(diag),
+      m_cfg(std::move(cfg)) {
+    seed_known_symbols(m_interner);
+    m_hide_sets.emplace_back(); // index 0 = empty hide-set
+
+    if (m_cfg.seed_host_predefines)
+        seed_predefined_macros();
+
+    for (const auto& [k, v] : m_cfg.defines)
+        define_object(k, v);
+    for (const std::string& u : m_cfg.undefs)
+        undef(u);
+}
+
+void preprocessor_t::register_macro(macro_def_t def) {
+    sym_id_t id = def.name;
+    if (id >= m_maybe_macro.size())
+        m_maybe_macro.resize(id + 1u, 0u);
+    m_maybe_macro[id] = 1u;
+    m_macros[id]      = std::move(def);
+}
+
+void preprocessor_t::unregister_macro(sym_id_t name) {
+    m_macros.erase(name);
+    if (name < m_maybe_macro.size())
+        m_maybe_macro[name] = 0u;
+}
+
+void preprocessor_t::define_object(std::string_view name, std::string_view value) {
+    sym_id_t    id = m_interner.intern(name);
+    macro_def_t def;
+    def.name = id;
+
+    if (!value.empty()) {
+        lex_options_t opts;
+        opts.link_brackets = false;
+        opts.emit_eof      = false;
+        opts.cpp_mode      = m_cfg.cpp_mode;
+        lex_result_t lex   = lex_buffer(value, 0u, m_interner, &m_diag, opts);
+        def.body.assign(lex.tokens.begin(), lex.tokens.end());
+        if (!def.body.empty())
+            def.body[0].flags &= static_cast<u8>(~(tf_bol | tf_space));
+    }
+
+    register_macro(std::move(def));
+}
+
+void preprocessor_t::define_from_cli(std::string_view spec) {
+    std::size_t eq = spec.find('=');
+    if (eq == std::string_view::npos) {
+        define_object(spec, "1");
+    } else {
+        define_object(spec.substr(0, eq), spec.substr(eq + 1u));
+    }
+}
+
+void preprocessor_t::undef(std::string_view name) {
+    sym_id_t id = m_interner.find(name);
+    if (id != sym_invalid)
+        unregister_macro(id);
+}
+
+bool preprocessor_t::is_defined(sym_id_t sym) const noexcept {
+    return is_maybe_macro(sym) && m_macros.find(sym) != m_macros.end();
+}
+
+void preprocessor_t::seed_predefined_macros() {
+    auto add_builtin = [this](sym_id_t sym) {
+        macro_def_t def;
+        def.name       = sym;
+        def.is_builtin = true;
+        register_macro(std::move(def));
+    };
+
+    add_builtin(sym_pp_file);
+    add_builtin(sym_pp_base_file);
+    add_builtin(sym_pp_line_macro);
+    add_builtin(sym_pp_date);
+    add_builtin(sym_pp_time);
+    add_builtin(sym_pp_counter);
+    add_builtin(sym_pp_include_level);
+
+    define_object("__STDC__", "1");
+    define_object("__STDC_HOSTED__", "1");
+    if (m_cfg.cpp_mode)
+        define_object("__cplusplus", "202302L");
+    else
+        define_object("__STDC_VERSION__", "202311L");
+
+    define_object("__linux__", "1");
+    define_object("__unix__", "1");
+    define_object("__ELF__", "1");
+    define_object("__LP64__", "1");
+    define_object("_LP64", "1");
+
+#if defined(__aarch64__)
+    define_object("__aarch64__", "1");
+#elif defined(__x86_64__)
+    define_object("__x86_64__", "1");
+#endif
+
+    define_object("__ORDER_LITTLE_ENDIAN__", "1234");
+    define_object("__ORDER_BIG_ENDIAN__", "4321");
+    define_object("__BYTE_ORDER__", "1234");
+    define_object("__CHAR_BIT__", "8");
+    define_object("__SIZEOF_SHORT__", "2");
+    define_object("__SIZEOF_INT__", "4");
+    define_object("__SIZEOF_LONG__", "8");
+    define_object("__SIZEOF_LONG_LONG__", "8");
+    define_object("__SIZEOF_POINTER__", "8");
+    define_object("__SIZEOF_SIZE_T__", "8");
+    define_object("__SIZEOF_PTRDIFF_T__", "8");
+    define_object("__SIZE_TYPE__", "long unsigned int");
+    define_object("__PTRDIFF_TYPE__", "long int");
+    define_object("__INT8_TYPE__", "signed char");
+    define_object("__INT16_TYPE__", "short int");
+    define_object("__INT32_TYPE__", "int");
+    define_object("__INT64_TYPE__", "long int");
+    define_object("__UINT8_TYPE__", "unsigned char");
+    define_object("__UINT16_TYPE__", "short unsigned int");
+    define_object("__UINT32_TYPE__", "unsigned int");
+    define_object("__UINT64_TYPE__", "long unsigned int");
+    define_object("__INTMAX_TYPE__", "long int");
+    define_object("__UINTMAX_TYPE__", "long unsigned int");
+    define_object("__INTPTR_TYPE__", "long int");
+    define_object("__UINTPTR_TYPE__", "long unsigned int");
+    define_object("__WCHAR_TYPE__", "unsigned int");
+    define_object("__WINT_TYPE__", "unsigned int");
+    define_object("__SCHAR_MAX__", "127");
+    define_object("__SHRT_MAX__", "32767");
+    define_object("__INT_MAX__", "2147483647");
+    define_object("__LONG_MAX__", "9223372036854775807L");
+    define_object("__LONG_LONG_MAX__", "9223372036854775807LL");
+    define_object("__SIZE_MAX__", "18446744073709551615UL");
+    define_object("__SHEAF__", "1");
+}
+
+u32 preprocessor_t::intern_hide_set(const hide_set_t& hs) {
+    if (hs.empty())
+        return 0u;
+
+    m_hide_sets.push_back(hs);
+
+    return static_cast<u32>(m_hide_sets.size() - 1u);
+}
+
+u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
+    hide_set_t merged;
+    auto       push_unique = [&merged](sym_id_t s) {
+        for (sym_id_t existing : merged) {
+            if (existing == s)
+                return;
+        }
+        merged.push_back(s);
+    };
+
+    if (hs_a > 0 && hs_a < m_hide_sets.size()) {
+        for (sym_id_t s : m_hide_sets[hs_a])
+            push_unique(s);
+    }
+    if (hs_b > 0 && hs_b < m_hide_sets.size()) {
+        for (sym_id_t s : m_hide_sets[hs_b])
+            push_unique(s);
+    }
+    if (add_sym != sym_invalid)
+        push_unique(add_sym);
+
+    return intern_hide_set(merged);
+}
+
+bool preprocessor_t::hidden_in(u32 hs_idx, sym_id_t sym) const noexcept {
+    if (hs_idx == 0 || hs_idx >= m_hide_sets.size())
+        return false;
+
+    for (sym_id_t s : m_hide_sets[hs_idx]) {
+        if (s == sym)
+            return true;
+    }
+
+    return false;
+}
+
+bool preprocessor_t::cond_is_active(const std::vector<cond_frame_t>& conds) const noexcept {
+    return conds.empty() || conds.back().this_active;
+}
+
+sym_id_t preprocessor_t::detect_include_guard(std::span<const token_t> toks) noexcept {
+    // Recognize canonical `#ifndef GUARD` / `#define GUARD` ... `#endif` spanning the entire file.
+    if (toks.size() < 7u)
+        return sym_invalid;
+
+    if (!toks[0].at_bol() || toks[0].kind != tok_kind_t::hash)
+        return sym_invalid;
+    if (toks[1].kind != tok_kind_t::ident || toks[1].sym != sym_pp_ifndef)
+        return sym_invalid;
+    if (toks[2].kind != tok_kind_t::ident)
+        return sym_invalid;
+
+    sym_id_t guard = toks[2].sym;
+    if (!toks[3].at_bol() || toks[3].kind != tok_kind_t::hash)
+        return sym_invalid;
+    if (toks[4].kind != tok_kind_t::ident || toks[4].sym != sym_pp_define)
+        return sym_invalid;
+    if (toks[5].kind != tok_kind_t::ident || toks[5].sym != guard)
+        return sym_invalid;
+
+    // Verify nesting depth returns to 0 only at the final directive in the file.
+    int         depth     = 1;
+    std::size_t endif_pos = 0;
+
+    for (std::size_t i = 6u; i < toks.size(); ++i) {
+        if (toks[i].at_bol() && toks[i].kind == tok_kind_t::hash && i + 1u < toks.size()
+            && toks[i + 1u].kind == tok_kind_t::ident) {
+            sym_id_t dir = toks[i + 1u].sym;
+            if (dir == sym_kw_if || dir == sym_pp_ifdef || dir == sym_pp_ifndef) {
+                ++depth;
+            } else if (dir == sym_pp_endif) {
+                --depth;
+                if (depth == 0) {
+                    endif_pos = i + 2u;
+                    break;
+                }
+            } else if ((dir == sym_kw_else || dir == sym_pp_elif || dir == sym_pp_elifdef
+                        || dir == sym_pp_elifndef)
+                       && depth == 1) {
+                return sym_invalid;
+            }
+        }
+    }
+
+    if (depth != 0 || endif_pos != toks.size())
+        return sym_invalid;
+
+    return guard;
+}
+
+token_t preprocessor_t::stringify_tokens(std::span<const token_t> toks, u32 offset, u8 flags) {
+    std::string out;
+    out.push_back('"');
+
+    bool first = true;
+    for (const token_t& t : toks) {
+        if (is_placemarker(t))
+            continue;
+        if (!first && t.has_space())
+            out.push_back(' ');
+        first = false;
+
+        std::string_view sp = token_spelling(t, m_interner);
+        if (t.kind == tok_kind_t::str_lit || t.kind == tok_kind_t::char_lit) {
+            for (char ch : sp) {
+                if (ch == '\\' || ch == '"')
+                    out.push_back('\\');
+                out.push_back(ch);
+            }
+        } else {
+            out.append(sp);
+        }
+    }
+    out.push_back('"');
+
+    sym_id_t sym = m_interner.intern(out);
+
+    return token_t{
+        tok_kind_t::str_lit,
+        flags,
+        static_cast<u16>(std::min<std::size_t>(out.size(), 65535u)),
+        offset,
+        sym,
+        0u,
+        0,
+    };
+}
+
+token_t preprocessor_t::paste_tokens(const token_t& lhs, const token_t& rhs, u32 offset) {
+    std::string combined;
+    combined.append(token_spelling(lhs, m_interner));
+    combined.append(token_spelling(rhs, m_interner));
+
+    lex_options_t opts;
+    opts.link_brackets = false;
+    opts.emit_eof      = false;
+    opts.cpp_mode      = m_cfg.cpp_mode;
+    lex_result_t lex   = lex_buffer(combined, 0u, m_interner, &m_diag, opts);
+
+    if (lex.tokens.empty())
+        return make_placemarker();
+
+    token_t pasted = lex.tokens[0];
+    pasted.flags   = static_cast<u8>((lhs.flags & (tf_bol | tf_space)) | tf_pasted);
+    pasted.offset  = offset;
+    pasted.aux     = 0u;
+
+    if (lex.tokens.size() > 1u) {
+        m_diag.error(span_t{offset, offset + 1u},
+                     "pasting '" + std::string(token_spelling(lhs, m_interner))
+                         + "' and '" + std::string(token_spelling(rhs, m_interner))
+                         + "' does not give a valid preprocessing token");
+    }
+
+    return pasted;
+}
+
+bool preprocessor_t::expand_one_macro(const token_t&        inv_tok,
+                                      const macro_def_t&    def,
+                                      std::vector<token_t>& pending,
+                                      std::size_t&          in_pos,
+                                      const active_file_t&  ctx,
+                                      std::vector<token_t>& produced) {
+    // Builtin dynamic macros.
+    if (def.is_builtin) {
+        std::string text;
+        tok_kind_t  kind = tok_kind_t::pp_number;
+
+        if (def.name == sym_pp_file) {
+            line_col_t  loc   = m_sm.resolve(inv_tok.offset);
+            std::string fname = !ctx.line_file.empty()
+                                    ? ctx.line_file
+                                    : (loc.valid() ? std::string(loc.filename) : ctx.canonical_path);
+            text              = "\"" + fname + "\"";
+            kind              = tok_kind_t::str_lit;
+        } else if (def.name == sym_pp_base_file) {
+            text = "\"" + m_base_file + "\"";
+            kind = tok_kind_t::str_lit;
+        } else if (def.name == sym_pp_line_macro) {
+            line_col_t loc  = m_sm.resolve(inv_tok.offset);
+            u32        line = (loc.valid() ? loc.line : 1u) + ctx.line_bias;
+            text            = std::to_string(line);
+        } else if (def.name == sym_pp_date) {
+            text = "\"Jan  1 1970\"";
+            kind = tok_kind_t::str_lit;
+        } else if (def.name == sym_pp_time) {
+            text = "\"00:00:00\"";
+            kind = tok_kind_t::str_lit;
+        } else if (def.name == sym_pp_counter) {
+            text = std::to_string(m_counter++);
+        } else if (def.name == sym_pp_include_level) {
+            text = std::to_string(m_include_depth);
+        }
+
+        sym_id_t sym = m_interner.intern(text);
+        produced.push_back(token_t{
+            kind,
+            static_cast<u8>(inv_tok.flags & (tf_bol | tf_space)),
+            static_cast<u16>(std::min<std::size_t>(text.size(), 65535u)),
+            inv_tok.offset,
+            sym,
+            0u,
+            0,
+        });
+        return true;
+    }
+
+    (void)in_pos;
+
+    // Object-like macro.
+    if (!def.is_func_like) {
+        u32 hs = union_hide_set(inv_tok.aux, 0u, def.name);
+
+        // Handle ## inside object-like macros.
+        std::vector<token_t> subst;
+        subst.reserve(def.body.size());
+        for (token_t t : def.body) {
+            t.offset = inv_tok.offset;
+            subst.push_back(t);
+        }
+
+        std::vector<token_t> pasted;
+        pasted.reserve(subst.size());
+        for (std::size_t i = 0; i < subst.size(); ++i) {
+            if (i + 2u < subst.size() && subst[i + 1u].kind == tok_kind_t::hash_hash) {
+                token_t cur = subst[i];
+                while (i + 2u < subst.size() && subst[i + 1u].kind == tok_kind_t::hash_hash) {
+                    cur = paste_tokens(cur, subst[i + 2u], inv_tok.offset);
+                    i  += 2u;
+                }
+                pasted.push_back(cur);
+            } else {
+                pasted.push_back(subst[i]);
+            }
+        }
+
+        for (std::size_t i = 0; i < pasted.size(); ++i) {
+            if (is_placemarker(pasted[i]))
+                continue;
+            token_t t = pasted[i];
+            t.aux     = hs;
+            if (produced.empty()) {
+                t.flags = static_cast<u8>((t.flags & ~(tf_bol | tf_space))
+                                          | (inv_tok.flags & (tf_bol | tf_space)));
+            }
+            produced.push_back(t);
+        }
+
+        return true;
+    }
+
+    // Function-like macro: caller already collected arguments into `pending`?
+    // Handled directly inside expand_stream where both pending & input are visible.
+    (void)pending;
+
+    return false;
+}
+
+void preprocessor_t::expand_stream(std::span<const token_t> input,
+                                   const active_file_t&     ctx,
+                                   std::vector<token_t>&    out,
+                                   bool                     in_if_expr) {
+    std::vector<token_t> pending;
+    std::size_t          in_pos = 0;
+
+    auto has_next = [&]() noexcept -> bool {
+        return !pending.empty() || in_pos < input.size();
+    };
+
+    auto peek_next = [&]() noexcept -> token_t {
+        if (!pending.empty())
+            return pending.back();
+
+        return input[in_pos];
+    };
+
+    auto pop_next = [&]() noexcept -> token_t {
+        if (!pending.empty()) {
+            token_t t = pending.back();
+            pending.pop_back();
+            return t;
+        }
+
+        return input[in_pos++];
+    };
+
+    auto push_front = [&](std::span<const token_t> toks) {
+        for (std::size_t i = toks.size(); i > 0; --i)
+            pending.push_back(toks[i - 1u]);
+    };
+
+    while (has_next()) {
+        token_t tok = pop_next();
+
+        // Handle _Pragma("...") anywhere outside #if expressions.
+        if (!in_if_expr && tok.kind == tok_kind_t::ident && tok.sym == sym_pp_pragma_op
+            && !tok.no_expand()) {
+            if (has_next() && peek_next().kind == tok_kind_t::l_paren) {
+                pop_next(); // '('
+                if (has_next() && peek_next().kind == tok_kind_t::str_lit) {
+                    token_t slit = pop_next();
+                    if (has_next() && peek_next().kind == tok_kind_t::r_paren)
+                        pop_next(); // ')'
+
+                    std::string   raw = unescape_string_lit(m_interner.view(slit.sym));
+                    lex_options_t lopts;
+                    lopts.link_brackets = false;
+                    lopts.emit_eof      = false;
+                    lopts.cpp_mode      = m_cfg.cpp_mode;
+                    lex_result_t  plex  = lex_buffer(raw, tok.offset, m_interner, &m_diag, lopts);
+                    handle_pragma_tokens(plex.tokens, ctx);
+                    continue;
+                }
+            }
+        }
+
+        if (tok.kind != tok_kind_t::ident || tok.no_expand() || !is_maybe_macro(tok.sym)) {
+            tok.aux = 0u;
+            out.push_back(tok);
+            continue;
+        }
+
+        if (hidden_in(tok.aux, tok.sym)) {
+            tok.flags |= tf_no_expand;
+            tok.aux    = 0u;
+            out.push_back(tok);
+            continue;
+        }
+
+        auto it = m_macros.find(tok.sym);
+        if (it == m_macros.end()) {
+            tok.aux = 0u;
+            out.push_back(tok);
+            continue;
+        }
+
+        const macro_def_t def = it->second;
+
+        if (!def.is_func_like) {
+            std::vector<token_t> produced;
+            expand_one_macro(tok, def, pending, in_pos, ctx, produced);
+            push_front(produced);
+            continue;
+        }
+
+        // Function-like macro: requires immediately following '('.
+        if (!has_next() || peek_next().kind != tok_kind_t::l_paren) {
+            tok.aux = 0u;
+            out.push_back(tok);
+            continue;
+        }
+
+        pop_next(); // consume '('
+
+        std::vector<std::vector<token_t>> raw_args;
+        std::vector<token_t>              cur_arg;
+        u32                               paren_depth = 1u;
+        token_t                           close_tok{};
+        bool                              closed      = false;
+
+        while (has_next()) {
+            token_t t = pop_next();
+            if (t.kind == tok_kind_t::l_paren) {
+                ++paren_depth;
+                cur_arg.push_back(t);
+            } else if (t.kind == tok_kind_t::r_paren) {
+                --paren_depth;
+                if (paren_depth == 0) {
+                    close_tok = t;
+                    closed    = true;
+                    break;
+                }
+                cur_arg.push_back(t);
+            } else if (t.kind == tok_kind_t::comma && paren_depth == 1u) {
+                raw_args.push_back(std::move(cur_arg));
+                cur_arg.clear();
+            } else {
+                cur_arg.push_back(t);
+            }
+        }
+
+        if (!closed) {
+            m_diag.error(span_t{tok.offset, tok.offset + 1u},
+                         "unterminated function-like macro invocation");
+            continue;
+        }
+
+        if (!cur_arg.empty() || !raw_args.empty())
+            raw_args.push_back(std::move(cur_arg));
+
+        // Bind fixed parameters and variadic tail.
+        std::vector<std::vector<token_t>> bound_raw(def.params.size());
+        for (std::size_t p = 0; p < def.params.size(); ++p) {
+            if (p < raw_args.size())
+                bound_raw[p] = raw_args[p];
+        }
+
+        std::vector<token_t> va_raw;
+        if (def.is_variadic && raw_args.size() > def.params.size()) {
+            for (std::size_t a = def.params.size(); a < raw_args.size(); ++a) {
+                if (a > def.params.size())
+                    va_raw.push_back(token_t{tok_kind_t::comma, tf_none, 1u, tok.offset, sym_invalid, 0u, 0});
+                va_raw.insert(va_raw.end(), raw_args[a].begin(), raw_args[a].end());
+            }
+        }
+
+        // Lazy cache for expanded arguments.
+        std::vector<std::vector<token_t>> bound_exp(def.params.size());
+        std::vector<bool>                 bound_exp_done(def.params.size(), false);
+        std::vector<token_t>              va_exp;
+        bool                              va_exp_done = false;
+
+        auto get_param_index = [&](sym_id_t s) noexcept -> int {
+            for (std::size_t p = 0; p < def.params.size(); ++p) {
+                if (def.params[p] == s)
+                    return static_cast<int>(p);
+            }
+            if (def.is_variadic && s == def.va_param)
+                return static_cast<int>(def.params.size());
+
+            return -1;
+        };
+
+        auto get_raw_arg = [&](int pi) -> const std::vector<token_t>& {
+            if (pi == static_cast<int>(def.params.size()))
+                return va_raw;
+
+            return bound_raw[static_cast<std::size_t>(pi)];
+        };
+
+        auto get_exp_arg = [&](int pi) -> const std::vector<token_t>& {
+            if (pi == static_cast<int>(def.params.size())) {
+                if (!va_exp_done) {
+                    expand_stream(va_raw, ctx, va_exp, false);
+                    va_exp_done = true;
+                }
+                return va_exp;
+            }
+
+            std::size_t idx = static_cast<std::size_t>(pi);
+            if (!bound_exp_done[idx]) {
+                expand_stream(bound_raw[idx], ctx, bound_exp[idx], false);
+                bound_exp_done[idx] = true;
+            }
+
+            return bound_exp[idx];
+        };
+
+        // Substitute body tokens (including #, ##, and C++20/C23 __VA_OPT__).
+        auto subst_range = [&](auto&& self, std::span<const token_t> seq,
+                               std::vector<token_t>& dst) -> void {
+            for (std::size_t i = 0; i < seq.size(); ++i) {
+                const token_t& bt = seq[i];
+
+                // C++20 / C23 __VA_OPT__(...)
+                if (def.is_variadic && bt.kind == tok_kind_t::ident && bt.sym == sym_pp_va_opt
+                    && i + 1u < seq.size() && seq[i + 1u].kind == tok_kind_t::l_paren) {
+                    std::size_t j     = i + 2u;
+                    u32         depth = 1u;
+                    while (j < seq.size() && depth > 0) {
+                        if (seq[j].kind == tok_kind_t::l_paren)
+                            ++depth;
+                        else if (seq[j].kind == tok_kind_t::r_paren)
+                            --depth;
+                        ++j;
+                    }
+                    std::span<const token_t> opt_body = seq.subspan(i + 2u, j - (i + 2u) - 1u);
+                    const auto&              ve       = get_exp_arg(static_cast<int>(def.params.size()));
+                    if (!ve.empty()) {
+                        self(self, opt_body, dst);
+                    } else {
+                        dst.push_back(make_placemarker());
+                    }
+                    i = j - 1u;
+                    continue;
+                }
+
+                // Stringification: # param
+                if (bt.kind == tok_kind_t::hash && i + 1u < seq.size()
+                    && seq[i + 1u].kind == tok_kind_t::ident) {
+                    int pi = get_param_index(seq[i + 1u].sym);
+                    if (pi >= 0) {
+                        dst.push_back(stringify_tokens(get_raw_arg(pi), tok.offset,
+                                                       static_cast<u8>(bt.flags & tf_space)));
+                        ++i;
+                        continue;
+                    }
+                }
+
+                // GNU `, ## __VA_ARGS__` elision when variadic arg is empty.
+                if (def.is_variadic && bt.kind == tok_kind_t::comma
+                    && i + 2u < seq.size() && seq[i + 1u].kind == tok_kind_t::hash_hash
+                    && seq[i + 2u].kind == tok_kind_t::ident && seq[i + 2u].sym == def.va_param) {
+                    if (!va_raw.empty()) {
+                        token_t c = bt;
+                        c.offset  = tok.offset;
+                        dst.push_back(c);
+                        const auto& ve = get_exp_arg(static_cast<int>(def.params.size()));
+                        for (token_t vt : ve)
+                            dst.push_back(vt);
+                    } else {
+                        dst.push_back(make_placemarker());
+                    }
+                    i += 2u;
+                    continue;
+                }
+
+                if (bt.kind == tok_kind_t::ident) {
+                    int pi = get_param_index(bt.sym);
+                    if (pi >= 0) {
+                        bool adj_paste = (i > 0 && seq[i - 1u].kind == tok_kind_t::hash_hash)
+                                      || (i + 1u < seq.size() && seq[i + 1u].kind == tok_kind_t::hash_hash);
+                        const auto& arg = adj_paste ? get_raw_arg(pi) : get_exp_arg(pi);
+                        if (arg.empty()) {
+                            dst.push_back(make_placemarker());
+                        } else {
+                            std::size_t start_idx = dst.size();
+                            for (token_t at : arg)
+                                dst.push_back(at);
+                            if (bt.has_space())
+                                dst[start_idx].flags |= tf_space;
+                            else
+                                dst[start_idx].flags &= static_cast<u8>(~tf_space);
+                        }
+                        continue;
+                    }
+                }
+
+                token_t copy = bt;
+                copy.offset  = tok.offset;
+                dst.push_back(copy);
+            }
+        };
+
+        std::vector<token_t> subst;
+        subst.reserve(def.body.size() * 2u);
+        subst_range(subst_range, def.body, subst);
+
+        // Execute ## token pasting across the substituted sequence.
+        std::vector<token_t> pasted;
+        pasted.reserve(subst.size());
+        for (std::size_t i = 0; i < subst.size(); ++i) {
+            if (subst[i].kind == tok_kind_t::hash_hash)
+                continue;
+
+            token_t cur = subst[i];
+            while (i + 2u < subst.size() && subst[i + 1u].kind == tok_kind_t::hash_hash) {
+                const token_t& rhs = subst[i + 2u];
+                if (is_placemarker(cur)) {
+                    cur = rhs;
+                } else if (!is_placemarker(rhs)) {
+                    cur = paste_tokens(cur, rhs, tok.offset);
+                }
+                i += 2u;
+            }
+            if (!is_placemarker(cur))
+                pasted.push_back(cur);
+        }
+
+        // Apply combined hide-set (inv_tok U close_tok U {def.name}) and leading flags.
+        u32 hs = union_hide_set(tok.aux, close_tok.aux, def.name);
+        for (std::size_t i = 0; i < pasted.size(); ++i) {
+            pasted[i].aux = hs;
+            if (i == 0) {
+                pasted[i].flags = static_cast<u8>((pasted[i].flags & ~(tf_bol | tf_space))
+                                                  | (tok.flags & (tf_bol | tf_space)));
+            }
+        }
+
+        push_front(pasted);
+    }
+}
+
+void preprocessor_t::eval_special_if_ops(std::span<const token_t> raw,
+                                         const active_file_t&     ctx,
+                                         std::vector<token_t>&    out) {
+    auto emit_num = [&](u64 v, u32 off, u8 flags) {
+        std::string s   = std::to_string(v);
+        sym_id_t    sym = m_interner.intern(s);
+        out.push_back(token_t{
+            tok_kind_t::pp_number,
+            flags,
+            static_cast<u16>(s.size()),
+            off,
+            sym,
+            0u,
+            0,
+        });
+    };
+
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        const token_t& t = raw[i];
+        if (t.kind != tok_kind_t::ident) {
+            out.push_back(t);
+            continue;
+        }
+
+        // defined X or defined(X)
+        if (t.sym == sym_pp_defined) {
+            sym_id_t target = sym_invalid;
+            if (i + 1u < raw.size() && raw[i + 1u].kind == tok_kind_t::l_paren) {
+                if (i + 2u < raw.size() && raw[i + 2u].kind == tok_kind_t::ident) {
+                    target = raw[i + 2u].sym;
+                    i += (i + 3u < raw.size() && raw[i + 3u].kind == tok_kind_t::r_paren) ? 3u : 2u;
+                }
+            } else if (i + 1u < raw.size() && raw[i + 1u].kind == tok_kind_t::ident) {
+                target = raw[i + 1u].sym;
+                ++i;
+            }
+            emit_num(target != sym_invalid && is_defined(target) ? 1u : 0u, t.offset,
+                     static_cast<u8>(t.flags & tf_space));
+            continue;
+        }
+
+        // __has_include(...) / __has_include_next(...) / __has_embed(...)
+        if (t.sym == sym_pp_has_include || t.sym == sym_pp_has_include_next || t.sym == sym_pp_has_embed) {
+            if (i + 1u < raw.size() && raw[i + 1u].kind == tok_kind_t::l_paren) {
+                std::size_t j     = i + 2u;
+                u32         depth = 1u;
+                while (j < raw.size() && depth > 0) {
+                    if (raw[j].kind == tok_kind_t::l_paren)
+                        ++depth;
+                    else if (raw[j].kind == tok_kind_t::r_paren)
+                        --depth;
+                    ++j;
+                }
+                std::span<const token_t> arg = raw.subspan(i + 2u, j - (i + 2u) - 1u);
+                std::string              hname;
+                bool                     angled = false;
+                u64                      val    = 0;
+
+                if (parse_include_target(arg, ctx, hname, angled)) {
+                    resolved_header_t rh = resolve_header(hname, angled,
+                                                          t.sym == sym_pp_has_include_next, ctx);
+                    if (rh.found) {
+                        if (t.sym == sym_pp_has_embed) {
+                            std::error_code ec;
+                            auto            sz = std::filesystem::file_size(rh.path, ec);
+                            val                = (!ec && sz == 0) ? 2u : 1u;
+                        } else {
+                            val = 1u;
+                        }
+                    }
+                }
+                emit_num(val, t.offset, static_cast<u8>(t.flags & tf_space));
+                i = j - 1u;
+                continue;
+            }
+        }
+
+        // __has_builtin / __has_attribute / __has_cpp_attribute / __has_feature / __has_extension
+        if (t.sym == sym_pp_has_builtin || t.sym == sym_pp_has_attribute
+            || t.sym == sym_pp_has_cpp_attribute || t.sym == sym_pp_has_feature
+            || t.sym == sym_pp_has_extension) {
+            if (i + 1u < raw.size() && raw[i + 1u].kind == tok_kind_t::l_paren) {
+                std::size_t j     = i + 2u;
+                u32         depth = 1u;
+                while (j < raw.size() && depth > 0) {
+                    if (raw[j].kind == tok_kind_t::l_paren)
+                        ++depth;
+                    else if (raw[j].kind == tok_kind_t::r_paren)
+                        --depth;
+                    ++j;
+                }
+                emit_num(0u, t.offset, static_cast<u8>(t.flags & tf_space));
+                i = j - 1u;
+                continue;
+            }
+        }
+
+        out.push_back(t);
+    }
+}
+
+bool preprocessor_t::eval_if_expr(std::span<const token_t> expr_toks, const active_file_t& ctx) {
+    std::vector<token_t> stage1;
+    stage1.reserve(expr_toks.size());
+    eval_special_if_ops(expr_toks, ctx, stage1);
+
+    std::vector<token_t> expanded;
+    expanded.reserve(stage1.size());
+    expand_stream(stage1, ctx, expanded, true);
+
+    // Second pass handles `defined` or `__has_*` produced by macro expansion.
+    std::vector<token_t> final_toks;
+    final_toks.reserve(expanded.size());
+    eval_special_if_ops(expanded, ctx, final_toks);
+
+    if_expr_parser_t parser(final_toks, m_interner, m_cfg.cpp_mode);
+
+    return parser.evaluate();
+}
+
+bool preprocessor_t::parse_include_target(std::span<const token_t> args,
+                                          const active_file_t&     ctx,
+                                          std::string&             out_name,
+                                          bool&                    out_angled) {
+    if (args.empty())
+        return false;
+
+    auto extract_from = [&](std::span<const token_t> seq) -> bool {
+        if (seq.empty())
+            return false;
+
+        if (seq[0].kind == tok_kind_t::str_lit) {
+            std::string_view sp = m_interner.view(seq[0].sym);
+            if (sp.size() >= 2u && sp.front() == '"' && sp.back() == '"') {
+                out_name   = std::string(sp.substr(1u, sp.size() - 2u));
+                out_angled = false;
+                return true;
+            }
+            return false;
+        }
+
+        if (seq[0].kind == tok_kind_t::less) {
+            std::string joined;
+            for (std::size_t i = 1u; i < seq.size(); ++i) {
+                if (seq[i].kind == tok_kind_t::greater) {
+                    out_name   = std::move(joined);
+                    out_angled = true;
+                    return true;
+                }
+                if (i > 1u && seq[i].has_space())
+                    joined.push_back(' ');
+                joined.append(token_spelling(seq[i], m_interner));
+            }
+            return false;
+        }
+
+        return false;
+    };
+
+    if (extract_from(args))
+        return true;
+
+    // Computed include: macro-expand arguments and retry.
+    std::vector<token_t> expanded;
+    expand_stream(args, ctx, expanded, false);
+
+    return extract_from(expanded);
+}
+
+preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_view     header_name,
+                                                                 bool                 is_angled,
+                                                                 bool                 is_next,
+                                                                 const active_file_t& ctx) {
+    resolved_header_t res;
+
+    // Check pre-tokenized .xfi overlay image first for angle includes (not #include_next).
+    if (!is_next && m_cfg.header_image != nullptr && m_cfg.header_image->is_open()) {
+        auto slice = m_cfg.header_image->find_header(header_name, m_interner);
+        if (slice.found) {
+            res.found        = true;
+            res.from_image   = true;
+            res.path         = std::string("<xfi>/") + std::string(header_name);
+            res.image_tokens = slice.tokens;
+            return res;
+        }
+    }
+
+    std::filesystem::path req(header_name);
+    if (req.is_absolute()) {
+        if (file_exists_regular(req)) {
+            res.found = true;
+            res.path  = normalize_path(req);
+            res.dir   = parent_dir(res.path);
+        }
+        return res;
+    }
+
+    // Quote include checks current file's directory first (unless #include_next).
+    if (!is_angled && !is_next && !ctx.dir.empty()) {
+        std::filesystem::path cand = std::filesystem::path(ctx.dir) / req;
+        if (file_exists_regular(cand)) {
+            res.found      = true;
+            res.path       = normalize_path(cand);
+            res.dir        = parent_dir(res.path);
+            res.search_idx = -1;
+            return res;
+        }
+    }
+
+    int start_idx = is_next ? (ctx.search_idx + 1) : 0;
+    int idx       = 0;
+
+    auto try_dir = [&](const std::string& d) -> bool {
+        int cur_idx = idx++;
+        if (cur_idx < start_idx)
+            return false;
+
+        std::filesystem::path cand = std::filesystem::path(d) / req;
+        if (file_exists_regular(cand)) {
+            res.found      = true;
+            res.path       = normalize_path(cand);
+            res.dir        = parent_dir(res.path);
+            res.search_idx = cur_idx;
+            return true;
+        }
+
+        return false;
+    };
+
+    for (const std::string& d : m_cfg.include_dirs) {
+        if (try_dir(d))
+            return res;
+    }
+    for (const std::string& d : m_cfg.system_dirs) {
+        if (try_dir(d))
+            return res;
+    }
+
+    return res;
+}
+
+void preprocessor_t::handle_include(std::span<const token_t> args,
+                                    bool                     is_next,
+                                    const active_file_t&     ctx,
+                                    std::vector<token_t>&    out) {
+    std::string hname;
+    bool        angled = false;
+    u32         err_off = args.empty() ? 0u : args[0].offset;
+
+    if (!parse_include_target(args, ctx, hname, angled)) {
+        m_diag.error(span_t{err_off, err_off + 1u}, "expected \"FILENAME\" or <FILENAME> in #include");
+        return;
+    }
+
+    if (m_include_depth >= 200u) {
+        m_diag.fatal(span_t{err_off, err_off + 1u}, "#include nested too deeply");
+        return;
+    }
+
+    resolved_header_t rh = resolve_header(hname, angled, is_next, ctx);
+    if (!rh.found) {
+        m_diag.error(span_t{err_off, err_off + 1u},
+                     "'" + hname + "' file not found");
+        return;
+    }
+
+    if (m_pragma_once.contains(rh.path)) {
+        ++m_guard_skips;
+        return;
+    }
+
+    if (rh.from_image) {
+        ++m_image_hits;
+        active_file_t child;
+        child.canonical_path = rh.path;
+
+        ++m_include_depth;
+        process_token_stream(rh.image_tokens, child, out);
+        --m_include_depth;
+        return;
+    }
+
+    auto it = m_file_cache.find(rh.path);
+    if (it != m_file_cache.end()) {
+        const cached_file_t& cf = it->second;
+        if (cf.pragma_once || (cf.guard_sym != sym_invalid && is_defined(cf.guard_sym))) {
+            ++m_guard_skips;
+            return;
+        }
+        ++m_cache_hits;
+
+        active_file_t child;
+        child.file_id        = cf.file_id;
+        child.canonical_path = rh.path;
+        child.dir            = rh.dir;
+        child.search_idx     = rh.search_idx;
+
+        ++m_include_depth;
+        process_token_stream(cf.tokens, child, out);
+        --m_include_depth;
+        return;
+    }
+
+    auto loaded = m_sm.load_file(rh.path);
+    if (!loaded.has_value()) {
+        m_diag.error(span_t{err_off, err_off + 1u}, loaded.error());
+        return;
+    }
+
+    file_id_t     fid = *loaded;
+    lex_options_t lopts;
+    lopts.link_brackets = false;
+    lopts.emit_eof      = false;
+    lopts.cpp_mode      = m_cfg.cpp_mode;
+    lex_result_t  lex   = lex_buffer(m_sm.content(fid), m_sm.base_offset(fid), m_interner, &m_diag, lopts);
+
+    cached_file_t cf;
+    cf.file_id        = fid;
+    cf.has_directives = lex.has_directives;
+    cf.guard_sym      = detect_include_guard(lex.tokens);
+    cf.tokens         = std::move(lex.tokens);
+
+    auto [ins_it, _] = m_file_cache.emplace(rh.path, std::move(cf));
+
+    active_file_t child;
+    child.file_id        = fid;
+    child.canonical_path = rh.path;
+    child.dir            = rh.dir;
+    child.search_idx     = rh.search_idx;
+
+    ++m_include_depth;
+    process_token_stream(ins_it->second.tokens, child, out);
+    --m_include_depth;
+}
+
+void preprocessor_t::handle_embed(std::span<const token_t> args,
+                                  const active_file_t&     ctx,
+                                  std::vector<token_t>&    out) {
+    u32 err_off = args.empty() ? 0u : args[0].offset;
+
+    // Separate target header name from optional embed parameters (limit, prefix, suffix, if_empty).
+    std::size_t target_end = 0;
+    if (!args.empty() && args[0].kind == tok_kind_t::str_lit) {
+        target_end = 1u;
+    } else if (!args.empty() && args[0].kind == tok_kind_t::less) {
+        for (std::size_t i = 1u; i < args.size(); ++i) {
+            if (args[i].kind == tok_kind_t::greater) {
+                target_end = i + 1u;
+                break;
+            }
+        }
+    }
+
+    std::string hname;
+    bool        angled = false;
+    if (target_end == 0 || !parse_include_target(args.subspan(0, target_end), ctx, hname, angled)) {
+        m_diag.error(span_t{err_off, err_off + 1u}, "expected filename in #embed");
+        return;
+    }
+
+    resolved_header_t rh = resolve_header(hname, angled, false, ctx);
+    if (!rh.found || rh.from_image) {
+        m_diag.error(span_t{err_off, err_off + 1u}, "embed resource '" + hname + "' not found");
+        return;
+    }
+
+    bool                 has_limit = false;
+    u64                  limit_val = 0;
+    std::vector<token_t> prefix_toks;
+    std::vector<token_t> suffix_toks;
+    std::vector<token_t> empty_toks;
+
+    std::span<const token_t> params = args.subspan(target_end);
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        if (params[i].kind != tok_kind_t::ident)
+            continue;
+        sym_id_t pname = params[i].sym;
+        if (i + 1u < params.size() && params[i + 1u].kind == tok_kind_t::l_paren) {
+            std::size_t j     = i + 2u;
+            u32         depth = 1u;
+            while (j < params.size() && depth > 0) {
+                if (params[j].kind == tok_kind_t::l_paren)
+                    ++depth;
+                else if (params[j].kind == tok_kind_t::r_paren)
+                    --depth;
+                ++j;
+            }
+            std::span<const token_t> inner = params.subspan(i + 2u, j - (i + 2u) - 1u);
+            if (pname == sym_pp_limit) {
+                std::vector<token_t> exp;
+                expand_stream(inner, ctx, exp, true);
+                if (!exp.empty() && exp[0].kind == tok_kind_t::pp_number) {
+                    bool uns = false;
+                    parse_int_literal(m_interner.view(exp[0].sym), limit_val, uns);
+                    has_limit = true;
+                }
+            } else if (pname == sym_pp_prefix) {
+                expand_stream(inner, ctx, prefix_toks, false);
+            } else if (pname == sym_pp_suffix) {
+                expand_stream(inner, ctx, suffix_toks, false);
+            } else if (pname == sym_pp_if_empty) {
+                expand_stream(inner, ctx, empty_toks, false);
+            }
+            i = j - 1u;
+        }
+    }
+
+    std::ifstream in(rh.path, std::ios::in | std::ios::binary);
+    if (!in) {
+        m_diag.error(span_t{err_off, err_off + 1u}, "cannot open embed resource '" + rh.path + "'");
+        return;
+    }
+
+    std::vector<u8> bytes;
+    char            buf[4096];
+    while (in) {
+        std::size_t want = sizeof(buf);
+        if (has_limit) {
+            if (bytes.size() >= limit_val)
+                break;
+            want = std::min<std::size_t>(want, static_cast<std::size_t>(limit_val - bytes.size()));
+        }
+        in.read(buf, static_cast<std::streamsize>(want));
+        std::streamsize got = in.gcount();
+        if (got > 0)
+            bytes.insert(bytes.end(), reinterpret_cast<u8*>(buf), reinterpret_cast<u8*>(buf) + got);
+    }
+
+    if (bytes.empty()) {
+        out.insert(out.end(), empty_toks.begin(), empty_toks.end());
+        return;
+    }
+
+    out.insert(out.end(), prefix_toks.begin(), prefix_toks.end());
+
+    // Cache symbol IDs for "0".."255".
+    sym_id_t byte_syms[256]{};
+    for (std::size_t idx = 0; idx < bytes.size(); ++idx) {
+        if (idx > 0) {
+            out.push_back(token_t{tok_kind_t::comma, tf_none, 1u, err_off, sym_invalid, 0u, 0});
+        }
+        u8 b = bytes[idx];
+        if (byte_syms[b] == sym_invalid)
+            byte_syms[b] = m_interner.intern(std::to_string(b));
+
+        u8 flags = idx > 0 ? tf_space : tf_none;
+        out.push_back(token_t{
+            tok_kind_t::pp_number,
+            flags,
+            static_cast<u16>(m_interner.view(byte_syms[b]).size()),
+            err_off,
+            byte_syms[b],
+            0u,
+            0,
+        });
+    }
+
+    out.insert(out.end(), suffix_toks.begin(), suffix_toks.end());
+}
+
+void preprocessor_t::handle_pragma_tokens(std::span<const token_t> toks, const active_file_t& ctx) {
+    if (toks.empty())
+        return;
+
+    if (toks[0].kind == tok_kind_t::ident && toks[0].sym == sym_pp_once) {
+        if (!ctx.canonical_path.empty())
+            m_pragma_once.insert(ctx.canonical_path);
+        auto it = m_file_cache.find(ctx.canonical_path);
+        if (it != m_file_cache.end())
+            it->second.pragma_once = true;
+    }
+}
+
+void preprocessor_t::handle_directive(std::span<const token_t>   line,
+                                      active_file_t&             ctx,
+                                      std::vector<cond_frame_t>& conds,
+                                      std::vector<token_t>&      out) {
+    if (line.size() < 2u || line[1].kind != tok_kind_t::ident)
+        return;
+
+    sym_id_t                 dir  = line[1].sym;
+    std::span<const token_t> args = line.subspan(2u);
+    bool                     act  = cond_is_active(conds);
+
+    // Conditional directives are processed even in inactive blocks to track nesting.
+    if (dir == sym_kw_if || dir == sym_pp_ifdef || dir == sym_pp_ifndef) {
+        cond_frame_t f;
+        f.parent_active = act;
+        if (act) {
+            bool truth = false;
+            if (dir == sym_kw_if) {
+                truth = eval_if_expr(args, ctx);
+            } else if (dir == sym_pp_ifdef) {
+                truth = !args.empty() && args[0].kind == tok_kind_t::ident && is_defined(args[0].sym);
+            } else {
+                truth = !args.empty() && args[0].kind == tok_kind_t::ident && !is_defined(args[0].sym);
+            }
+            f.this_active  = truth;
+            f.branch_taken = truth;
+        } else {
+            f.this_active  = false;
+            f.branch_taken = true;
+        }
+        conds.push_back(f);
+        return;
+    }
+
+    if (dir == sym_pp_elif || dir == sym_pp_elifdef || dir == sym_pp_elifndef) {
+        if (conds.empty() || conds.back().seen_else) {
+            m_diag.error(span_t{line[1].offset, line[1].offset + 4u}, "misplaced #elif directive");
+            return;
+        }
+        cond_frame_t& f = conds.back();
+        if (!f.parent_active || f.branch_taken) {
+            f.this_active = false;
+            return;
+        }
+        bool truth = false;
+        if (dir == sym_pp_elif) {
+            truth = eval_if_expr(args, ctx);
+        } else if (dir == sym_pp_elifdef) {
+            truth = !args.empty() && args[0].kind == tok_kind_t::ident && is_defined(args[0].sym);
+        } else {
+            truth = !args.empty() && args[0].kind == tok_kind_t::ident && !is_defined(args[0].sym);
+        }
+        f.this_active  = truth;
+        f.branch_taken = truth;
+        return;
+    }
+
+    if (dir == sym_kw_else) {
+        if (conds.empty() || conds.back().seen_else) {
+            m_diag.error(span_t{line[1].offset, line[1].offset + 4u}, "misplaced #else directive");
+            return;
+        }
+        cond_frame_t& f = conds.back();
+        f.seen_else     = true;
+        f.this_active   = f.parent_active && !f.branch_taken;
+        f.branch_taken  = true;
+        return;
+    }
+
+    if (dir == sym_pp_endif) {
+        if (conds.empty()) {
+            m_diag.error(span_t{line[1].offset, line[1].offset + 5u}, "#endif without #if");
+            return;
+        }
+        conds.pop_back();
+        return;
+    }
+
+    if (!act)
+        return;
+
+    if (dir == sym_pp_define) {
+        if (args.empty() || args[0].kind != tok_kind_t::ident) {
+            m_diag.error(span_t{line[1].offset, line[1].offset + 6u}, "macro name must be an identifier");
+            return;
+        }
+
+        macro_def_t def;
+        def.name            = args[0].sym;
+        std::size_t body_at = 1u;
+
+        // Function-like macro ONLY if '(' immediately follows name with NO whitespace.
+        if (args.size() > 1u && args[1].kind == tok_kind_t::l_paren && !args[1].has_space()) {
+            def.is_func_like = true;
+            std::size_t i    = 2u;
+            while (i < args.size() && args[i].kind != tok_kind_t::r_paren) {
+                if (args[i].kind == tok_kind_t::ellipsis) {
+                    def.is_variadic = true;
+                    def.va_param    = sym_pp_va_args;
+                    ++i;
+                } else if (args[i].kind == tok_kind_t::ident) {
+                    sym_id_t pname = args[i].sym;
+                    ++i;
+                    if (i < args.size() && args[i].kind == tok_kind_t::ellipsis) {
+                        def.is_variadic = true;
+                        def.va_param    = pname;
+                        ++i;
+                    } else {
+                        def.params.push_back(pname);
+                    }
+                }
+                if (i < args.size() && args[i].kind == tok_kind_t::comma)
+                    ++i;
+            }
+            body_at = i < args.size() ? i + 1u : args.size();
+        }
+
+        if (body_at < args.size()) {
+            def.body.assign(args.begin() + static_cast<std::ptrdiff_t>(body_at), args.end());
+            def.body[0].flags &= static_cast<u8>(~(tf_bol | tf_space));
+        }
+
+        register_macro(std::move(def));
+        return;
+    }
+
+    if (dir == sym_pp_undef) {
+        if (!args.empty() && args[0].kind == tok_kind_t::ident)
+            unregister_macro(args[0].sym);
+        return;
+    }
+
+    if (dir == sym_pp_include || dir == sym_pp_include_next) {
+        handle_include(args, dir == sym_pp_include_next, ctx, out);
+        return;
+    }
+
+    if (dir == sym_pp_embed) {
+        handle_embed(args, ctx, out);
+        return;
+    }
+
+    if (dir == sym_pp_pragma) {
+        handle_pragma_tokens(args, ctx);
+        return;
+    }
+
+    if (dir == sym_pp_line) {
+        std::vector<token_t> exp;
+        expand_stream(args, ctx, exp, false);
+        if (!exp.empty() && exp[0].kind == tok_kind_t::pp_number) {
+            u64  target_line = 0;
+            bool uns         = false;
+            if (parse_int_literal(m_interner.view(exp[0].sym), target_line, uns)) {
+                line_col_t loc = m_sm.resolve(line[1].offset);
+                u32        cur = loc.valid() ? loc.line + 1u : 1u;
+                ctx.line_bias  = static_cast<u32>(target_line) - cur;
+            }
+            if (exp.size() > 1u && exp[1].kind == tok_kind_t::str_lit)
+                ctx.line_file = unescape_string_lit(m_interner.view(exp[1].sym));
+        }
+        return;
+    }
+
+    if (dir == sym_pp_error || dir == sym_pp_warning) {
+        std::string msg;
+        for (std::size_t i = 0; i < args.size(); ++i) {
+            if (i > 0 && args[i].has_space())
+                msg.push_back(' ');
+            msg.append(token_spelling(args[i], m_interner));
+        }
+        if (dir == sym_pp_error)
+            m_diag.error(span_t{line[1].offset, line[1].offset + 5u}, msg);
+        else
+            m_diag.warning(span_t{line[1].offset, line[1].offset + 7u}, msg);
+        return;
+    }
+}
+
+void preprocessor_t::process_token_stream(std::span<const token_t> toks,
+                                          active_file_t&           ctx,
+                                          std::vector<token_t>&    out) {
+    std::vector<cond_frame_t> conds;
+    std::size_t               i = 0;
+
+    while (i < toks.size()) {
+        if (toks[i].at_bol() && toks[i].kind == tok_kind_t::hash) {
+            std::size_t end = i + 1u;
+            while (end < toks.size() && !toks[end].at_bol())
+                ++end;
+
+            handle_directive(toks.subspan(i, end - i), ctx, conds, out);
+            i = end;
+            continue;
+        }
+
+        if (!cond_is_active(conds)) {
+            ++i;
+            while (i < toks.size() && !(toks[i].at_bol() && toks[i].kind == tok_kind_t::hash))
+                ++i;
+            continue;
+        }
+
+        // Gather contiguous non-directive tokens (supports multi-line macro calls).
+        std::size_t start      = i;
+        bool        needs_exp  = false;
+        while (i < toks.size() && !(toks[i].at_bol() && toks[i].kind == tok_kind_t::hash)) {
+            if (toks[i].kind == tok_kind_t::ident
+                && (is_maybe_macro(toks[i].sym) || toks[i].sym == sym_pp_pragma_op)) {
+                needs_exp = true;
+            }
+            ++i;
+        }
+
+        std::span<const token_t> chunk = toks.subspan(start, i - start);
+        if (!needs_exp) {
+            out.insert(out.end(), chunk.begin(), chunk.end());
+        } else {
+            expand_stream(chunk, ctx, out, false);
+        }
+    }
+
+    if (!conds.empty())
+        m_diag.error(span_t{}, "unterminated conditional directive");
+}
+
+std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
+    std::string_view src  = m_sm.content(root_file);
+    std::string      name = std::string(m_sm.filename(root_file));
+    m_base_file           = name;
+
+    lex_options_t lopts;
+    lopts.link_brackets = false;
+    lopts.emit_eof      = false;
+    lopts.cpp_mode      = m_cfg.cpp_mode;
+    lex_result_t  lex   = lex_buffer(src, m_sm.base_offset(root_file), m_interner, &m_diag, lopts);
+
+    // Zero-copy preprocessor bypass when no '#' directives and no active macro hits.
+    if (!lex.has_directives) {
+        bool any_macro = false;
+        for (const token_t& t : lex.tokens) {
+            if (t.kind == tok_kind_t::ident
+                && (is_maybe_macro(t.sym) || t.sym == sym_pp_pragma_op)) {
+                any_macro = true;
+                break;
+            }
+        }
+        if (!any_macro) {
+            lex.tokens.push_back(token_t{
+                tok_kind_t::eof,
+                tf_none,
+                0u,
+                m_sm.base_offset(root_file) + static_cast<u32>(src.size()),
+                sym_invalid,
+                0u,
+                0,
+            });
+            if (m_cfg.link_brackets)
+                link_bracket_tokens(lex.tokens.span());
+            return std::vector<token_t>(lex.tokens.begin(), lex.tokens.end());
+        }
+    }
+
+    active_file_t root_ctx;
+    root_ctx.file_id        = root_file;
+    root_ctx.canonical_path = name;
+    root_ctx.dir            = parent_dir(name);
+    root_ctx.search_idx     = -1;
+
+    std::vector<token_t> out;
+    out.reserve(lex.tokens.size() + 64u);
+
+    process_token_stream(lex.tokens, root_ctx, out);
+
+    out.push_back(token_t{
+        tok_kind_t::eof,
+        tf_none,
+        0u,
+        m_sm.base_offset(root_file) + static_cast<u32>(src.size()),
+        sym_invalid,
+        0u,
+        0,
+    });
+
+    if (m_cfg.link_brackets)
+        link_bracket_tokens(out);
+
+    return out;
+}
+
+std::string format_preprocessed(std::span<const token_t> tokens, const interner_t& interner) {
+    std::string out;
+    out.reserve(tokens.size() * 6u);
+
+    bool    has_prev = false;
+    token_t prev{};
+
+    for (const token_t& tok : tokens) {
+        if (tok.kind == tok_kind_t::eof)
+            break;
+
+        if (has_prev) {
+            if (tok.at_bol()) {
+                out.push_back('\n');
+            } else if (needs_separator(prev, tok, interner)) {
+                out.push_back(' ');
+            }
+        }
+
+        out.append(token_spelling(tok, interner));
+        prev     = tok;
+        has_prev = true;
+    }
+
+    if (has_prev)
+        out.push_back('\n');
+
+    return out;
+}
+
+} // namespace xf

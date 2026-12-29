@@ -30,6 +30,22 @@ test_diag = executable(
 )
 test('source_map_and_diag', test_diag)
 
+test_lexer = executable(
+    'test_lexer',
+    files('test_lexer.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_lex_dep],
+)
+test('lexer', test_lexer)
+
+test_pp = executable(
+    'test_pp',
+    files('test_pp.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_lex_dep],
+)
+test('preprocessor_and_xfi', test_pp)
+
 bench_support = executable(
     'bench_support',
     files('bench_support.cc'),
@@ -38,10 +54,25 @@ bench_support = executable(
 )
 test('bench_support_smoke', bench_support, args: ['--smoke'])
 
+bench_lex = executable(
+    'bench_lex',
+    files('bench_lex.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_lex_dep],
+)
+test('bench_lex_smoke', bench_lex, args: ['--smoke'])
+
 python3 = find_program('python3')
 test(
     'diff_harness_self_test',
     python3,
     args: [files('test_diff_harness.py'), '--xf', xf_exe.full_path()],
     depends: [xf_exe],
+)
+
+test(
+    'pp_diff_vs_clang',
+    python3,
+    args: [files('test_pp_diff.py'), '--xf', xf_exe.full_path(), '--xf-img', xf_img_exe.full_path()],
+    depends: [xf_exe, xf_img_exe],
 )

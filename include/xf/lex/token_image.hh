@@ -1,0 +1,104 @@
+#pragma once
+
+#include <expected>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "xf/lex/token.hh"
+#include "xf/support/interner.hh"
+#include "xf/support/types.hh"
+
+namespace xf {
+
+inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '1'};
+inline constexpr u32  xfi_version  = 1u;
+
+struct xfi_header_t {
+    char magic[8];
+    u32  version;
+    u32  flags;
+    u64  blob_offset;
+    u32  blob_size;
+    u32  sym_count;
+    u64  offsets_offset;
+    u64  slots_offset;
+    u32  slot_count;
+    u32  header_count;
+    u64  headers_offset;
+    u64  tokens_offset;
+    u64  total_tokens;
+};
+
+static_assert(sizeof(xfi_header_t) == 80);
+
+struct xfi_header_entry_t {
+    sym_id_t name_sym;
+    u32      flags; // bit 0: has_directives
+    u32      token_begin;
+    u32      token_count;
+};
+
+static_assert(sizeof(xfi_header_entry_t) == 16);
+
+class token_image_builder_t {
+public:
+    explicit token_image_builder_t(bool cpp_mode = true);
+
+    void add_header(std::string_view logical_name, std::string_view source_text);
+
+    std::expected<void, std::string> write_file(std::string_view path) const;
+
+    u32 header_count() const noexcept { return static_cast<u32>(m_headers.size()); }
+    u32 symbol_count() const noexcept { return m_interner.size(); }
+    u64 token_count() const noexcept { return m_tokens.size(); }
+
+private:
+    bool                            m_cpp_mode = true;
+    interner_t                      m_interner;
+    std::vector<xfi_header_entry_t> m_headers;
+    std::vector<token_t>            m_tokens;
+};
+
+class token_image_file_t {
+public:
+    token_image_file_t() noexcept = default;
+    ~token_image_file_t() noexcept;
+
+    token_image_file_t(const token_image_file_t&)            = delete;
+    token_image_file_t& operator=(const token_image_file_t&) = delete;
+
+    token_image_file_t(token_image_file_t&& other) noexcept;
+    token_image_file_t& operator=(token_image_file_t&& other) noexcept;
+
+    static std::expected<token_image_file_t, std::string> open(std::string_view path);
+
+    void close() noexcept;
+
+    bool                 is_open() const noexcept { return m_map != nullptr; }
+    interner_base_view_t interner_base() const noexcept { return m_base; }
+
+    struct header_slice_t {
+        std::span<const token_t> tokens;
+        bool                     has_directives = false;
+        bool                     found          = false;
+    };
+
+    header_slice_t find_header(sym_id_t name_sym) const noexcept;
+    header_slice_t find_header(std::string_view name, const interner_t& interner) const noexcept;
+
+    u32 header_count() const noexcept { return m_header_count; }
+    u64 total_tokens() const noexcept { return m_total_tokens; }
+
+private:
+    void*                     m_map          = nullptr;
+    std::size_t               m_map_size     = 0;
+    interner_base_view_t      m_base{};
+    const xfi_header_entry_t* m_headers      = nullptr;
+    u32                       m_header_count = 0;
+    const token_t*            m_tokens       = nullptr;
+    u64                       m_total_tokens = 0;
+};
+
+} // namespace xf
