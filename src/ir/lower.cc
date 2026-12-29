@@ -136,7 +136,7 @@ abi_sig_t lowerer_t::classify_method_type_sig(const type_t* fn_ty, bool has_vtt)
 }
 
 abi_sig_t lowerer_t::classify_decl_sig(decl_t* d) const {
-    if (d != nullptr && d->is_method() && (d->cxx_flags & df_static_member) == 0)
+    if (d != nullptr && d->is_method() && (d->cxx_flags & df_static_member) == 0 && !d->has_explicit_obj())
         return classify_method_type_sig(d->type, false);
 
     return classify_func_sig(d != nullptr ? d->type : nullptr, m_mod.target, m_tu.types.char_is_signed());
@@ -183,7 +183,7 @@ u32 lowerer_t::ensure_func(decl_t* d) {
         || (d->parent_rec != nullptr && d->parent_rec->is_lambda)) {
         fn.linkage = linkage_t::internal;
     } else if (m_tu.cpp_mode && ((d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
-                                 || d->is_constexpr())) {
+                                 || (d->cxx_flags & df_is_template_inst) != 0 || d->is_constexpr())) {
         fn.linkage = linkage_t::linkonce_odr;
         if (!fn.is_declaration)
             fn.comdat = name;
@@ -1107,6 +1107,12 @@ lowerer_t::lval_t lowerer_t::lower_lval(const expr_t* e) {
         break;
 
     case expr_kind_t::call:
+        if (e->is_glvalue()) {
+            u32 ptr = lower_call(e);
+            return lval_t{ptr, e->type, nullptr, false};
+        }
+        break;
+
     case expr_kind_t::member_call:
         if (e->is_glvalue()) {
             u32 ptr = lower_expr(e);
@@ -1353,6 +1359,14 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         return emit_const_int(val_ty_t::i32, 0u);
     }
 
+    if (name == "__builtin_is_constant_evaluated") {
+        return emit_const_int(val_ty_t::i8, 0u);
+    }
+
+    if (name == "__builtin_assume") {
+        return emit_const_int(val_ty_t::i32, 0u);
+    }
+
     if (name == "__builtin_memcpy" && argc >= 3u) {
         u32 dst = lower_expr(args[0]);
         u32 src = lower_expr(args[1]);
@@ -1367,6 +1381,92 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         u32 len = emit_cast(lower_expr(args[2]), args[2]->type, m_tu.types.ulong_ty());
         emit_memset(dst, val, len, 1u);
         return dst;
+    }
+
+    if ((name == "__builtin_addressof" || name == "__builtin_launder") && argc >= 1u) {
+        if (name == "__builtin_addressof")
+            return lower_lval(args[0]).addr;
+        return lower_expr(args[0]);
+    }
+
+    if (name == "__builtin_isnan" && argc >= 1u) {
+        u32      v  = lower_expr(args[0]);
+        val_ty_t ft = cur_fn().insts[v].ty;
+        if (!is_float_ty(ft))
+            return emit_const_int(val_ty_t::i32, 0u);
+        u32 eq = emit_binop(op_t::fcmp_oeq, val_ty_t::i1, v, v);
+        u32 nn = emit_binop(op_t::xor_op, val_ty_t::i1, eq, emit_const_int(val_ty_t::i1, 1u));
+        return emit_unop(op_t::zext, val_ty_t::i32, nn);
+    }
+
+    if (name == "__builtin_isfinite" && argc >= 1u) {
+        u32      v  = lower_expr(args[0]);
+        val_ty_t ft = cur_fn().insts[v].ty;
+        if (!is_float_ty(ft))
+            return emit_const_int(val_ty_t::i32, 1u);
+        u32 diff = emit_binop(op_t::fsub, ft, v, v);
+        u32 zero = emit_const_float(ft, 0.0);
+        u32 fin  = emit_binop(op_t::fcmp_oeq, val_ty_t::i1, diff, zero);
+        return emit_unop(op_t::zext, val_ty_t::i32, fin);
+    }
+
+    if (name == "__builtin_isinf" && argc >= 1u) {
+        u32      v  = lower_expr(args[0]);
+        val_ty_t ft = cur_fn().insts[v].ty;
+        if (!is_float_ty(ft))
+            return emit_const_int(val_ty_t::i32, 0u);
+        u32 not_nan = emit_binop(op_t::fcmp_oeq, val_ty_t::i1, v, v);
+        u32 diff    = emit_binop(op_t::fsub, ft, v, v);
+        u32 zero    = emit_const_float(ft, 0.0);
+        u32 fin     = emit_binop(op_t::fcmp_oeq, val_ty_t::i1, diff, zero);
+        u32 not_fin = emit_binop(op_t::xor_op, val_ty_t::i1, fin, emit_const_int(val_ty_t::i1, 1u));
+        u32 inf     = emit_binop(op_t::and_op, val_ty_t::i1, not_nan, not_fin);
+        return emit_unop(op_t::zext, val_ty_t::i32, inf);
+    }
+
+    if (name == "__builtin_isnormal" && argc >= 1u) {
+        u32      v  = lower_expr(args[0]);
+        val_ty_t ft = cur_fn().insts[v].ty;
+        if (!is_float_ty(ft))
+            return emit_const_int(val_ty_t::i32, 0u);
+        u32 diff = emit_binop(op_t::fsub, ft, v, v);
+        u32 zero = emit_const_float(ft, 0.0);
+        u32 fin  = emit_binop(op_t::fcmp_oeq, val_ty_t::i1, diff, zero);
+        u32 nz   = emit_binop(op_t::fcmp_one, val_ty_t::i1, v, zero);
+        u32 norm = emit_binop(op_t::and_op, val_ty_t::i1, fin, nz);
+        return emit_unop(op_t::zext, val_ty_t::i32, norm);
+    }
+
+    if (name == "__builtin_signbit" && argc >= 1u) {
+        u32      v  = lower_expr(args[0]);
+        val_ty_t ft = cur_fn().insts[v].ty;
+        if (ft == val_ty_t::f32) {
+            u32 bits = emit_unop(op_t::bitcast, val_ty_t::i32, v);
+            return emit_binop(op_t::lshr, val_ty_t::i32, bits, emit_const_int(val_ty_t::i32, 31u));
+        }
+        if (ft == val_ty_t::f64) {
+            u32 bits = emit_unop(op_t::bitcast, val_ty_t::i64, v);
+            u32 sb   = emit_binop(op_t::lshr, val_ty_t::i64, bits, emit_const_int(val_ty_t::i64, 63u));
+            return emit_unop(op_t::trunc, val_ty_t::i32, sb);
+        }
+        u32 zero = emit_const_float(ft, 0.0);
+        u32 neg  = emit_binop(op_t::fcmp_olt, val_ty_t::i1, v, zero);
+        return emit_unop(op_t::zext, val_ty_t::i32, neg);
+    }
+
+    if ((name == "__builtin_fabs" || name == "__builtin_fabsf" || name == "__builtin_fabsl") && argc >= 1u) {
+        u32      v    = lower_expr(args[0]);
+        val_ty_t ft   = cur_fn().insts[v].ty;
+        u32      zero = emit_const_float(ft, 0.0);
+        u32      neg  = emit_binop(op_t::fsub, ft, zero, v);
+        u32      ltz  = emit_binop(op_t::fcmp_olt, val_ty_t::i1, v, zero);
+        inst_t   sel;
+        sel.op = op_t::select;
+        sel.ty = ft;
+        sel.ops.push_back(ltz);
+        sel.ops.push_back(neg);
+        sel.ops.push_back(v);
+        return emit(std::move(sel));
     }
 
     return invalid_id;
@@ -1484,7 +1584,15 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         return emit_const_int(lower_scalar_type(e->type), e->uval);
 
     case expr_kind_t::bool_lit:
+    case expr_kind_t::noexcept_ex:
         return emit_const_int(val_ty_t::i8, e->uval != 0u ? 1u : 0u);
+
+    case expr_kind_t::bit_cast_ex: {
+        u32 slot = emit_entry_alloca(std::max<u64>(8u, std::max(e->type->size, e->cast.operand->type->size)), 8u);
+        u32 sv   = lower_expr(e->cast.operand);
+        store_lval(lval_t{slot, e->cast.operand->type->non_ref(), nullptr, false}, sv, e->cast.operand->type);
+        return load_lval(lval_t{slot, e->type, nullptr, false});
+    }
 
     case expr_kind_t::nullptr_lit:
         return emit_null_ptr();
@@ -1527,8 +1635,12 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         return emit(std::move(ins));
     }
 
-    case expr_kind_t::call:
-        return lower_call(e);
+    case expr_kind_t::call: {
+        u32 r = lower_call(e);
+        if (e->is_glvalue() && e->type != nullptr && !e->type->is_record() && !e->type->is_void())
+            return load_lval(lval_t{r, e->type, nullptr, false});
+        return r;
+    }
 
     case expr_kind_t::this_ex:
     case expr_kind_t::member_call:
@@ -1793,6 +1905,23 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
             return emit_unop(op_t::zext, lower_scalar_type(e->type), cmp_i1);
         }
 
+        if (op == binary_op_t::spaceship) {
+            type_t* common = (lt->is_enum() && rt->is_enum())
+                                 ? lt
+                                 : (lt->is_pointer() ? lt : m_tu.types.usual_arithmetic(lt, rt));
+            u32     lc     = emit_cast(lv, lt, common);
+            u32     rc     = emit_cast(rv, rt, common);
+            bool    fp     = common->is_floating();
+            bool    sgn    = type_is_signed(common);
+            op_t    lt_op  = fp ? op_t::fcmp_olt : (common->is_pointer() || !sgn ? op_t::icmp_ult : op_t::icmp_slt);
+            op_t    gt_op  = fp ? op_t::fcmp_ogt : (common->is_pointer() || !sgn ? op_t::icmp_ugt : op_t::icmp_sgt);
+            u32     is_lt  = emit_binop(lt_op, val_ty_t::i1, lc, rc);
+            u32     is_gt  = emit_binop(gt_op, val_ty_t::i1, lc, rc);
+            u32     gt_i32 = emit_unop(op_t::zext, val_ty_t::i32, is_gt);
+            u32     lt_i32 = emit_unop(op_t::zext, val_ty_t::i32, is_lt);
+            return emit_binop(op_t::sub, val_ty_t::i32, gt_i32, lt_i32);
+        }
+
         type_t*  res_ty = e->type;
         u32      lc     = emit_cast(lv, lt, res_ty);
         u32      rc     = emit_cast(rv, rt, res_ty);
@@ -1884,6 +2013,13 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
         while (!m_cleanups.empty() && m_cleanups.back().scope_depth > prev_depth)
             m_cleanups.pop_back();
         m_scope_depth = prev_depth;
+        return;
+    }
+
+    case stmt_kind_t::if_consteval_st: {
+        // Runtime lowering: `if consteval` takes else_st; `if !consteval` takes then_st!
+        bool is_neg = (s->flags & 1u) != 0u;
+        lower_stmt(is_neg ? s->if_s.then_st : s->if_s.else_st);
         return;
     }
 
@@ -2175,8 +2311,8 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
     }
 
     case stmt_kind_t::return_st: {
-        const abi_arg_t& ret_abi = cur_fn().sig.ret;
-        u32              ret_val = invalid_id;
+        const abi_arg_t ret_abi = cur_fn().sig.ret;
+        u32             ret_val = invalid_id;
 
         if (s->expr != nullptr && ret_abi.kind != abi_kind_t::ignore) {
             if (m_cur_ret_ty != nullptr && m_cur_ret_ty->is_reference()) {
@@ -2300,7 +2436,7 @@ void lowerer_t::lower_func_body(decl_t* d) {
     }
 
     u32 sig_offset = 0u;
-    if (d->is_method() && (d->cxx_flags & df_static_member) == 0) {
+    if (d->is_method() && (d->cxx_flags & df_static_member) == 0 && !d->has_explicit_obj()) {
         inst_t p;
         p.op        = op_t::param;
         p.ty        = val_ty_t::ptr;
@@ -2371,6 +2507,7 @@ module_t lowerer_t::run() {
                                && !d->type->record->is_trivially_destructible;
                 if (m_tu.cpp_mode && (!is_const_init_expr(d->type, d->init) || needs_dtor)) {
                     m_mod.globals[gid].is_declaration = false;
+                    m_mod.globals[gid].is_const       = false;
                     m_dyn_init_globals.push_back(d);
                 } else {
                     fill_global_init(m_mod.globals[gid], d->type, d->init);
@@ -2379,6 +2516,7 @@ module_t lowerer_t::run() {
                        && d->type->record != nullptr && !d->type->record->is_trivially_destructible
                        && m_inited_globals.insert(gid).second) {
                 m_mod.globals[gid].is_declaration = false;
+                m_mod.globals[gid].is_const       = false;
                 m_dyn_init_globals.push_back(d);
             }
         } else if (d->kind == decl_kind_t::func_decl && (d->fn.body != nullptr || d->is_defaulted())) {

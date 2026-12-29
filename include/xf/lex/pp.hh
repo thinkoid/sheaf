@@ -19,14 +19,16 @@
 namespace xf {
 
 struct pp_config_t {
-    bool                                               cpp_mode             = true;
-    bool                                               seed_host_predefines = true;
-    bool                                               link_brackets        = true;
+    bool                                               cpp_mode              = true;
+    u32                                                cpp_std_ver           = 202302u;
+    bool                                               seed_host_predefines  = true;
+    bool                                               link_brackets         = true;
+    u32                                                expected_image_flags  = 0u;
     std::vector<std::string>                           include_dirs;
     std::vector<std::string>                           system_dirs;
     std::vector<std::pair<std::string, std::string>>   defines;
     std::vector<std::string>                           undefs;
-    const token_image_file_t*                          header_image         = nullptr;
+    const token_image_file_t*                          header_image          = nullptr;
 };
 
 struct macro_def_t {
@@ -56,6 +58,8 @@ public:
     u64 include_guard_skips() const noexcept { return m_guard_skips; }
     u64 header_cache_hits() const noexcept { return m_cache_hits; }
     u64 image_overlay_hits() const noexcept { return m_image_hits; }
+    u64 image_fallback_count() const noexcept { return m_image_fallbacks; }
+    bool stdlib_state_clean() const noexcept { return !m_stdlib_state_dirty; }
 
 private:
     struct cond_frame_t {
@@ -77,9 +81,11 @@ private:
         file_id_t   file_id    = file_invalid;
         std::string canonical_path;
         std::string dir;
+        std::string image_header_name;
         int         search_idx = -1; // index into search path for #include_next
         u32         line_bias  = 0;  // adjusted by #line
         std::string line_file;
+        bool        from_image = false;
     };
 
     struct resolved_header_t {
@@ -167,13 +173,20 @@ private:
     std::vector<u8>                             m_maybe_macro;
     std::vector<hide_set_t>                     m_hide_sets;
     std::unordered_map<std::string, cached_file_t> m_file_cache;
+    std::unordered_map<std::string, sym_id_t>      m_image_guards;
     std::unordered_set<std::string>                m_pragma_once;
     std::string                                    m_base_file;
-    u32                                         m_include_depth = 0;
-    u64                                         m_counter       = 0;
-    u64                                         m_guard_skips   = 0;
-    u64                                         m_cache_hits    = 0;
-    u64                                         m_image_hits    = 0;
+    u32                                         m_include_depth      = 0;
+    u64                                         m_counter            = 0;
+    u64                                         m_guard_skips        = 0;
+    u64                                         m_cache_hits         = 0;
+    u64                                         m_image_hits         = 0;
+    u64                                         m_image_fallbacks    = 0;
+    bool                                        m_seeding_predefs    = false;
+    bool                                        m_stdlib_state_dirty = false;
+    bool                                        m_in_system_header   = false;
+
+    void mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept;
 };
 
 // Format a preprocessed token stream into valid C/C++ text (for `-E`).

@@ -68,12 +68,14 @@ xf_lex_dep = declare_dependency(
 
 xf_front_sources = files(
     'src/front/type.cc',
+    'src/front/builtins.cc',
     'src/front/mangle.cc',
     'src/front/constexpr.cc',
     'src/front/sema.cc',
     'src/front/cxx_sema.cc',
     'src/front/parser.cc',
     'src/front/cxx_parser.cc',
+    'src/front/template.cc',
 )
 
 libxf_front = static_library(

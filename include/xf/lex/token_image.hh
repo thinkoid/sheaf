@@ -12,13 +12,25 @@
 
 namespace xf {
 
-inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '1'};
-inline constexpr u32  xfi_version  = 1u;
+inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '2'};
+inline constexpr u32  xfi_version  = 2u;
+
+enum xfi_dialect_flag_t : u32 {
+    xfi_df_cpp     = 1u << 0,
+    xfi_df_cxx17   = 1u << 1,
+    xfi_df_cxx20   = 1u << 2,
+    xfi_df_cxx23   = 1u << 3,
+    xfi_df_aarch64 = 1u << 4,
+    xfi_df_x86_64  = 1u << 5,
+    xfi_df_libcxx  = 1u << 6,
+    xfi_df_libstd  = 1u << 7,
+};
 
 struct xfi_header_t {
     char magic[8];
     u32  version;
-    u32  flags;
+    u32  flags; // xfi_dialect_flag_t
+    u64  stdlib_hash;
     u64  blob_offset;
     u32  blob_size;
     u32  sym_count;
@@ -31,7 +43,7 @@ struct xfi_header_t {
     u64  total_tokens;
 };
 
-static_assert(sizeof(xfi_header_t) == 80);
+static_assert(sizeof(xfi_header_t) == 88);
 
 struct xfi_header_entry_t {
     sym_id_t name_sym;
@@ -46,7 +58,10 @@ class token_image_builder_t {
 public:
     explicit token_image_builder_t(bool cpp_mode = true);
 
+    void set_dialect_flags(u32 flags) noexcept { m_dialect_flags = flags; }
+    void set_stdlib_hash(u64 h) noexcept { m_stdlib_hash = h; }
     void add_header(std::string_view logical_name, std::string_view source_text);
+    std::expected<u32, std::string> add_stdlib_dir(std::string_view root_dir);
 
     std::expected<void, std::string> write_file(std::string_view path) const;
 
@@ -55,7 +70,9 @@ public:
     u64 token_count() const noexcept { return m_tokens.size(); }
 
 private:
-    bool                            m_cpp_mode = true;
+    bool                            m_cpp_mode      = true;
+    u32                             m_dialect_flags = 0u;
+    u64                             m_stdlib_hash   = 0u;
     interner_t                      m_interner;
     std::vector<xfi_header_entry_t> m_headers;
     std::vector<token_t>            m_tokens;
@@ -90,15 +107,19 @@ public:
 
     u32 header_count() const noexcept { return m_header_count; }
     u64 total_tokens() const noexcept { return m_total_tokens; }
+    u32 dialect_flags() const noexcept { return m_dialect_flags; }
+    u64 stdlib_hash() const noexcept { return m_stdlib_hash; }
 
 private:
-    void*                     m_map          = nullptr;
-    std::size_t               m_map_size     = 0;
+    void*                     m_map           = nullptr;
+    std::size_t               m_map_size      = 0;
     interner_base_view_t      m_base{};
-    const xfi_header_entry_t* m_headers      = nullptr;
-    u32                       m_header_count = 0;
-    const token_t*            m_tokens       = nullptr;
-    u64                       m_total_tokens = 0;
+    const xfi_header_entry_t* m_headers       = nullptr;
+    u32                       m_header_count  = 0;
+    const token_t*            m_tokens        = nullptr;
+    u64                       m_total_tokens  = 0;
+    u32                       m_dialect_flags = 0;
+    u64                       m_stdlib_hash   = 0;
 };
 
 } // namespace xf

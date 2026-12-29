@@ -4,6 +4,8 @@
 #include <cassert>
 #include <vector>
 
+#include "xf/front/template.hh"
+
 namespace xf {
 
 namespace {
@@ -108,8 +110,9 @@ public:
     }
 
     struct scope_item_t {
-        std::string name;
-        bool        is_std = false;
+        std::string                 name;
+        bool                        is_std    = false;
+        const template_inst_info_t* tmpl_info = nullptr;
     };
 
     void collect_ns_chain(const ns_decl_t* ns, std::vector<scope_item_t>& out) const {
@@ -117,12 +120,71 @@ public:
             return; // global namespace has parent == nullptr
         collect_ns_chain(ns->parent, out);
         if (ns->is_anonymous) {
-            out.push_back(scope_item_t{"_GLOBAL__N_1", false});
+            out.push_back(scope_item_t{"_GLOBAL__N_1", false, {}});
         } else if (ns->name != sym_invalid) {
             std::string_view sv = m_in.view(ns->name);
             bool             is_std = (ns->parent->parent == nullptr && sv == "std");
-            out.push_back(scope_item_t{std::string(sv), is_std});
+            out.push_back(scope_item_t{std::string(sv), is_std, {}});
         }
+    }
+
+    void encode_template_arg(const template_arg_t& arg) {
+        switch (arg.kind) {
+        case tmpl_arg_kind_t::type_arg:
+            encode_type(arg.type);
+            break;
+        case tmpl_arg_kind_t::value_arg:
+            m_out.push_back('L');
+            encode_type(arg.type);
+            if (arg.type != nullptr && arg.type->is_bool()) {
+                m_out.push_back(arg.ival != 0 ? '1' : '0');
+            } else if (arg.ival < 0) {
+                m_out.push_back('n');
+                m_out += std::to_string(static_cast<u64>(-(arg.ival + 1)) + 1u);
+            } else {
+                m_out += std::to_string(static_cast<u64>(arg.ival));
+            }
+            m_out.push_back('E');
+            break;
+        case tmpl_arg_kind_t::template_arg:
+            if (arg.tmpl != nullptr && arg.tmpl->name != sym_invalid)
+                append_source_name(m_out, m_in.view(arg.tmpl->name));
+            break;
+        case tmpl_arg_kind_t::pack_arg:
+            for (u32 i = 0; i < arg.pack_count; ++i)
+                encode_template_arg(arg.pack_items[i]);
+            break;
+        }
+    }
+
+    void encode_template_args_inplace(const template_inst_info_t* ti) {
+        if (ti == nullptr)
+            return;
+        m_out.push_back('I');
+        for (u32 i = 0; i < ti->arg_count; ++i)
+            encode_template_arg(ti->args[i]);
+        m_out.push_back('E');
+    }
+
+    // Unique canonical key for substitution map without mutating m_subs!
+    static std::string canonical_ti_key(const template_inst_info_t* ti) {
+        if (ti == nullptr)
+            return {};
+        std::string k = "<";
+        for (u32 i = 0; i < ti->arg_count; ++i) {
+            if (i > 0u) k.push_back(',');
+            const auto& a = ti->args[i];
+            if (a.kind == tmpl_arg_kind_t::type_arg)
+                k += "T" + std::to_string(reinterpret_cast<u64>(a.type));
+            else if (a.kind == tmpl_arg_kind_t::value_arg)
+                k += "V" + std::to_string(reinterpret_cast<u64>(a.type)) + ":" + std::to_string(a.ival);
+            else if (a.kind == tmpl_arg_kind_t::template_arg)
+                k += "M" + std::to_string(reinterpret_cast<u64>(a.tmpl));
+            else if (a.kind == tmpl_arg_kind_t::pack_arg)
+                k += "P" + std::to_string(a.pack_count);
+        }
+        k.push_back('>');
+        return k;
     }
 
     std::string record_leaf_name(const record_decl_t* rec) const {
@@ -133,33 +195,55 @@ public:
         return "_anon_" + std::to_string(rec->anon_id);
     }
 
-    void collect_record_chain(const record_decl_t* rec, std::vector<scope_item_t>& out) const {
+    void collect_record_chain(const record_decl_t* rec, std::vector<scope_item_t>& out) {
         if (rec == nullptr)
             return;
         if (rec->parent_rec != nullptr)
             collect_record_chain(rec->parent_rec, out);
         else if (rec->parent_ns != nullptr)
             collect_ns_chain(rec->parent_ns, out);
-        out.push_back(scope_item_t{record_leaf_name(rec), false});
+        scope_item_t si;
+        si.name      = record_leaf_name(rec);
+        si.tmpl_info = rec->tmpl_info;
+        out.push_back(std::move(si));
     }
 
     void encode_scoped_name(const std::vector<scope_item_t>& prefixes,
                             std::string_view                 leaf_encoded,
                             u16                              method_quals,
-                            bool                             record_leaf_sub) {
+                            bool                             record_leaf_sub,
+                            const template_inst_info_t*      leaf_ti       = nullptr,
+                            std::string_view                 leaf_key_name = {}) {
+        std::string_view key_leaf    = leaf_key_name.empty() ? leaf_encoded : leaf_key_name;
+        std::string      leaf_ti_key = canonical_ti_key(leaf_ti);
+
         if (prefixes.empty() && method_quals == 0u) {
+            std::string full_unq_key = "N:" + std::string(key_leaf) + leaf_ti_key;
+            if (record_leaf_sub && emit_sub(full_unq_key))
+                return;
             m_out.append(leaf_encoded.data(), leaf_encoded.size());
+            if (leaf_ti != nullptr) {
+                add_sub("N:" + std::string(key_leaf));
+                encode_template_args_inplace(leaf_ti);
+            }
             if (record_leaf_sub)
-                add_sub("N:" + std::string(leaf_encoded));
+                add_sub(full_unq_key);
             return;
         }
 
         // Standard shortcut `St` for top-level std::foo when unqualified.
         if (prefixes.size() == 1u && prefixes[0].is_std && method_quals == 0u) {
+            std::string full_std_key = "N:std::" + std::string(key_leaf) + leaf_ti_key;
+            if (record_leaf_sub && emit_sub(full_std_key))
+                return;
             m_out += "St";
             m_out.append(leaf_encoded.data(), leaf_encoded.size());
+            if (leaf_ti != nullptr) {
+                add_sub("N:std::" + std::string(key_leaf));
+                encode_template_args_inplace(leaf_ti);
+            }
             if (record_leaf_sub)
-                add_sub("N:std::" + std::string(leaf_encoded));
+                add_sub(full_std_key);
             return;
         }
 
@@ -167,9 +251,11 @@ public:
         std::string full_key = "N:";
         for (const auto& p : prefixes) {
             full_key += p.name;
+            full_key += canonical_ti_key(p.tmpl_info);
             full_key += "::";
         }
-        full_key.append(leaf_encoded.data(), leaf_encoded.size());
+        std::string prefix_leaf_key = full_key + std::string(key_leaf);
+        full_key = prefix_leaf_key + leaf_ti_key;
         if (record_leaf_sub && emit_sub(full_key))
             return;
 
@@ -192,6 +278,7 @@ public:
             for (std::size_t j = 0u; j < len; ++j) {
                 if (j > 0u) pkey += "::";
                 pkey += prefixes[j].name;
+                pkey += canonical_ti_key(prefixes[j].tmpl_info);
             }
             if (len == 1u && prefixes[0].is_std) {
                 m_out += "St";
@@ -208,6 +295,7 @@ public:
         for (std::size_t i = 0u; i < start_idx; ++i) {
             if (i > 0u) running_key += "::";
             running_key += prefixes[i].name;
+            running_key += canonical_ti_key(prefixes[i].tmpl_info);
         }
 
         for (std::size_t i = start_idx; i < prefixes.size(); ++i) {
@@ -215,9 +303,18 @@ public:
             if (i > 0u) running_key += "::";
             running_key += prefixes[i].name;
             add_sub(running_key);
+            if (prefixes[i].tmpl_info != nullptr) {
+                encode_template_args_inplace(prefixes[i].tmpl_info);
+                running_key += canonical_ti_key(prefixes[i].tmpl_info);
+                add_sub(running_key);
+            }
         }
 
         m_out.append(leaf_encoded.data(), leaf_encoded.size());
+        if (leaf_ti != nullptr) {
+            add_sub(prefix_leaf_key);
+            encode_template_args_inplace(leaf_ti);
+        }
         m_out.push_back('E');
 
         if (record_leaf_sub)
@@ -238,33 +335,7 @@ public:
         else
             append_source_name(leaf_enc, leaf_raw);
 
-        if (use_sub) {
-            std::string key = "N:";
-            for (const auto& p : prefixes) {
-                key += p.name;
-                key += "::";
-            }
-            key += leaf_raw;
-            if (emit_sub(key))
-                return;
-        }
-
-        if (prefixes.empty()) {
-            m_out += leaf_enc;
-            if (use_sub)
-                add_sub("N:" + leaf_raw);
-        } else {
-            encode_scoped_name(prefixes, leaf_enc, 0u, false);
-            if (use_sub) {
-                std::string key = "N:";
-                for (const auto& p : prefixes) {
-                    key += p.name;
-                    key += "::";
-                }
-                key += leaf_raw;
-                add_sub(key);
-            }
-        }
+        encode_scoped_name(prefixes, leaf_enc, 0u, use_sub, rec->tmpl_info, leaf_raw);
     }
 
     void encode_enum_name(const enum_decl_t* enm) {
@@ -493,15 +564,24 @@ public:
         }
 
         u16 method_quals = 0u;
-        if (d->is_method() && d->type != nullptr && d->type->is_func()) {
+        if (d->is_method() && !d->has_explicit_obj() && d->type != nullptr && d->type->is_func()) {
             method_quals = static_cast<u16>(
                 d->type->flags & (tyf_const_method | tyf_volatile_method | tyf_lref_method | tyf_rref_method));
         }
 
-        encode_scoped_name(prefixes, leaf_enc, method_quals, false);
+        // Itanium ABI §5.1.5: explicit object member functions (`deducing this`) encode `H` before parameters.
+        encode_scoped_name(prefixes, leaf_enc, method_quals, false, d->tmpl_info);
 
-        if (d->kind == decl_kind_t::func_decl)
+        if (d->kind == decl_kind_t::func_decl) {
+            // Function template specializations encode return type before bare parameter types!
+            if (d->tmpl_info != nullptr && !d->is_ctor() && !d->is_dtor() && (d->cxx_flags & df_conv_op) == 0
+                && d->type != nullptr && d->type->is_func()) {
+                encode_type(d->type->fn.ret);
+            }
+            if (d->has_explicit_obj())
+                m_out.push_back('H');
             encode_bare_fn_params(d->type);
+        }
     }
 
 private:

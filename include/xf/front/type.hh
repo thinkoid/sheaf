@@ -17,6 +17,8 @@ struct enum_decl_t;
 struct ns_decl_t;
 struct decl_t;
 struct expr_t;
+struct template_decl_t;
+struct template_inst_info_t;
 
 enum class access_t : u8 {
     pub  = 0,
@@ -194,6 +196,9 @@ struct record_decl_t {
     bool is_lambda                 = false;
     bool is_trivially_copyable     = true;
     bool is_trivially_destructible = true;
+    bool is_trivial                = true;
+    bool is_standard_layout        = true;
+    bool is_aggregate              = true;
     bool has_user_ctor             = false;
     bool has_user_dtor             = false;
     bool has_user_copy_ctor        = false;
@@ -233,8 +238,11 @@ struct record_decl_t {
     decl_t*          move_ctor    = nullptr;
     decl_t*          copy_assign  = nullptr;
     decl_t*          move_assign  = nullptr;
-    vtable_layout_t* vtable       = nullptr;
-    type_t*          self_type    = nullptr;
+    vtable_layout_t*      vtable    = nullptr;
+    type_t*               self_type = nullptr;
+    template_inst_info_t* tmpl_info = nullptr;
+    template_decl_t**     member_templates      = nullptr;
+    u32                   member_template_count = 0;
 
     // 64-bit bloom filters for O(1) negative base-hierarchy and member-name checks.
     u64 base_bloom   = 0;

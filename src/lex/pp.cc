@@ -9,6 +9,7 @@
 #include <fstream>
 
 #include "xf/lex/lexer.hh"
+#include "xf/support/builtin_names.hh"
 
 namespace xf {
 
@@ -579,19 +580,37 @@ void preprocessor_t::define_object(std::string_view name, std::string_view value
     register_macro(std::move(def));
 }
 
+void preprocessor_t::mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept {
+    if (m_seeding_predefs || !is_user_site || m_in_system_header || m_cfg.header_image == nullptr)
+        return;
+
+    std::string_view sv = m_interner.view(name);
+    // Any user macro touching stdlib configuration prefixes OR colliding with any symbol interned
+    // inside the pre-tokenized stdlib image marks preprocessor state dirty -> automatic fallback to text parsing!
+    if (sv.starts_with("_LIBCPP_") || sv.starts_with("_GLIBCXX_") || sv.starts_with("__STRICT_ANSI__")
+        || sv == "NDEBUG" || sv == "_GNU_SOURCE" || sv == "_POSIX_C_SOURCE"
+        || name <= m_cfg.header_image->interner_base().count) {
+        m_stdlib_state_dirty = true;
+    }
+}
+
 void preprocessor_t::define_from_cli(std::string_view spec) {
-    std::size_t eq = spec.find('=');
+    std::size_t      eq   = spec.find('=');
+    std::string_view name = eq == std::string_view::npos ? spec : spec.substr(0, eq);
     if (eq == std::string_view::npos) {
         define_object(spec, "1");
     } else {
-        define_object(spec.substr(0, eq), spec.substr(eq + 1u));
+        define_object(name, spec.substr(eq + 1u));
     }
+    mark_macro_mutation(m_interner.intern(name), true);
 }
 
 void preprocessor_t::undef(std::string_view name) {
     sym_id_t id = m_interner.find(name);
-    if (id != sym_invalid)
+    if (id != sym_invalid) {
         unregister_macro(id);
+        mark_macro_mutation(id, true);
+    }
 }
 
 bool preprocessor_t::is_defined(sym_id_t sym) const noexcept {
@@ -599,6 +618,7 @@ bool preprocessor_t::is_defined(sym_id_t sym) const noexcept {
 }
 
 void preprocessor_t::seed_predefined_macros() {
+    m_seeding_predefs = true;
     auto add_builtin = [this](sym_id_t sym) {
         macro_def_t def;
         def.name       = sym;
@@ -616,10 +636,48 @@ void preprocessor_t::seed_predefined_macros() {
 
     define_object("__STDC__", "1");
     define_object("__STDC_HOSTED__", "1");
-    if (m_cfg.cpp_mode)
-        define_object("__cplusplus", "202302L");
-    else
+    if (m_cfg.cpp_mode) {
+        define_object("__cplusplus", std::to_string(m_cfg.cpp_std_ver) + "L");
+        define_object("__GNUC__", "15");
+        define_object("__GNUC_MINOR__", "0");
+        define_object("__GNUC_PATCHLEVEL__", "0");
+        define_object("__GNUG__", "15");
+        define_object("__GXX_EXPERIMENTAL_CXX0X__", "1");
+        define_object("__EXCEPTIONS", "1");
+        define_object("__cpp_exceptions", "199711L");
+        define_object("__GXX_RTTI", "1");
+        define_object("__cpp_rtti", "199711L");
+        define_object("__cpp_alias_templates", "200704L");
+        define_object("__cpp_variadic_templates", "200704L");
+        define_object("__cpp_rvalue_references", "200610L");
+        define_object("__cpp_lambdas", "200907L");
+        define_object("__cpp_decltype", "200707L");
+        define_object("__cpp_decltype_auto", "201304L");
+        define_object("__cpp_variable_templates", "201304L");
+        define_object("__cpp_generic_lambdas", "201707L");
+        define_object("__cpp_fold_expressions", "201603L");
+        define_object("__cpp_if_constexpr", "201606L");
+        define_object("__cpp_inline_variables", "201606L");
+        define_object("__cpp_structured_bindings", "201606L");
+        define_object("__cpp_deduction_guides", "201907L");
+        define_object("__cpp_constexpr", "202211L");
+        define_object("__cpp_consteval", "202211L");
+        define_object("__cpp_concepts", "202002L");
+        define_object("__cpp_impl_three_way_comparison", "201907L");
+        define_object("__cpp_if_consteval", "202106L");
+        define_object("__cpp_explicit_this_parameter", "202110L");
+        define_object("__cpp_static_call_operator", "202207L");
+        define_object("__cpp_multidimensional_subscript", "202211L");
+        define_object("__SIZEOF_WCHAR_T__", "4");
+        define_object("__SIZEOF_FLOAT__", "4");
+        define_object("__SIZEOF_DOUBLE__", "8");
+        define_object("__SIZEOF_LONG_DOUBLE__", "16");
+        define_object("__SIZEOF_INT128__", "16");
+        define_object("__WCHAR_MAX__", "4294967295U");
+        define_object("__WCHAR_MIN__", "0U");
+    } else {
         define_object("__STDC_VERSION__", "202311L");
+    }
 
     define_object("__linux__", "1");
     define_object("__unix__", "1");
@@ -694,7 +752,10 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__LDBL_MAX__", "1.18973149535723176508575932662800702e+4932L");
     define_object("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L");
     define_object("__LDBL_EPSILON__", "1.92592994438723585305597794258492732e-34L");
+    define_object("__GCC_DESTRUCTIVE_SIZE", "64");
+    define_object("__GCC_CONSTRUCTIVE_SIZE", "64");
     define_object("__SHEAF__", "1");
+    m_seeding_predefs = false;
 }
 
 u32 preprocessor_t::intern_hide_set(const hide_set_t& hs) {
@@ -1000,25 +1061,37 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
     while (has_next()) {
         token_t tok = pop_next();
 
-        // Handle _Pragma("...") anywhere outside #if expressions.
+        // Handle _Pragma("...") anywhere outside #if expressions (expanding macro args inside parens!).
         if (!in_if_expr && tok.kind == tok_kind_t::ident && tok.sym == sym_pp_pragma_op
             && !tok.no_expand()) {
             if (has_next() && peek_next().kind == tok_kind_t::l_paren) {
                 pop_next(); // '('
-                if (has_next() && peek_next().kind == tok_kind_t::str_lit) {
-                    token_t slit = pop_next();
-                    if (has_next() && peek_next().kind == tok_kind_t::r_paren)
-                        pop_next(); // ')'
-
-                    std::string   raw = unescape_string_lit(m_interner.view(slit.sym));
+                std::vector<token_t> pargs;
+                u32                  pdep = 1u;
+                while (has_next() && pdep > 0u) {
+                    token_t pt = pop_next();
+                    if (pt.kind == tok_kind_t::l_paren) {
+                        ++pdep;
+                        pargs.push_back(pt);
+                    } else if (pt.kind == tok_kind_t::r_paren) {
+                        if (--pdep > 0u)
+                            pargs.push_back(pt);
+                    } else {
+                        pargs.push_back(pt);
+                    }
+                }
+                std::vector<token_t> pexp;
+                expand_stream(pargs, ctx, pexp, false);
+                if (!pexp.empty() && pexp[0].kind == tok_kind_t::str_lit) {
+                    std::string   raw = unescape_string_lit(m_interner.view(pexp[0].sym));
                     lex_options_t lopts;
                     lopts.link_brackets = false;
                     lopts.emit_eof      = false;
                     lopts.cpp_mode      = m_cfg.cpp_mode;
                     lex_result_t  plex  = lex_buffer(raw, tok.offset, m_interner, &m_diag, lopts);
                     handle_pragma_tokens(plex.tokens, ctx);
-                    continue;
                 }
+                continue;
             }
         }
 
@@ -1370,7 +1443,25 @@ void preprocessor_t::eval_special_if_ops(std::span<const token_t> raw,
                         --depth;
                     ++j;
                 }
-                emit_num(0u, t.offset, static_cast<u8>(t.flags & tf_space));
+                std::span<const token_t> arg = raw.subspan(i + 2u, j - (i + 2u) - 1u);
+                u64                      val = 0u;
+                // Extract last identifier (handles `gnu::always_inline` / `clang::...` too).
+                std::string_view qname;
+                for (const token_t& at : arg) {
+                    if (at.kind == tok_kind_t::ident)
+                        qname = m_interner.view(at.sym);
+                }
+                if (!qname.empty()) {
+                    if (t.sym == sym_pp_has_builtin)
+                        val = query_compiler_builtin(qname) ? 1u : 0u;
+                    else if (t.sym == sym_pp_has_feature || t.sym == sym_pp_has_extension)
+                        val = query_compiler_feature(qname) ? 1u : 0u;
+                    else if (t.sym == sym_pp_has_attribute)
+                        val = query_compiler_attribute(qname) ? 1u : 0u;
+                    else if (t.sym == sym_pp_has_cpp_attribute)
+                        val = query_cpp_attribute(qname);
+                }
+                emit_num(val, t.offset, static_cast<u8>(t.flags & tf_space));
                 i = j - 1u;
                 continue;
             }
@@ -1454,14 +1545,20 @@ preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_vie
                                                                  const active_file_t& ctx) {
     resolved_header_t res;
 
-    // Check pre-tokenized .xfi overlay image first for angle includes (not #include_next).
+    // Check pre-tokenized .xfi overlay image first for angle includes (not #include_next)
+    // ONLY when preprocessor state is clean and dialect flags match; otherwise fall back to disk text parsing!
+    bool image_has_header = false;
+    token_image_file_t::header_slice_t img_slice{};
     if (!is_next && m_cfg.header_image != nullptr && m_cfg.header_image->is_open()) {
-        auto slice = m_cfg.header_image->find_header(header_name, m_interner);
-        if (slice.found) {
+        img_slice        = m_cfg.header_image->find_header(header_name, m_interner);
+        image_has_header = img_slice.found;
+        bool dialect_ok  = (m_cfg.expected_image_flags == 0u)
+                        || ((m_cfg.header_image->dialect_flags() & m_cfg.expected_image_flags) == m_cfg.expected_image_flags);
+        if (image_has_header && !m_stdlib_state_dirty && dialect_ok) {
             res.found        = true;
             res.from_image   = true;
             res.path         = std::string("<xfi>/") + std::string(header_name);
-            res.image_tokens = slice.tokens;
+            res.image_tokens = img_slice.tokens;
             return res;
         }
     }
@@ -1489,6 +1586,18 @@ preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_vie
     }
 
     int start_idx = is_next ? (ctx.search_idx + 1) : 0;
+    if (is_next && ctx.from_image && !ctx.image_header_name.empty()) {
+        // Locate the stdlib directory containing the image header so #include_next skips past it!
+        int found_idx = static_cast<int>(m_cfg.include_dirs.size());
+        std::filesystem::path ih(ctx.image_header_name);
+        for (std::size_t si = 0; si < m_cfg.system_dirs.size(); ++si) {
+            if (file_exists_regular(std::filesystem::path(m_cfg.system_dirs[si]) / ih)) {
+                found_idx = static_cast<int>(m_cfg.include_dirs.size() + si);
+                break;
+            }
+        }
+        start_idx = found_idx + 1;
+    }
     int idx       = 0;
 
     auto try_dir = [&](const std::string& d) -> bool {
@@ -1513,8 +1622,20 @@ preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_vie
             return res;
     }
     for (const std::string& d : m_cfg.system_dirs) {
-        if (try_dir(d))
+        if (try_dir(d)) {
+            if (image_has_header)
+                ++m_image_fallbacks;
             return res;
+        }
+    }
+
+    // Virtual-only header present in .xfi image but not on disk: still serve from image.
+    if (image_has_header) {
+        res.found        = true;
+        res.from_image   = true;
+        res.path         = std::string("<xfi>/") + std::string(header_name);
+        res.image_tokens = img_slice.tokens;
+        return res;
     }
 
     return res;
@@ -1551,13 +1672,32 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
     }
 
     if (rh.from_image) {
+        auto git = m_image_guards.find(rh.path);
+        if (git != m_image_guards.end()) {
+            if (git->second != sym_invalid && is_defined(git->second)) {
+                ++m_guard_skips;
+                return;
+            }
+        } else {
+            sym_id_t g = detect_include_guard(rh.image_tokens);
+            m_image_guards.emplace(rh.path, g);
+            if (g != sym_invalid && is_defined(g)) {
+                ++m_guard_skips;
+                return;
+            }
+        }
         ++m_image_hits;
         active_file_t child;
-        child.canonical_path = rh.path;
+        child.canonical_path    = rh.path;
+        child.from_image        = true;
+        child.image_header_name = hname;
 
+        bool prev_sys      = m_in_system_header;
+        m_in_system_header = true;
         ++m_include_depth;
         process_token_stream(rh.image_tokens, child, out);
         --m_include_depth;
+        m_in_system_header = prev_sys;
         return;
     }
 
@@ -1874,13 +2014,17 @@ void preprocessor_t::handle_directive(std::span<const token_t>   line,
             def.body[0].flags &= static_cast<u8>(~(tf_bol | tf_space));
         }
 
+        sym_id_t mname = def.name;
         register_macro(std::move(def));
+        mark_macro_mutation(mname, m_include_depth == 0u);
         return;
     }
 
     if (dir == sym_pp_undef) {
-        if (!args.empty() && args[0].kind == tok_kind_t::ident)
+        if (!args.empty() && args[0].kind == tok_kind_t::ident) {
             unregister_macro(args[0].sym);
+            mark_macro_mutation(args[0].sym, m_include_depth == 0u);
+        }
         return;
     }
 

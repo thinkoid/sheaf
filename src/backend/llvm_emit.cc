@@ -454,8 +454,11 @@ private:
             max_abi_tmp = std::max(max_abi_tmp, std::max(fn.sig.ret.size, coerce_byte_size(fn.sig.ret)));
 
         for (const inst_t& ins : fn.insts) {
-            if ((ins.op == op_t::call || ins.op == op_t::invoke) && ins.sig_id != invalid_id) {
-                const abi_sig_t& csig = m_mod.sigs[ins.sig_id];
+            if ((ins.op == op_t::call || ins.op == op_t::invoke)
+                && (ins.sig_id != invalid_id || ins.target_id != invalid_id)) {
+                const abi_sig_t& csig = ins.sig_id != invalid_id
+                                            ? m_mod.sigs[ins.sig_id]
+                                            : m_mod.funcs[ins.target_id].sig;
                 if (csig.ret.kind == abi_kind_t::coerce)
                     max_abi_tmp = std::max(max_abi_tmp, std::max(csig.ret.size, coerce_byte_size(csig.ret)));
                 for (const abi_arg_t& pa : csig.params) {

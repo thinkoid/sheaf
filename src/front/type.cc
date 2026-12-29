@@ -699,19 +699,28 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
         rec->fields = nullptr;
     }
 
-    // 1. Determine polymorphism, virtual bases, and triviality traits.
+    // 1. Determine polymorphism, virtual bases, and triviality/standard-layout/aggregate traits.
     bool poly       = rec->is_polymorphic;
     bool has_vbases = false;
     bool triv_copy  = !rec->has_user_copy_ctor && !rec->has_user_move_ctor
                    && !rec->has_user_copy_assign && !rec->has_user_move_assign
                    && !rec->has_user_dtor;
     bool triv_dtor  = !rec->has_user_dtor;
+    bool is_triv    = triv_copy && !rec->has_user_ctor;
+    bool is_std_lay = true;
+    bool is_agg     = !rec->has_user_ctor;
 
     for (u32 i = 0; i < rec->method_count; ++i) {
         if (rec->methods[i]->is_virtual())
             poly = true;
+        if (rec->methods[i]->is_ctor() && (rec->methods[i]->cxx_flags & df_implicit) == 0) {
+            is_agg = false;
+            if (!rec->methods[i]->is_defaulted())
+                is_triv = false;
+        }
     }
 
+    u32 non_empty_base_count = 0u;
     for (u32 i = 0; i < rec->base_count; ++i) {
         record_decl_t* b = rec->bases[i].base;
         if (b == nullptr)
@@ -720,17 +729,45 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
             poly = true;
         if (rec->bases[i].is_virtual || b->has_virtual_bases)
             has_vbases = true;
+        if (rec->bases[i].access != access_t::pub || rec->bases[i].is_virtual)
+            is_agg = false;
         if (!b->is_trivially_copyable)
             triv_copy = false;
         if (!b->is_trivially_destructible)
             triv_dtor = false;
+        if (!b->is_trivial)
+            is_triv = false;
+        if (!b->is_standard_layout)
+            is_std_lay = false;
+        if (!b->is_empty)
+            ++non_empty_base_count;
     }
 
-    if (poly || has_vbases)
-        triv_copy = false;
+    if (poly || has_vbases) {
+        triv_copy  = false;
+        is_triv    = false;
+        is_std_lay = false;
+        is_agg     = false;
+    }
+    if (non_empty_base_count > 1u || (non_empty_base_count > 0u && rec->field_count > 0u))
+        is_std_lay = false;
 
+    access_t first_field_acc = access_t::pub;
+    bool     has_field_acc   = false;
     for (u32 i = 0; i < rec->field_count; ++i) {
+        if (rec->fields[i].access != access_t::pub)
+            is_agg = false;
+        if (!has_field_acc) {
+            first_field_acc = rec->fields[i].access;
+            has_field_acc   = true;
+        } else if (rec->fields[i].access != first_field_acc) {
+            is_std_lay = false;
+        }
+        if (rec->fields[i].default_init != nullptr)
+            is_triv = false;
         type_t* ft = rec->fields[i].type;
+        if (ft != nullptr && ft->is_reference())
+            is_std_lay = false;
         while (ft != nullptr && ft->is_array())
             ft = ft->arr.elem;
         if (ft != nullptr && ft->is_record() && ft->record != nullptr) {
@@ -738,6 +775,10 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
                 triv_copy = false;
             if (!ft->record->is_trivially_destructible)
                 triv_dtor = false;
+            if (!ft->record->is_trivial)
+                is_triv = false;
+            if (!ft->record->is_standard_layout)
+                is_std_lay = false;
         }
     }
 
@@ -745,6 +786,9 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     rec->has_virtual_bases         = has_vbases;
     rec->is_trivially_copyable     = triv_copy;
     rec->is_trivially_destructible = triv_dtor;
+    rec->is_trivial                = is_triv;
+    rec->is_standard_layout        = is_std_lay;
+    rec->is_aggregate              = is_agg;
 
     // Collect all unique virtual bases in DFS left-to-right order.
     std::vector<const record_decl_t*>        vbase_list;

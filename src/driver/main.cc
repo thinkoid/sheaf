@@ -49,6 +49,8 @@ void print_usage(std::ostream& out) {
         << "  -O0|-O1|-O2|-O3|-Os   optimization level (default -O0)\n"
         << "  --target=<arch>       target architecture (aarch64, x86_64)\n"
         << "  --ast-stats           print AST/Sema arena memory stats\n"
+        << "  --pp-stats            print preprocessor / .xfi image stats\n"
+        << "  -stdlib=<lib>         select C++ stdlib (libc++, libstdc++)\n"
         << "  -I<dir>               add include search directory\n"
         << "  -isystem <dir>        add system include search directory\n"
         << "  -D<name>[=val]        define object-like macro\n"
@@ -227,9 +229,12 @@ int main(int argc, char** argv) {
 
     driver_mode_t            mode             = driver_mode_t::link;
     bool                     print_ast_stats  = false;
+    bool                     print_pp_stats   = false;
     bool                     no_stdinc        = false;
     bool                     std_explicit     = false;
     bool                     explicit_cpp     = false;
+    xf::u32                  cpp_std_ver      = 202302u;
+    std::string              stdlib_choice    = "libc++";
     bool                     char_explicit    = false;
     bool                     char_is_signed   = false;
     bool                     opt_pic          = false;
@@ -280,6 +285,14 @@ int main(int argc, char** argv) {
         }
         if (arg == "--ast-stats") {
             print_ast_stats = true;
+            continue;
+        }
+        if (arg == "--pp-stats") {
+            print_pp_stats = true;
+            continue;
+        }
+        if (arg.starts_with("-stdlib=")) {
+            stdlib_choice = std::string(arg.substr(8u));
             continue;
         }
         if (arg == "-P" || arg == "-pipe" || arg == "-w" || arg == "-pedantic"
@@ -372,6 +385,12 @@ int main(int argc, char** argv) {
             std::string_view s = arg.substr(5u);
             std_explicit       = true;
             explicit_cpp       = s.find("++") != std::string_view::npos;
+            if (s.find("17") != std::string_view::npos)
+                cpp_std_ver = 201703u;
+            else if (s.find("20") != std::string_view::npos)
+                cpp_std_ver = 202002u;
+            else
+                cpp_std_ver = 202302u;
             continue;
         }
         if (arg == "--image" && i + 1 < argc) {
@@ -478,12 +497,49 @@ int main(int argc, char** argv) {
         xf::interner_t    interner;
         xf::pp_config_t   pp_cfg = base_pp_cfg;
 
-        pp_cfg.cpp_mode = std_explicit ? explicit_cpp : is_cpp_source_ext(input_path);
-        if (pp_cfg.cpp_mode)
+        pp_cfg.cpp_mode    = std_explicit ? explicit_cpp : is_cpp_source_ext(input_path);
+        pp_cfg.cpp_std_ver = cpp_std_ver;
+        if (pp_cfg.cpp_mode) {
             any_cpp = true;
+            if (!no_stdinc) {
+                std::error_code          ec;
+                std::vector<std::string> cxx_sys;
+                if (stdlib_choice == "libc++" && fs::is_directory("/usr/include/c++/v1", ec)) {
+                    cxx_sys.emplace_back("/usr/include/c++/v1");
+                } else if (fs::is_directory("/usr/include/c++", ec)) {
+                    std::string best_ver;
+                    for (const auto& entry : fs::directory_iterator("/usr/include/c++", ec)) {
+                        if (!entry.is_directory(ec))
+                            continue;
+                        std::string fn = entry.path().filename().string();
+                        if (!fn.empty() && fn[0] >= '0' && fn[0] <= '9' && fn > best_ver)
+                            best_ver = fn;
+                    }
+                    if (!best_ver.empty()) {
+                        std::string base = "/usr/include/c++/" + best_ver;
+                        cxx_sys.push_back(base);
+                        for (const auto& sub : fs::directory_iterator(base, ec)) {
+                            std::error_code sub_ec;
+                            if (sub.is_directory(sub_ec)
+                                && fs::is_regular_file(sub.path() / "bits" / "c++config.h", sub_ec)) {
+                                cxx_sys.push_back(sub.path().string());
+                                break;
+                            }
+                        }
+                        cxx_sys.push_back(base + "/backward");
+                    }
+                }
+                if (!cxx_sys.empty()) {
+                    cxx_sys.insert(cxx_sys.end(), pp_cfg.system_dirs.begin(), pp_cfg.system_dirs.end());
+                    pp_cfg.system_dirs = std::move(cxx_sys);
+                }
+            }
+        }
         if (has_image) {
             interner.attach_base(img_file.interner_base());
             pp_cfg.header_image = &img_file;
+            if (pp_cfg.cpp_mode)
+                pp_cfg.expected_image_flags = xf::xfi_df_cpp;
         }
 
         auto loaded = tu_sm.load_file(input_path);
@@ -498,6 +554,12 @@ int main(int argc, char** argv) {
             pp.define_from_cli(spec);
 
         std::vector<xf::token_t> toks = pp.preprocess_file(*loaded);
+        if (print_pp_stats) {
+            std::cout << "image_hits=" << pp.image_overlay_hits()
+                      << " image_fallbacks=" << pp.image_fallback_count()
+                      << " guard_skips=" << pp.include_guard_skips()
+                      << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0) << '\n';
+        }
         if (tu_diag.has_errors())
             return 1;
 
@@ -609,6 +671,8 @@ int main(int argc, char** argv) {
     }
 
     std::vector<std::string> link_cmd = {any_cpp ? "clang++" : "clang"};
+    if (any_cpp && stdlib_choice == "libc++")
+        link_cmd.emplace_back("-stdlib=libc++");
     if (!chosen_ld.empty())
         link_cmd.push_back("-fuse-ld=" + chosen_ld);
     link_cmd.emplace_back("-o");

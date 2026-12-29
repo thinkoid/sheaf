@@ -1,14 +1,18 @@
 #include "xf/lex/token_image.hh"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "xf/lex/lexer.hh"
+#include "xf/support/hash.hh"
 
 namespace xf {
 
@@ -31,7 +35,8 @@ void write_pad8(std::ofstream& out, u64& pos) {
 } // namespace
 
 token_image_builder_t::token_image_builder_t(bool cpp_mode)
-    : m_cpp_mode(cpp_mode) {
+    : m_cpp_mode(cpp_mode),
+      m_dialect_flags(cpp_mode ? xfi_df_cpp : 0u) {
     seed_known_symbols(m_interner);
 }
 
@@ -57,6 +62,51 @@ void token_image_builder_t::add_header(std::string_view logical_name, std::strin
     });
 }
 
+std::expected<u32, std::string> token_image_builder_t::add_stdlib_dir(std::string_view root_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path        root(root_dir);
+    if (!fs::is_directory(root, ec))
+        return std::unexpected("stdlib directory does not exist: " + std::string(root_dir));
+
+    std::vector<std::pair<std::string, fs::path>> files;
+    for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+        if (ec)
+            break;
+        if (!entry.is_regular_file(ec))
+            continue;
+        std::string fn = entry.path().filename().string();
+        if (fn.ends_with(".modulemap") || fn.ends_with(".json") || fn.ends_with(".txt")
+            || fn.ends_with(".cppm") || fn.ends_with(".inc") || fn.ends_with(".py")) {
+            continue;
+        }
+        fs::path    rel     = fs::relative(entry.path(), root, ec);
+        std::string logical = rel.generic_string();
+        files.emplace_back(std::move(logical), entry.path());
+    }
+
+    std::sort(files.begin(), files.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    u64 h     = hash_str(root_dir);
+    u32 added = 0u;
+    for (const auto& [logical, full_path] : files) {
+        std::ifstream in(full_path, std::ios::in | std::ios::binary);
+        if (!in)
+            continue;
+        std::ostringstream buf;
+        buf << in.rdbuf();
+        std::string content = buf.str();
+        h                   = hash_u64(h ^ hash_str(logical) ^ static_cast<u64>(content.size()));
+        add_header(logical, content);
+        ++added;
+    }
+
+    m_stdlib_hash = h;
+
+    return added;
+}
+
 std::expected<void, std::string> token_image_builder_t::write_file(std::string_view path) const {
     interner_image_t img = m_interner.export_image();
 
@@ -65,7 +115,8 @@ std::expected<void, std::string> token_image_builder_t::write_file(std::string_v
     xfi_header_t hdr{};
     std::memcpy(hdr.magic, xfi_magic, sizeof(xfi_magic));
     hdr.version      = xfi_version;
-    hdr.flags        = m_cpp_mode ? 1u : 0u;
+    hdr.flags        = m_dialect_flags | (m_cpp_mode ? xfi_df_cpp : 0u);
+    hdr.stdlib_hash  = m_stdlib_hash;
     hdr.sym_count    = img.count;
     hdr.blob_size    = static_cast<u32>(img.blob.size());
     hdr.slot_count   = static_cast<u32>(img.slots.size());
@@ -122,8 +173,13 @@ std::expected<void, std::string> token_image_builder_t::write_file(std::string_v
 
     write_pad8(out, cur);
     if (!m_headers.empty()) {
-        std::size_t bytes = m_headers.size() * sizeof(xfi_header_entry_t);
-        out.write(reinterpret_cast<const char*>(m_headers.data()), static_cast<std::streamsize>(bytes));
+        std::vector<xfi_header_entry_t> sorted = m_headers;
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const xfi_header_entry_t& a, const xfi_header_entry_t& b) {
+                      return a.name_sym < b.name_sym;
+                  });
+        std::size_t bytes = sorted.size() * sizeof(xfi_header_entry_t);
+        out.write(reinterpret_cast<const char*>(sorted.data()), static_cast<std::streamsize>(bytes));
         cur += bytes;
     }
 
@@ -152,14 +208,18 @@ token_image_file_t::token_image_file_t(token_image_file_t&& other) noexcept
       m_headers(other.m_headers),
       m_header_count(other.m_header_count),
       m_tokens(other.m_tokens),
-      m_total_tokens(other.m_total_tokens) {
-    other.m_map          = nullptr;
-    other.m_map_size     = 0;
-    other.m_base         = {};
-    other.m_headers      = nullptr;
-    other.m_header_count = 0;
-    other.m_tokens       = nullptr;
-    other.m_total_tokens = 0;
+      m_total_tokens(other.m_total_tokens),
+      m_dialect_flags(other.m_dialect_flags),
+      m_stdlib_hash(other.m_stdlib_hash) {
+    other.m_map           = nullptr;
+    other.m_map_size      = 0;
+    other.m_base          = {};
+    other.m_headers       = nullptr;
+    other.m_header_count  = 0;
+    other.m_tokens        = nullptr;
+    other.m_total_tokens  = 0;
+    other.m_dialect_flags = 0;
+    other.m_stdlib_hash   = 0;
 }
 
 token_image_file_t& token_image_file_t::operator=(token_image_file_t&& other) noexcept {
@@ -168,21 +228,25 @@ token_image_file_t& token_image_file_t::operator=(token_image_file_t&& other) no
 
     close();
 
-    m_map          = other.m_map;
-    m_map_size     = other.m_map_size;
-    m_base         = other.m_base;
-    m_headers      = other.m_headers;
-    m_header_count = other.m_header_count;
-    m_tokens       = other.m_tokens;
-    m_total_tokens = other.m_total_tokens;
+    m_map           = other.m_map;
+    m_map_size      = other.m_map_size;
+    m_base          = other.m_base;
+    m_headers       = other.m_headers;
+    m_header_count  = other.m_header_count;
+    m_tokens        = other.m_tokens;
+    m_total_tokens  = other.m_total_tokens;
+    m_dialect_flags = other.m_dialect_flags;
+    m_stdlib_hash   = other.m_stdlib_hash;
 
-    other.m_map          = nullptr;
-    other.m_map_size     = 0;
-    other.m_base         = {};
-    other.m_headers      = nullptr;
-    other.m_header_count = 0;
-    other.m_tokens       = nullptr;
-    other.m_total_tokens = 0;
+    other.m_map           = nullptr;
+    other.m_map_size      = 0;
+    other.m_base          = {};
+    other.m_headers       = nullptr;
+    other.m_header_count  = 0;
+    other.m_tokens        = nullptr;
+    other.m_total_tokens  = 0;
+    other.m_dialect_flags = 0;
+    other.m_stdlib_hash   = 0;
 
     return *this;
 }
@@ -261,29 +325,39 @@ std::expected<token_image_file_t, std::string> token_image_file_t::open(std::str
         hdr->sym_count,
     };
 
-    file.m_headers      = reinterpret_cast<const xfi_header_entry_t*>(base_ptr + hdr->headers_offset);
-    file.m_header_count = hdr->header_count;
-    file.m_tokens       = reinterpret_cast<const token_t*>(base_ptr + hdr->tokens_offset);
-    file.m_total_tokens = hdr->total_tokens;
+    file.m_headers       = reinterpret_cast<const xfi_header_entry_t*>(base_ptr + hdr->headers_offset);
+    file.m_header_count  = hdr->header_count;
+    file.m_tokens        = reinterpret_cast<const token_t*>(base_ptr + hdr->tokens_offset);
+    file.m_total_tokens  = hdr->total_tokens;
+    file.m_dialect_flags = hdr->flags;
+    file.m_stdlib_hash   = hdr->stdlib_hash;
 
     return file;
 }
 
 token_image_file_t::header_slice_t token_image_file_t::find_header(sym_id_t name_sym) const noexcept {
-    if (name_sym == sym_invalid || m_headers == nullptr)
+    if (name_sym == sym_invalid || m_headers == nullptr || m_header_count == 0u)
         return {};
 
-    for (u32 i = 0; i < m_header_count; ++i) {
-        if (m_headers[i].name_sym == name_sym) {
-            const xfi_header_entry_t& e = m_headers[i];
-            if (static_cast<u64>(e.token_begin) + e.token_count <= m_total_tokens) {
-                return header_slice_t{
-                    std::span<const token_t>(m_tokens + e.token_begin, e.token_count),
-                    (e.flags & 1u) != 0,
-                    true,
-                };
-            }
-            return {};
+    // O(log N) binary search over sorted xfi_header_entry_t table.
+    u32 lo = 0u;
+    u32 hi = m_header_count;
+    while (lo < hi) {
+        u32 mid = lo + (hi - lo) / 2u;
+        if (m_headers[mid].name_sym < name_sym)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+
+    if (lo < m_header_count && m_headers[lo].name_sym == name_sym) {
+        const xfi_header_entry_t& e = m_headers[lo];
+        if (static_cast<u64>(e.token_begin) + e.token_count <= m_total_tokens) {
+            return header_slice_t{
+                std::span<const token_t>(m_tokens + e.token_begin, e.token_count),
+                (e.flags & 1u) != 0,
+                true,
+            };
         }
     }
 

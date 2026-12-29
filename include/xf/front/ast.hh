@@ -50,6 +50,8 @@ enum class expr_kind_t : u8 {
     sizeof_expr,
     alignof_type,
     offsetof_ex,
+    noexcept_ex,
+    bit_cast_ex,
     init_list,
     designated_init,
     compound_lit,
@@ -90,6 +92,7 @@ enum class binary_op_t : u8 {
     le,
     gt,
     ge,
+    spaceship,
     eq,
     ne,
     bit_and,
@@ -280,6 +283,7 @@ enum class stmt_kind_t : u8 {
     expr_st,
     decl_st,
     if_st,
+    if_consteval_st,
     while_st,
     do_while_st,
     for_st,
@@ -374,6 +378,8 @@ enum class decl_kind_t : u8 {
     using_decl,
     using_directive,
     structured_binding_decl,
+    template_decl,
+    concept_decl,
 };
 
 enum storage_class_t : u16 {
@@ -414,6 +420,9 @@ enum decl_flag_t : u32 {
     df_is_local_static  = 1u << 20,
     df_has_dynamic_init = 1u << 21,
     df_ref_binding      = 1u << 22,
+    df_explicit_obj     = 1u << 23, // C++23 deducing this (`this Self&& self`)
+    df_is_template_inst = 1u << 24,
+    df_consteval_if_neg = 1u << 25,
 };
 
 enum class cxx_op_t : u8 {
@@ -476,10 +485,11 @@ struct ctor_init_t {
 };
 
 struct ns_member_t {
-    sym_id_t     name   = sym_invalid;
-    decl_t*      decl   = nullptr;
-    ns_decl_t*   sub_ns = nullptr;
-    ns_member_t* next   = nullptr;
+    sym_id_t         name   = sym_invalid;
+    decl_t*          decl   = nullptr;
+    ns_decl_t*       sub_ns = nullptr;
+    template_decl_t* tmpl   = nullptr;
+    ns_member_t*     next   = nullptr;
 };
 
 struct ns_decl_t {
@@ -519,8 +529,9 @@ struct decl_t {
     ns_decl_t*     parent_ns      = nullptr;
     record_decl_t* parent_rec     = nullptr;
     decl_t*        parent_func    = nullptr;
-    decl_t*        next_overload  = nullptr;
-    const char*    mangled_name   = nullptr;
+    decl_t*               next_overload = nullptr;
+    const char*           mangled_name  = nullptr;
+    template_inst_info_t* tmpl_info     = nullptr;
 
     struct fn_decl_data_t {
         decl_t**     params;
@@ -542,6 +553,7 @@ struct decl_t {
         ns_decl_t*                 ns;
         decl_t*                    using_target;
         structured_binding_data_t* sbind;
+        template_decl_t*           tmpl;
         i64                        enum_value;
         fn_decl_data_t             fn;
     };
@@ -556,6 +568,7 @@ struct decl_t {
     bool is_constexpr() const noexcept { return (cxx_flags & df_constexpr) != 0; }
     bool is_consteval() const noexcept { return (cxx_flags & df_consteval) != 0; }
     bool is_extern_c() const noexcept { return (cxx_flags & df_extern_c) != 0; }
+    bool has_explicit_obj() const noexcept { return (cxx_flags & df_explicit_obj) != 0; }
 };
 
 static_assert(std::is_trivially_destructible_v<decl_t>);

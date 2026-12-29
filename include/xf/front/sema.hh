@@ -1,10 +1,12 @@
 #pragma once
 
+#include <deque>
 #include <span>
 #include <string_view>
 #include <vector>
 
 #include "xf/front/ast.hh"
+#include "xf/front/template.hh"
 #include "xf/support/diag.hh"
 #include "xf/support/interner.hh"
 #include "xf/support/undo_log.hh"
@@ -47,11 +49,14 @@ public:
     ns_decl_t*     enter_namespace(sym_id_t name, bool is_inline, bool is_anonymous, span_t sp);
     void           leave_namespace() noexcept;
     void           add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d);
+    void           add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t);
     void           add_using_namespace(ns_decl_t* target);
     void           add_using_decl(decl_t* target, sym_id_t name);
     ns_decl_t*     lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept;
     decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
+    template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
     decl_t*        lookup_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
+    template_decl_t* lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
 
     void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
@@ -62,15 +67,60 @@ public:
 
     decl_t* declare_ordinary(decl_t* d);
     decl_t* declare_tag(decl_t* d);
+    template_decl_t* declare_template(template_decl_t* tmpl);
 
-    decl_t* lookup_ordinary(sym_id_t name) const noexcept;
-    decl_t* lookup_ordinary_current(sym_id_t name) const noexcept;
-    decl_t* lookup_tag(sym_id_t name) const noexcept;
-    decl_t* lookup_tag_current(sym_id_t name) const noexcept;
-    decl_t* lookup_type(sym_id_t name) const noexcept;
-    bool    is_typedef(sym_id_t name) const noexcept;
-    bool    is_type_name(sym_id_t name) const noexcept;
-    bool    is_namespace_name(sym_id_t name) const noexcept;
+    decl_t*          lookup_ordinary(sym_id_t name) const noexcept;
+    decl_t*          lookup_unqualified(sym_id_t name) const noexcept;
+    decl_t*          lookup_ordinary_current(sym_id_t name) const noexcept;
+    decl_t*          lookup_tag(sym_id_t name) const noexcept;
+    decl_t*          lookup_tag_current(sym_id_t name) const noexcept;
+    decl_t*          lookup_type(sym_id_t name) const noexcept;
+    template_decl_t* lookup_template(sym_id_t name) const noexcept;
+    bool             is_typedef(sym_id_t name) const noexcept;
+    bool             is_type_name(sym_id_t name) const noexcept;
+    bool             is_namespace_name(sym_id_t name) const noexcept;
+    bool             is_template_name(sym_id_t name) const noexcept;
+    bool             is_concept_name(sym_id_t name) const noexcept;
+
+    // Phase-1 lookup timestamp guard (for two-phase template lookup) & ADL.
+    u32  current_decl_seq() const noexcept { return m_decl_seq; }
+    void set_phase1_seq_guard(u32 max_seq, u32 inst_start_seq) noexcept {
+        m_phase1_max_seq    = max_seq;
+        m_phase1_inst_start = inst_start_seq;
+    }
+    bool visible_in_phase1(const decl_t* d) const noexcept {
+        if (d == nullptr || m_phase1_max_seq == 0u)
+            return true;
+        return d->decl_seq <= m_phase1_max_seq || d->decl_seq >= m_phase1_inst_start;
+    }
+    void collect_adl_candidates(sym_id_t                 name,
+                                std::span<expr_t* const> args,
+                                std::vector<decl_t*>&    out_funcs,
+                                std::vector<template_decl_t*>& out_tmpls) const;
+
+    // Direct-mapped InstCache & ConceptCache (guarded by XF_VERIFY_MEMO).
+    bool lookup_inst_cache(const template_decl_t*          tmpl,
+                           std::span<const template_arg_t> args,
+                           type_t*&                        out_ty,
+                           decl_t*&                        out_decl) const;
+    void store_inst_cache(const template_decl_t*          tmpl,
+                          std::span<const template_arg_t> args,
+                          type_t*                         res_ty,
+                          decl_t*                         res_decl);
+    bool lookup_concept_cache(const template_decl_t*          concept_d,
+                              std::span<const template_arg_t> args,
+                              bool&                           out_sat) const;
+    void store_concept_cache(const template_decl_t*          concept_d,
+                             std::span<const template_arg_t> args,
+                             bool                            sat);
+    void invalidate_overload_cache() noexcept;
+
+    // Template instantiation callbacks (wired by active parser_t).
+    void set_active_parser(parser_t* p) noexcept { m_active_parser = p; }
+    parser_t* active_parser() const noexcept { return m_active_parser; }
+
+    // Synthesize defaulted C++20 `operator==` and `operator<=>`.
+    void synthesize_defaulted_comparisons(record_decl_t* rec);
 
     void    set_current_func(decl_t* fn) noexcept {
         m_current_func     = fn;
@@ -78,8 +128,32 @@ public:
     }
     decl_t* current_func() const noexcept { return m_current_func; }
 
-    void set_speculating(bool on) noexcept { m_speculating = on; }
+    void set_speculating(bool on) noexcept {
+        m_speculating = on;
+        if (!on)
+            m_spec_had_error = false;
+    }
     bool speculating() const noexcept { return m_speculating; }
+    bool spec_had_error() const noexcept { return m_spec_had_error; }
+    void clear_spec_error() noexcept { m_spec_had_error = false; }
+    void set_in_unevaluated(bool on) noexcept { m_in_unevaluated = on; }
+    bool in_unevaluated() const noexcept { return m_in_unevaluated; }
+    void set_in_tmpl_bind_scope(bool on) noexcept { m_in_tmpl_bind_scope = on; }
+
+    u32  inst_depth() const noexcept { return m_inst_depth; }
+    void push_inst_depth() noexcept { ++m_inst_depth; }
+    void pop_inst_depth() noexcept { if (m_inst_depth > 0u) --m_inst_depth; }
+
+    bool has_active_inst(const template_decl_t* tmpl, u64 key) const noexcept {
+        for (const auto& p : m_active_insts) {
+            if (p.first == tmpl && p.second == key)
+                return true;
+        }
+        return false;
+    }
+    void push_active_inst(const template_decl_t* tmpl, u64 key) { m_active_insts.emplace_back(tmpl, key); }
+    void pop_active_inst() noexcept { if (!m_active_insts.empty()) m_active_insts.pop_back(); }
+    void set_current_ns(ns_decl_t* ns) noexcept { m_current_ns = ns; }
 
     // Access control & class finalization.
     bool check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what);
@@ -172,6 +246,8 @@ private:
     };
 
     static constexpr std::size_t overload_cache_size = 256u;
+    static constexpr std::size_t inst_cache_size     = 1024u;
+    static constexpr std::size_t concept_cache_size  = 512u;
 
     void ensure_sym_slot(sym_id_t sym);
     bool same_param_sig(const type_t* a, const type_t* b) const noexcept;
@@ -180,20 +256,30 @@ private:
     interner_t&                       m_interner;
     diag_engine_t&                    m_diag;
     undo_log_t&                       m_undo;
-    std::vector<binding_t*>           m_ord_head;
-    std::vector<binding_t*>           m_tag_head;
-    std::vector<binding_t*>           m_scope_head;
+    std::deque<binding_t*>            m_ord_head;
+    std::deque<binding_t*>            m_tag_head;
+    std::deque<binding_t*>            m_scope_head;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
     std::vector<record_decl_t*>       m_class_stack;
-    ns_decl_t*                        m_current_ns   = nullptr;
-    u32                               m_depth            = 0;
-    u32                               m_func_scope_depth = 0;
-    u32                               m_decl_seq         = 1u;
-    decl_t*                           m_current_func = nullptr;
-    bool                              m_speculating  = false;
-    bool                              m_extern_c     = false;
+    ns_decl_t*                        m_current_ns        = nullptr;
+    u32                               m_depth             = 0;
+    u32                               m_func_scope_depth  = 0;
+    u32                               m_decl_seq          = 1u;
+    u32                               m_phase1_max_seq    = 0u;
+    u32                               m_phase1_inst_start = 0u;
+    decl_t*                           m_current_func      = nullptr;
+    parser_t*                         m_active_parser     = nullptr;
+    bool                              m_speculating       = false;
+    bool                              m_spec_had_error    = false;
+    bool                              m_in_unevaluated     = false;
+    bool                              m_in_tmpl_bind_scope = false;
+    u32                               m_inst_depth         = 0u;
+    std::vector<std::pair<const template_decl_t*, u64>> m_active_insts;
+    bool                              m_extern_c           = false;
 
     mutable std::vector<overload_cache_entry_t> m_overload_cache;
+    mutable std::vector<inst_cache_entry_t>     m_inst_cache;
+    mutable std::vector<concept_cache_entry_t>  m_concept_cache;
 };
 
 } // namespace xf

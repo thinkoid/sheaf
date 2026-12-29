@@ -70,6 +70,14 @@ test_cxx = executable(
 )
 test('cxx_core_sema_and_mangle', test_cxx)
 
+test_templates = executable(
+    'test_templates',
+    files('test_templates.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_backend_dep],
+)
+test('templates_concepts_cxx23', test_templates)
+
 bench_support = executable(
     'bench_support',
     files('bench_support.cc'),
@@ -120,4 +128,18 @@ test(
     python3,
     args: [files('test_cxx_abi_diff.py'), '--xf', xf_exe.full_path()],
     depends: [xf_exe],
+)
+
+test(
+    'templates_and_cxx23_diff',
+    python3,
+    args: [files('test_templates_diff.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
+)
+
+test(
+    'host_stdlib_and_xfi_overlay',
+    python3,
+    args: [files('test_stdlib_and_xfi.py'), '--xf', xf_exe.full_path(), '--xf-img', xf_img_exe.full_path()],
+    depends: [xf_exe, xf_img_exe],
 )

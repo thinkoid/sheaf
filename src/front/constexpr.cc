@@ -1,6 +1,7 @@
 #include "xf/front/constexpr.hh"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <unordered_map>
@@ -64,8 +65,9 @@ enum class flow_t : u8 {
 
 class ce_interp_t {
 public:
-    explicit ce_interp_t(const tu_t& tu)
-        : m_tu(tu) {}
+    explicit ce_interp_t(const tu_t& tu, const interner_t& in)
+        : m_tu(tu),
+          m_in(in) {}
 
     constexpr_result_t eval_root(const expr_t* e) {
         ce_val_t v = eval_rval(e);
@@ -373,7 +375,7 @@ private:
         if (init == nullptr)
             return make_zero(target_ty);
 
-        if (init->kind == expr_kind_t::init_list) {
+        if (init->kind == expr_kind_t::init_list || init->kind == expr_kind_t::compound_lit) {
             ce_val_t agg = make_zero(target_ty);
             if (target_ty != nullptr && target_ty->is_array()) {
                 u32 n = std::min<u32>(init->aux, static_cast<u32>(agg.elems.size()));
@@ -656,6 +658,15 @@ private:
             return flow_t::normal;
         }
 
+        case stmt_kind_t::if_consteval_st: {
+            bool is_neg = (s->flags & 1u) != 0u;
+            if (!is_neg)
+                return exec_stmt(s->if_s.then_st);
+            if (s->if_s.else_st != nullptr)
+                return exec_stmt(s->if_s.else_st);
+            return flow_t::normal;
+        }
+
         case stmt_kind_t::while_st:
             while (tick()) {
                 ce_val_t c = eval_rval(s->loop_s.cond);
@@ -783,7 +794,38 @@ private:
             return make_int(static_cast<i64>(e->uval), e->type);
 
         case expr_kind_t::bool_lit:
+        case expr_kind_t::noexcept_ex:
             return make_int(e->uval != 0u ? 1 : 0, e->type);
+
+        case expr_kind_t::bit_cast_ex: {
+            ce_val_t sv = eval_rval(e->cast.operand);
+            if (!m_err.empty())
+                return {};
+            if (e->type != nullptr && e->type->is_integer() && sv.kind == ce_val_t::kind_t::float_v) {
+                if (e->type->size == 4u) {
+                    float f = static_cast<float>(sv.fval);
+                    u32   u = 0u;
+                    std::memcpy(&u, &f, 4u);
+                    return make_int(static_cast<i64>(u), e->type);
+                }
+                u64 u = 0u;
+                std::memcpy(&u, &sv.fval, 8u);
+                return make_int(static_cast<i64>(u), e->type);
+            }
+            if (e->type != nullptr && e->type->is_floating() && sv.kind == ce_val_t::kind_t::int_v) {
+                if (e->type->kind == type_kind_t::float_ty) {
+                    u32   u = static_cast<u32>(sv.ival);
+                    float f = 0.0f;
+                    std::memcpy(&f, &u, 4u);
+                    return make_float(static_cast<double>(f), e->type);
+                }
+                u64    u = static_cast<u64>(sv.ival);
+                double d = 0.0;
+                std::memcpy(&d, &u, 8u);
+                return make_float(d, e->type);
+            }
+            return make_int(sv.ival, e->type);
+        }
 
         case expr_kind_t::float_lit:
             return make_float(e->fval, e->type);
@@ -864,6 +906,10 @@ private:
 
         case expr_kind_t::bind_temp:
             return eval_rval(e->bind_temp.operand);
+
+        case expr_kind_t::compound_lit:
+        case expr_kind_t::init_list:
+            return eval_init(e->type, e);
 
         case expr_kind_t::construct_ex:
             return eval_construct(e);
@@ -1045,7 +1091,48 @@ private:
                 fail("indirect call not supported in constexpr");
                 return {};
             }
-            const decl_t*         fn = e->call.callee->ref.decl;
+            const decl_t* fn = e->call.callee->ref.decl;
+            if (fn->name != sym_invalid) {
+                std::string_view fnm = m_in.view(fn->name);
+                if (fnm == "__builtin_is_constant_evaluated")
+                    return make_int(1, m_tu.types.bool_ty());
+                if (e->aux >= 1u && (fnm == "__builtin_popcount" || fnm == "__builtin_popcountl"
+                                     || fnm == "__builtin_popcountll" || fnm == "__builtin_popcountg")) {
+                    ce_val_t av = eval_rval(e->call.args[0]);
+                    if (!m_err.empty()) return {};
+                    u64 bits = static_cast<u64>(av.ival);
+                    u32 w    = e->call.args[0]->type != nullptr ? static_cast<u32>(e->call.args[0]->type->size * 8u) : 64u;
+                    if (w < 64u)
+                        bits &= ((u64{1} << w) - 1u);
+                    return make_int(std::popcount(bits), m_tu.types.int_ty());
+                }
+                if (e->aux >= 1u && (fnm == "__builtin_clz" || fnm == "__builtin_clzl"
+                                     || fnm == "__builtin_clzll" || fnm == "__builtin_clzg")) {
+                    ce_val_t av = eval_rval(e->call.args[0]);
+                    if (!m_err.empty()) return {};
+                    u64 bits = static_cast<u64>(av.ival);
+                    u32 w    = e->call.args[0]->type != nullptr ? static_cast<u32>(e->call.args[0]->type->size * 8u) : 64u;
+                    if (w < 64u)
+                        bits &= ((u64{1} << w) - 1u);
+                    int r = bits == 0u ? (e->aux >= 2u ? static_cast<int>(eval_rval(e->call.args[1]).ival) : static_cast<int>(w))
+                                       : (std::countl_zero(bits) - static_cast<int>(64u - w));
+                    return make_int(r, m_tu.types.int_ty());
+                }
+                if (e->aux >= 1u && (fnm == "__builtin_ctz" || fnm == "__builtin_ctzl"
+                                     || fnm == "__builtin_ctzll" || fnm == "__builtin_ctzg")) {
+                    ce_val_t av = eval_rval(e->call.args[0]);
+                    if (!m_err.empty()) return {};
+                    u64 bits = static_cast<u64>(av.ival);
+                    u32 w    = e->call.args[0]->type != nullptr ? static_cast<u32>(e->call.args[0]->type->size * 8u) : 64u;
+                    if (w < 64u)
+                        bits &= ((u64{1} << w) - 1u);
+                    int r = bits == 0u ? (e->aux >= 2u ? static_cast<int>(eval_rval(e->call.args[1]).ival) : static_cast<int>(w))
+                                       : std::countr_zero(bits);
+                    return make_int(r, m_tu.types.int_ty());
+                }
+                if (e->aux >= 1u && fnm == "__builtin_expect")
+                    return eval_rval(e->call.args[0]);
+            }
             std::vector<ce_val_t> args;
             args.reserve(e->aux);
             for (u32 i = 0; i < e->aux; ++i)
@@ -1145,17 +1232,23 @@ private:
         case binary_op_t::bit_and: return make_int(static_cast<i64>(lu & ru), res_ty);
         case binary_op_t::bit_xor: return make_int(static_cast<i64>(lu ^ ru), res_ty);
         case binary_op_t::bit_or:  return make_int(static_cast<i64>(lu | ru), res_ty);
-        case binary_op_t::lt:      return make_int((uns ? (lu < ru) : (l.ival < r.ival)) ? 1 : 0, res_ty);
-        case binary_op_t::le:      return make_int((uns ? (lu <= ru) : (l.ival <= r.ival)) ? 1 : 0, res_ty);
-        case binary_op_t::gt:      return make_int((uns ? (lu > ru) : (l.ival > r.ival)) ? 1 : 0, res_ty);
-        case binary_op_t::ge:      return make_int((uns ? (lu >= ru) : (l.ival >= r.ival)) ? 1 : 0, res_ty);
-        case binary_op_t::eq:      return make_int((lu == ru) ? 1 : 0, res_ty);
+        case binary_op_t::lt:        return make_int((uns ? (lu < ru) : (l.ival < r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::le:        return make_int((uns ? (lu <= ru) : (l.ival <= r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::gt:        return make_int((uns ? (lu > ru) : (l.ival > r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::ge:        return make_int((uns ? (lu >= ru) : (l.ival >= r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::spaceship: {
+            bool less = uns ? (lu < ru) : (l.ival < r.ival);
+            bool eq   = (lu == ru);
+            return make_int(less ? -1 : (eq ? 0 : 1), res_ty);
+        }
+        case binary_op_t::eq:        return make_int((lu == ru) ? 1 : 0, res_ty);
         case binary_op_t::ne:      return make_int((lu != ru) ? 1 : 0, res_ty);
         default:                   return {};
         }
     }
 
     const tu_t&                            m_tu;
+    const interner_t&                      m_in;
     std::deque<ce_val_t>                   m_store;
     std::vector<frame_t>                   m_frames;
     std::unordered_map<const decl_t*, i32> m_globals;
@@ -1165,8 +1258,8 @@ private:
 
 } // namespace
 
-constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& /*interner*/) {
-    ce_interp_t interp(tu);
+constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner) {
+    ce_interp_t interp(tu, interner);
 
     return interp.eval_root(e);
 }
