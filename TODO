@@ -26,10 +26,10 @@ Design rationale and invariants live in [docs/architecture.md](docs/architecture
 - **Exit gate (passed):** 10/10 tests clean under GCC 16 (`debugoptimized`, 0 warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1`); `xf -E -P` matches Clang token-for-token on C++23 macro torture suite and preprocesses system `<stdint.h>`/`<limits.h>`/`<stdio.h>` cleanly into `clang -fsyntax-only`; raw lex throughput `601–626 MB/s` (`172–179 Mtok/s`) single-thread warm (`243 MB/s` cold `mmap`).
 
 ### Phase 2 — Flat-Arena AST, Parser, and C Core Sema (`docs/architecture.md` §3.3, §3.4)
-- [ ] Implement cache-compact `Expr` (`<= 64 B`) and `Stmt` (`<= 56 B`) in a bulk-releasable `AstArena` with intrusive canonical `Type` chains.
-- [ ] Implement recursive-descent C11/C23 parser with O(1) bracket skip, tentative parse rollback via `UndoLog`, and `XF_VERIFY_MEMO` check hook.
-- [ ] Implement C core semantic analysis (declarations, scopes, types, struct/union/bitfield layout, conversions, constant evaluation, diagnostics).
-- **Exit gate:** parses and type-checks system `<stdio.h>`/`<stdlib.h>` and C89/C11 corpus with 0 false rejects; AST memory <= 4x source size.
+- [x] Implement cache-compact `Expr` (`<= 64 B`) and `Stmt` (`<= 56 B`) in a bulk-releasable `AstArena` with intrusive canonical `Type` chains.
+- [x] Implement recursive-descent C11/C23 parser with O(1) bracket skip, tentative parse rollback via `UndoLog`, and `XF_VERIFY_MEMO` check hook.
+- [x] Implement C core semantic analysis (declarations, scopes, types, struct/union/bitfield layout, conversions, constant evaluation, diagnostics).
+- **Exit gate (passed):** 12/12 tests clean under GCC 16 (`debugoptimized`, 0 warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1`, 0 warnings); parses and type-checks host `<stdio.h>`/`<stdlib.h>`/`<stdint.h>`/`<stddef.h>`/`<string.h>`/`<limits.h>`/`<ctype.h>`/`<errno.h>`/`<float.h>`/`<stdarg.h>`, LP64 differential layout probes, and C89/C11 corpora with 0 false rejects and AST memory `<= 4x` source size (`0.02x–2.58x` observed).
 
 ### Phase 3 — `xf::ir`, psABI, and Stage 1 LLVM IR Oracle Backend (`docs/architecture.md` §5, §6.1)
 - [ ] Implement `xf::ir` (flat value-typed SSA, explicit `Phi`, `Alloca`, `FuncAddr`, indirect `Call`, `Invoke`/`LandingPad`/`Resume`, linkage/COMDAT, `AbiSig`, real variadics, C++11 atomics/fences).

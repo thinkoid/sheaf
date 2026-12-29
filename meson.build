@@ -66,11 +66,31 @@ xf_lex_dep = declare_dependency(
     dependencies: [xf_support_dep],
 )
 
+xf_front_sources = files(
+    'src/front/type.cc',
+    'src/front/sema.cc',
+    'src/front/parser.cc',
+)
+
+libxf_front = static_library(
+    'xf_front',
+    xf_front_sources,
+    include_directories: xf_inc,
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_lex_dep],
+)
+
+xf_front_dep = declare_dependency(
+    link_with: libxf_front,
+    include_directories: xf_inc,
+    dependencies: [xf_lex_dep],
+)
+
 xf_exe = executable(
     'xf',
     files('src/driver/main.cc'),
     cpp_args: xf_cpp_args,
-    dependencies: [xf_lex_dep],
+    dependencies: [xf_front_dep],
 )
 
 xf_img_exe = executable(

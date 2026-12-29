@@ -666,6 +666,34 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__LONG_MAX__", "9223372036854775807L");
     define_object("__LONG_LONG_MAX__", "9223372036854775807LL");
     define_object("__SIZE_MAX__", "18446744073709551615UL");
+    define_object("__FLT_RADIX__", "2");
+    define_object("__FLT_MANT_DIG__", "24");
+    define_object("__FLT_DIG__", "6");
+    define_object("__FLT_MIN_EXP__", "(-125)");
+    define_object("__FLT_MAX_EXP__", "128");
+    define_object("__FLT_MIN_10_EXP__", "(-37)");
+    define_object("__FLT_MAX_10_EXP__", "38");
+    define_object("__FLT_MAX__", "3.40282346638528859811704183484516925e+38F");
+    define_object("__FLT_MIN__", "1.17549435082228750796873653722224568e-38F");
+    define_object("__FLT_EPSILON__", "1.19209289550781250000000000000000000e-7F");
+    define_object("__DBL_MANT_DIG__", "53");
+    define_object("__DBL_DIG__", "15");
+    define_object("__DBL_MIN_EXP__", "(-1021)");
+    define_object("__DBL_MAX_EXP__", "1024");
+    define_object("__DBL_MIN_10_EXP__", "(-307)");
+    define_object("__DBL_MAX_10_EXP__", "308");
+    define_object("__DBL_MAX__", "1.79769313486231570814527423731704357e+308");
+    define_object("__DBL_MIN__", "2.22507385850720138309023271733240406e-308");
+    define_object("__DBL_EPSILON__", "2.22044604925031308084726333618164062e-16");
+    define_object("__LDBL_MANT_DIG__", "113");
+    define_object("__LDBL_DIG__", "33");
+    define_object("__LDBL_MIN_EXP__", "(-16381)");
+    define_object("__LDBL_MAX_EXP__", "16384");
+    define_object("__LDBL_MIN_10_EXP__", "(-4931)");
+    define_object("__LDBL_MAX_10_EXP__", "4932");
+    define_object("__LDBL_MAX__", "1.18973149535723176508575932662800702e+4932L");
+    define_object("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L");
+    define_object("__LDBL_EPSILON__", "1.92592994438723585305597794258492732e-34L");
     define_object("__SHEAF__", "1");
 }
 

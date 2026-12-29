@@ -46,6 +46,14 @@ test_pp = executable(
 )
 test('preprocessor_and_xfi', test_pp)
 
+test_sema = executable(
+    'test_sema',
+    files('test_sema.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_front_dep],
+)
+test('parser_and_c_sema', test_sema)
+
 bench_support = executable(
     'bench_support',
     files('bench_support.cc'),
@@ -75,4 +83,11 @@ test(
     python3,
     args: [files('test_pp_diff.py'), '--xf', xf_exe.full_path(), '--xf-img', xf_img_exe.full_path()],
     depends: [xf_exe, xf_img_exe],
+)
+
+test(
+    'c_corpus_and_sys_headers',
+    python3,
+    args: [files('test_c_corpus.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
 )
