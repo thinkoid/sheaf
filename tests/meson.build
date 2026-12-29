@@ -54,6 +54,14 @@ test_sema = executable(
 )
 test('parser_and_c_sema', test_sema)
 
+test_ir = executable(
+    'test_ir',
+    files('test_ir.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_backend_dep],
+)
+test('ir_verify_text_and_abi', test_ir)
+
 bench_support = executable(
     'bench_support',
     files('bench_support.cc'),
@@ -89,5 +97,12 @@ test(
     'c_corpus_and_sys_headers',
     python3,
     args: [files('test_c_corpus.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
+)
+
+test(
+    'abi_and_codegen_diff',
+    python3,
+    args: [files('test_abi_diff.py'), '--xf', xf_exe.full_path()],
     depends: [xf_exe],
 )

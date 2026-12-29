@@ -185,8 +185,20 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
             return prev;
         }
 
-        if (d->kind == decl_kind_t::var_decl && d->init != nullptr)
-            prev->init = d->init;
+        if (d->kind == decl_kind_t::var_decl) {
+            if (d->init != nullptr)
+                prev->init = d->init;
+            if ((d->storage & sc_extern) == 0 || d->init != nullptr)
+                prev->storage &= static_cast<u16>(~sc_extern);
+            if ((d->storage & sc_static) != 0)
+                prev->storage |= sc_static;
+            if (prev->type->is_array() && (prev->type->flags & tyf_incomplete_array) != 0
+                && d->type->is_array() && (d->type->flags & tyf_incomplete_array) == 0) {
+                prev->type = d->type;
+            }
+            if (d->align_override > prev->align_override)
+                prev->align_override = d->align_override;
+        }
 
         return prev;
     }
@@ -289,7 +301,17 @@ expr_t* sema_t::make_str_lit(sym_id_t sym, u32 byte_len, span_t sp) {
 expr_t* sema_t::make_decl_ref(sym_id_t name, span_t sp) {
     decl_t* d = lookup_ordinary(name);
     if (d == nullptr) {
-        error(sp, "use of undeclared identifier '" + std::string(m_interner.view(name)) + "'");
+        std::string_view sv = m_interner.view(name);
+        if (m_current_func != nullptr
+            && (sv == "__func__" || sv == "__FUNCTION__" || sv == "__PRETTY_FUNCTION__")) {
+            std::string_view fn_name = m_current_func->name != sym_invalid
+                                           ? m_interner.view(m_current_func->name)
+                                           : std::string_view("");
+            std::string lit = "\"" + std::string(fn_name) + "\"";
+            sym_id_t    ls  = m_interner.intern(lit);
+            return make_str_lit(ls, static_cast<u32>(fn_name.size()), sp);
+        }
+        error(sp, "use of undeclared identifier '" + std::string(sv) + "'");
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
     }
 

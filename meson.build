@@ -86,11 +86,50 @@ xf_front_dep = declare_dependency(
     dependencies: [xf_lex_dep],
 )
 
+xf_ir_sources = files(
+    'src/ir/abi.cc',
+    'src/ir/verify.cc',
+    'src/ir/text.cc',
+    'src/ir/lower.cc',
+)
+
+libxf_ir = static_library(
+    'xf_ir',
+    xf_ir_sources,
+    include_directories: xf_inc,
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_front_dep],
+)
+
+xf_ir_dep = declare_dependency(
+    link_with: libxf_ir,
+    include_directories: xf_inc,
+    dependencies: [xf_front_dep],
+)
+
+xf_backend_sources = files(
+    'src/backend/llvm_emit.cc',
+)
+
+libxf_backend = static_library(
+    'xf_backend',
+    xf_backend_sources,
+    include_directories: xf_inc,
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_ir_dep],
+)
+
+xf_backend_dep = declare_dependency(
+    link_with: libxf_backend,
+    include_directories: xf_inc,
+    dependencies: [xf_ir_dep],
+)
+
 xf_exe = executable(
     'xf',
     files('src/driver/main.cc'),
     cpp_args: xf_cpp_args,
-    dependencies: [xf_front_dep],
+    dependencies: [xf_backend_dep],
 )
 
 xf_img_exe = executable(
