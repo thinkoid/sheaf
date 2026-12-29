@@ -11,12 +11,12 @@ Design rationale and invariants live in [docs/architecture.md](docs/architecture
 ## Runway
 
 ### Phase 0 — Foundation and Harness (`docs/architecture.md` §3.1, §7)
-- [ ] Scaffold Meson/Ninja C++23 project layout (`src/`, `include/`, `tests/`, `docs/`).
-- [ ] Implement `Arena` (`2 MiB` hugepage chunks, bump alloc, bulk release) and thread-local small-object slab allocator.
-- [ ] Implement two-layer zero-copy `Interner` (`u32` symbol IDs, 64-bit hash-tagged open addressing, base-image overlay).
-- [ ] Implement `SmallVec`, `StringMap`, `Marks`, and RAII `UndoLog` transaction frame (no `setjmp`/`longjmp`).
-- [ ] Add diagnostic engine (`SourceMap`, byte-offset spans, deterministic error format) and differential test runner harness (`sheaf` vs. Clang/GCC).
-- **Exit gate:** unit tests + ASan/UBSan clean; `Interner` and `Arena` microbenchmarks pinned.
+- [x] Scaffold Meson/Ninja C++23 project layout (`src/`, `include/`, `tests/`, `docs/`).
+- [x] Implement `Arena` (`2 MiB` hugepage chunks, bump alloc, bulk release) and thread-local small-object slab allocator.
+- [x] Implement two-layer zero-copy `Interner` (`u32` symbol IDs, 64-bit hash-tagged open addressing, base-image overlay).
+- [x] Implement `SmallVec`, `StringMap`, `Marks`, and RAII `UndoLog` transaction frame (no `setjmp`/`longjmp`).
+- [x] Add diagnostic engine (`SourceMap`, byte-offset spans, deterministic error format) and differential test runner harness (`sheaf` vs. Clang/GCC).
+- **Exit gate (passed):** 6/6 tests clean under GCC 16 (`debugoptimized`, 0 warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1`); microbenchmarks pinned (`arena_64B` `2.90 ns/alloc` / `22.1 GB/s`, `slab_48B` `4.18 ns/pair`, `interner` `36.6 ns/insert`, `13.2 ns/find`, `12.0 ns/base-overlay`).
 
 ### Phase 1 — Lexer, Preprocessor, and Pre-Tokenized Header Seam (`docs/architecture.md` §3.2, §4)
 - [ ] Implement `<= 24 B` `Token` (`static_assert` layout) with pre-linked bracket distances (`()`, `{}`, `[]`) and `LazyBody` raw spans.

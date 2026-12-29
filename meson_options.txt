@@ -1,0 +1,6 @@
+option(
+    'verify_memo',
+    type: 'boolean',
+    value: false,
+    description: 'Enable differential verification assertions on internal memo caches (XF_VERIFY_MEMO)',
+)

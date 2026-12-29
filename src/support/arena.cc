@@ -1,0 +1,242 @@
+#include "xf/support/arena.hh"
+
+#include <cstdlib>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace xf {
+
+namespace {
+
+std::size_t os_page_size() noexcept {
+    static const std::size_t ps = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+
+    return ps > 0 ? ps : 4096u;
+}
+
+std::size_t round_up(std::size_t n, std::size_t align) noexcept {
+    return (n + align - 1u) & ~(align - 1u);
+}
+
+void* map_hugepage_aligned(std::size_t bytes) noexcept {
+    std::size_t span = bytes * 2u;
+    void*       raw  = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED)
+        return nullptr;
+
+    std::uintptr_t raw_addr     = reinterpret_cast<std::uintptr_t>(raw);
+    std::uintptr_t aligned_addr = (raw_addr + bytes - 1u) & ~(bytes - 1u);
+    std::size_t    lead         = static_cast<std::size_t>(aligned_addr - raw_addr);
+    std::size_t    trail        = span - lead - bytes;
+
+    if (lead > 0)
+        ::munmap(raw, lead);
+    if (trail > 0)
+        ::munmap(reinterpret_cast<void*>(aligned_addr + bytes), trail);
+
+    void* aligned = reinterpret_cast<void*>(aligned_addr);
+#ifdef MADV_HUGEPAGE
+    ::madvise(aligned, bytes, MADV_HUGEPAGE);
+#endif
+
+    return aligned;
+}
+
+void* map_pages(std::size_t bytes) noexcept {
+    void* p = ::mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return nullptr;
+
+#ifdef MADV_HUGEPAGE
+    if (bytes >= arena_chunk_size)
+        ::madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+
+    return p;
+}
+
+} // namespace
+
+arena_t::arena_t(std::size_t chunk_size) noexcept
+    : m_chunk_size(chunk_size >= os_page_size()
+                       ? round_up(chunk_size, os_page_size())
+                       : os_page_size()) {}
+
+arena_t::~arena_t() noexcept {
+    release();
+}
+
+arena_t::arena_t(arena_t&& other) noexcept
+    : m_cur(other.m_cur),
+      m_end(other.m_end),
+      m_head(other.m_head),
+      m_oversized(other.m_oversized),
+      m_chunk_size(other.m_chunk_size),
+      m_bytes_allocated(other.m_bytes_allocated),
+      m_bytes_mapped(other.m_bytes_mapped),
+      m_chunk_count(other.m_chunk_count) {
+    other.m_cur             = nullptr;
+    other.m_end             = nullptr;
+    other.m_head            = nullptr;
+    other.m_oversized       = nullptr;
+    other.m_bytes_allocated = 0;
+    other.m_bytes_mapped    = 0;
+    other.m_chunk_count     = 0;
+}
+
+arena_t& arena_t::operator=(arena_t&& other) noexcept {
+    if (this == &other)
+        return *this;
+
+    release();
+
+    m_cur             = other.m_cur;
+    m_end             = other.m_end;
+    m_head            = other.m_head;
+    m_oversized       = other.m_oversized;
+    m_chunk_size      = other.m_chunk_size;
+    m_bytes_allocated = other.m_bytes_allocated;
+    m_bytes_mapped    = other.m_bytes_mapped;
+    m_chunk_count     = other.m_chunk_count;
+
+    other.m_cur             = nullptr;
+    other.m_end             = nullptr;
+    other.m_head            = nullptr;
+    other.m_oversized       = nullptr;
+    other.m_bytes_allocated = 0;
+    other.m_bytes_mapped    = 0;
+    other.m_chunk_count     = 0;
+
+    return *this;
+}
+
+arena_t::chunk_header_t* arena_t::map_chunk(std::size_t min_bytes, bool oversized) noexcept {
+    std::size_t mapped = 0;
+    void*       mem    = nullptr;
+
+    if (!oversized && m_chunk_size == arena_chunk_size && min_bytes <= arena_chunk_size) {
+        mapped = arena_chunk_size;
+        mem    = map_hugepage_aligned(mapped);
+    } else {
+        std::size_t target = oversized ? min_bytes : (min_bytes > m_chunk_size ? min_bytes : m_chunk_size);
+        mapped             = round_up(target, os_page_size());
+        mem                = map_pages(mapped);
+    }
+
+    if (mem == nullptr)
+        std::abort();
+
+    auto* hdr        = static_cast<chunk_header_t*>(mem);
+    hdr->next        = nullptr;
+    hdr->mapped_size = mapped;
+    hdr->usable_size = mapped;
+    hdr->oversized   = oversized;
+
+    m_bytes_mapped += mapped;
+    ++m_chunk_count;
+
+    return hdr;
+}
+
+void arena_t::unmap_chunk(chunk_header_t* c) noexcept {
+    std::size_t mapped = c->mapped_size;
+    ::munmap(c, mapped);
+}
+
+void* arena_t::alloc_slow(std::size_t size, std::size_t align) noexcept {
+    std::size_t pad_need = sizeof(chunk_header_t) + (align > 64u ? align : 0u) + size;
+    bool        oversize = pad_need > m_chunk_size;
+
+    if (oversize) {
+        chunk_header_t* c = map_chunk(pad_need, true);
+        c->next           = m_oversized;
+        m_oversized       = c;
+
+        std::uintptr_t base    = reinterpret_cast<std::uintptr_t>(c) + sizeof(chunk_header_t);
+        std::uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
+
+        m_bytes_allocated += size;
+
+        return reinterpret_cast<void*>(aligned);
+    }
+
+    chunk_header_t* c = map_chunk(pad_need, false);
+    c->next           = m_head;
+    m_head            = c;
+
+    u8* base = reinterpret_cast<u8*>(c) + sizeof(chunk_header_t);
+    m_cur    = base;
+    m_end    = reinterpret_cast<u8*>(c) + c->usable_size;
+
+    std::uintptr_t cur     = reinterpret_cast<std::uintptr_t>(m_cur);
+    std::uintptr_t aligned = (cur + align - 1u) & ~(align - 1u);
+
+    m_cur              = reinterpret_cast<u8*>(aligned + size);
+    m_bytes_allocated += size;
+
+    return reinterpret_cast<void*>(aligned);
+}
+
+std::string_view arena_t::copy_string(std::string_view sv) noexcept {
+    char* dst = static_cast<char*>(alloc(sv.size() + 1u, 1u));
+    if (!sv.empty())
+        std::memcpy(dst, sv.data(), sv.size());
+    dst[sv.size()] = '\0';
+
+    return std::string_view(dst, sv.size());
+}
+
+void arena_t::reset() noexcept {
+    while (m_oversized != nullptr) {
+        chunk_header_t* next = m_oversized->next;
+        m_bytes_mapped      -= m_oversized->mapped_size;
+        --m_chunk_count;
+        unmap_chunk(m_oversized);
+        m_oversized = next;
+    }
+
+    if (m_head != nullptr) {
+        chunk_header_t* c = m_head->next;
+        m_head->next      = nullptr;
+
+        while (c != nullptr) {
+            chunk_header_t* next = c->next;
+            m_bytes_mapped      -= c->mapped_size;
+            --m_chunk_count;
+            unmap_chunk(c);
+            c = next;
+        }
+
+        m_cur = reinterpret_cast<u8*>(m_head) + sizeof(chunk_header_t);
+        m_end = reinterpret_cast<u8*>(m_head) + m_head->usable_size;
+    } else {
+        m_cur = nullptr;
+        m_end = nullptr;
+    }
+
+    m_bytes_allocated = 0;
+}
+
+void arena_t::release() noexcept {
+    while (m_oversized != nullptr) {
+        chunk_header_t* next = m_oversized->next;
+        unmap_chunk(m_oversized);
+        m_oversized = next;
+    }
+
+    while (m_head != nullptr) {
+        chunk_header_t* next = m_head->next;
+        unmap_chunk(m_head);
+        m_head = next;
+    }
+
+    m_cur             = nullptr;
+    m_end             = nullptr;
+    m_bytes_allocated = 0;
+    m_bytes_mapped    = 0;
+    m_chunk_count     = 0;
+}
+
+} // namespace xf

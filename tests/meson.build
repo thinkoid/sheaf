@@ -1,0 +1,47 @@
+test_arena_slab = executable(
+    'test_arena_slab',
+    files('test_arena_slab.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+test('arena_and_slab', test_arena_slab)
+
+test_interner = executable(
+    'test_interner',
+    files('test_interner.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+test('interner', test_interner)
+
+test_containers_undo = executable(
+    'test_containers_undo',
+    files('test_containers_undo.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+test('containers_and_undo_log', test_containers_undo)
+
+test_diag = executable(
+    'test_diag',
+    files('test_diag.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+test('source_map_and_diag', test_diag)
+
+bench_support = executable(
+    'bench_support',
+    files('bench_support.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_support_dep],
+)
+test('bench_support_smoke', bench_support, args: ['--smoke'])
+
+python3 = find_program('python3')
+test(
+    'diff_harness_self_test',
+    python3,
+    args: [files('test_diff_harness.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
+)
