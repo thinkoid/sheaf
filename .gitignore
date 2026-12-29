@@ -1,0 +1,11 @@
+/build*/
+*.o
+*.a
+*.so
+*.ll
+*.bc
+*.s
+*.simg
+compile_commands.json
+.cache/
+notes.txt
