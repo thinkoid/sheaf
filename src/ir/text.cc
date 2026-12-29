@@ -120,6 +120,8 @@ std::string_view op_name(op_t op) noexcept {
     case op_t::call:         return "call";
     case op_t::invoke:       return "invoke";
     case op_t::landingpad:   return "landingpad";
+    case op_t::eh_selector:  return "eh_selector";
+    case op_t::eh_typeid:    return "eh_typeid";
     case op_t::resume:       return "resume";
     case op_t::br:           return "br";
     case op_t::cond_br:      return "cond_br";
@@ -170,6 +172,7 @@ bool parse_op_name(std::string_view s, op_t& out) noexcept {
         {"va_arg", op_t::va_arg},             {"select", op_t::select},
         {"phi", op_t::phi},                   {"call", op_t::call},
         {"invoke", op_t::invoke},             {"landingpad", op_t::landingpad},
+        {"eh_selector", op_t::eh_selector},   {"eh_typeid", op_t::eh_typeid},
         {"resume", op_t::resume},             {"br", op_t::br},
         {"cond_br", op_t::cond_br},           {"switch", op_t::switch_op},
         {"ret", op_t::ret},                   {"unreachable", op_t::unreachable},

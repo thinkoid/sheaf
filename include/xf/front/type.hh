@@ -14,6 +14,15 @@ namespace xf {
 struct type_t;
 struct record_decl_t;
 struct enum_decl_t;
+struct ns_decl_t;
+struct decl_t;
+struct expr_t;
+
+enum class access_t : u8 {
+    pub  = 0,
+    prot = 1,
+    priv = 2,
+};
 
 enum qual_t : u8 {
     qual_none     = 0,
@@ -30,6 +39,10 @@ enum class type_kind_t : u8 {
     char_ty,
     schar_ty,
     uchar_ty,
+    wchar_ty,
+    char8_ty,
+    char16_ty,
+    char32_ty,
     short_ty,
     ushort_ty,
     int_ty,
@@ -44,12 +57,17 @@ enum class type_kind_t : u8 {
     double_ty,
     ldouble_ty,
     float128_ty,
+    nullptr_ty,
     va_list_ty,
     pointer_ty,
+    lvalue_ref_ty,
+    rvalue_ref_ty,
+    member_ptr_ty,
     array_ty,
     func_ty,
     record_ty,
     enum_ty,
+    auto_ty,
 };
 
 enum type_flag_t : u16 {
@@ -59,6 +77,12 @@ enum type_flag_t : u16 {
     tyf_knr_func         = 1u << 2,
     tyf_incomplete_array = 1u << 3,
     tyf_vla              = 1u << 4,
+    tyf_const_method     = 1u << 5,
+    tyf_volatile_method  = 1u << 6,
+    tyf_lref_method      = 1u << 7,
+    tyf_rref_method      = 1u << 8,
+    tyf_noexcept         = 1u << 9,
+    tyf_scoped_enum      = 1u << 10,
 };
 
 struct field_t {
@@ -69,31 +93,165 @@ struct field_t {
     u16      bit_width      = 0;
     bool     is_bitfield    = false;
     bool     is_anon_record = false;
+    bool     is_mutable     = false;
+    access_t access         = access_t::pub;
+    expr_t*  default_init   = nullptr;
     span_t   span{};
 };
 
 struct field_lookup_t {
-    field_t* field       = nullptr;
-    u64      byte_offset = 0;
+    field_t*       field       = nullptr;
+    record_decl_t* owner       = nullptr;
+    u64            byte_offset = 0;
+    i64            vbase_slot  = 0;      // nonzero (negative byte offset in vtable) if in virtual base
+    record_decl_t* vbase_cls   = nullptr;
+    access_t       access      = access_t::pub;
+    bool           ambiguous   = false;
 
     bool found() const noexcept { return field != nullptr; }
 };
 
-struct record_decl_t {
-    sym_id_t name        = sym_invalid;
-    span_t   span{};
-    bool     is_union    = false;
-    bool     is_complete = false;
-    bool     is_packed   = false;
-    u32      align       = 1u;
-    u64      size        = 0;
-    field_t* fields      = nullptr;
-    u32      field_count = 0;
-    type_t*  self_type   = nullptr;
+struct base_spec_t {
+    record_decl_t* base         = nullptr;
+    access_t       access       = access_t::pub;
+    bool           is_virtual   = false;
+    bool           is_primary   = false;
+    u64            offset       = 0; // non-virtual base offset, or complete-object offset if virtual
+    i64            vbase_offset = 0; // negative byte offset from vptr to vbase offset entry
+};
 
-    // Lazy open-addressing index built only for records with >= 8 fields.
+struct vbase_entry_t {
+    record_decl_t* base              = nullptr;
+    u64            complete_offset   = 0;
+    i64            vbase_vtable_off  = 0; // negative byte offset from primary vptr (-24, -32, ...)
+    bool           is_primary        = false;
+    bool           is_public_path    = true;
+};
+
+struct vslot_t {
+    decl_t*        fn                = nullptr; // final overrider in this vtable
+    decl_t*        orig_fn           = nullptr; // introducing virtual function
+    record_decl_t* orig_cls          = nullptr;
+    u32            slot_index        = 0;
+    i64            this_adj          = 0;       // non-virtual this adjustment (bytes)
+    i64            vcall_offset      = 0;       // negative byte offset in vtable if virtual-base thunk
+    i64            ret_adj           = 0;       // covariant return pointer adjustment
+    bool           is_dtor_d1        = false;
+    bool           is_dtor_d0        = false;
+    bool           is_pure           = false;
+    bool           needs_vcall_thunk = false;
+};
+
+struct vtable_section_t {
+    record_decl_t* subobj_cls         = nullptr;
+    u64            subobj_offset      = 0;
+    bool           is_virtual_base    = false;
+    i64*           vcall_offsets      = nullptr; // emitted top-down (most negative first)
+    u32            vcall_count        = 0;
+    i64*           vbase_offsets      = nullptr; // emitted top-down
+    u32            vbase_count        = 0;
+    i64            offset_to_top      = 0;
+    vslot_t*       slots              = nullptr;
+    u32            slot_count         = 0;
+    u32            address_point_word = 0;       // word offset of address point inside flattened _ZTV
+};
+
+struct vtable_layout_t {
+    vtable_section_t* sections      = nullptr;
+    u32               section_count = 0;
+    u32               total_words   = 0;
+    decl_t*           key_func      = nullptr;
+};
+
+struct base_path_t {
+    bool           found      = false;
+    bool           ambiguous  = false;
+    bool           is_virtual = false;
+    bool           accessible = true;
+    u64            offset     = 0;     // static byte offset (or complete offset if virtual)
+    i64            vbase_slot = 0;     // negative byte offset in vtable to vbase offset
+    record_decl_t* vbase_cls  = nullptr;
+    u64            after_vbase_off = 0; // static offset inside vbase_cls to target base
+};
+
+struct record_decl_t {
+    sym_id_t       name        = sym_invalid;
+    span_t         span{};
+    ns_decl_t*     parent_ns   = nullptr;
+    record_decl_t* parent_rec  = nullptr;
+    decl_t*        parent_func = nullptr;
+    u32            anon_id     = 0;
+
+    bool is_union                  = false;
+    bool is_class                  = false;
+    bool is_complete               = false;
+    bool is_packed                 = false;
+    bool is_polymorphic            = false;
+    bool is_abstract               = false;
+    bool has_virtual_bases         = false;
+    bool is_empty                  = false;
+    bool is_final                  = false;
+    bool is_lambda                 = false;
+    bool is_trivially_copyable     = true;
+    bool is_trivially_destructible = true;
+    bool has_user_ctor             = false;
+    bool has_user_dtor             = false;
+    bool has_user_copy_ctor        = false;
+    bool has_user_move_ctor        = false;
+    bool has_user_copy_assign      = false;
+    bool has_user_move_assign      = false;
+    bool vmi_non_diamond_repeat    = false;
+    bool vmi_diamond_shaped        = false;
+
+    u32 align   = 1u;
+    u64 size    = 0;
+    u64 dsize   = 0; // data size before tail padding
+    u64 nvsize  = 0; // non-virtual subobject size (for Itanium base layout)
+    u32 nvalign = 1u;
+
+    field_t*        fields              = nullptr;
+    u32             field_count         = 0;
+    base_spec_t*    bases               = nullptr;
+    u32             base_count          = 0;
+    vbase_entry_t*  vbases              = nullptr;
+    u32             vbase_count         = 0;
+    record_decl_t*  primary_base        = nullptr;
+    decl_t**        methods             = nullptr;
+    u32             method_count        = 0;
+    decl_t**        static_members      = nullptr;
+    u32             static_member_count = 0;
+    decl_t**        nested_decls        = nullptr;
+    u32             nested_decl_count   = 0;
+    record_decl_t** friend_classes      = nullptr;
+    u32             friend_class_count  = 0;
+    decl_t**        friend_funcs        = nullptr;
+    u32             friend_func_count   = 0;
+
+    decl_t*          dtor         = nullptr;
+    decl_t*          default_ctor = nullptr;
+    decl_t*          copy_ctor    = nullptr;
+    decl_t*          move_ctor    = nullptr;
+    decl_t*          copy_assign  = nullptr;
+    decl_t*          move_assign  = nullptr;
+    vtable_layout_t* vtable       = nullptr;
+    type_t*          self_type    = nullptr;
+
+    // 64-bit bloom filters for O(1) negative base-hierarchy and member-name checks.
+    u64 base_bloom   = 0;
+    u64 member_bloom = 0;
+
+    // Lazy open-addressing FieldIndex (records with >= 8 fields).
     u32* field_hash      = nullptr;
     u32  field_hash_mask = 0;
+
+    // Lazy open-addressing MethodIndex (records with >= 8 methods).
+    // Slots store 1-based index into m_method_buckets (or methods[] grouped head).
+    u32* method_hash      = nullptr;
+    u32  method_hash_mask = 0;
+
+    bool is_trivial_for_calls() const noexcept {
+        return is_trivially_copyable && is_trivially_destructible;
+    }
 };
 
 struct enum_const_t {
@@ -103,13 +261,17 @@ struct enum_const_t {
 };
 
 struct enum_decl_t {
-    sym_id_t      name        = sym_invalid;
-    span_t        span{};
-    bool          is_complete = false;
-    type_t*       underlying  = nullptr;
-    type_t*       self_type   = nullptr;
-    enum_const_t* items       = nullptr;
-    u32           item_count  = 0;
+    sym_id_t       name                 = sym_invalid;
+    span_t         span{};
+    ns_decl_t*     parent_ns            = nullptr;
+    record_decl_t* parent_rec           = nullptr;
+    bool           is_complete          = false;
+    bool           is_scoped            = false;
+    bool           has_fixed_underlying = false;
+    type_t*        underlying           = nullptr;
+    type_t*        self_type            = nullptr;
+    enum_const_t*  items                = nullptr;
+    u32            item_count           = 0;
 };
 
 struct type_t {
@@ -123,6 +285,8 @@ struct type_t {
     type_t* unq        = nullptr;
     type_t* quals_next = nullptr;
     type_t* ptr_cache  = nullptr;
+    type_t* lref_cache = nullptr;
+    type_t* rref_cache = nullptr;
 
     struct arr_data_t {
         type_t* elem;
@@ -135,10 +299,16 @@ struct type_t {
         u32      param_count;
     };
 
+    struct mptr_data_t {
+        record_decl_t* cls;
+        type_t*        member;
+    };
+
     union {
         type_t*        pointee;
         arr_data_t     arr;
         fn_data_t      fn;
+        mptr_data_t    mptr;
         record_decl_t* record;
         enum_decl_t*   enm;
     };
@@ -146,14 +316,26 @@ struct type_t {
     bool is_error() const noexcept { return kind == type_kind_t::error_ty; }
     bool is_void() const noexcept { return kind == type_kind_t::void_ty; }
     bool is_bool() const noexcept { return kind == type_kind_t::bool_ty; }
+    bool is_nullptr() const noexcept { return kind == type_kind_t::nullptr_ty; }
+    bool is_auto() const noexcept { return kind == type_kind_t::auto_ty; }
     bool is_pointer() const noexcept { return kind == type_kind_t::pointer_ty; }
+    bool is_lvalue_ref() const noexcept { return kind == type_kind_t::lvalue_ref_ty; }
+    bool is_rvalue_ref() const noexcept { return kind == type_kind_t::rvalue_ref_ty; }
+    bool is_reference() const noexcept { return is_lvalue_ref() || is_rvalue_ref(); }
+    bool is_member_ptr() const noexcept { return kind == type_kind_t::member_ptr_ty; }
+    bool is_member_func_ptr() const noexcept { return is_member_ptr() && mptr.member != nullptr && mptr.member->is_func(); }
+    bool is_member_data_ptr() const noexcept { return is_member_ptr() && mptr.member != nullptr && !mptr.member->is_func(); }
     bool is_array() const noexcept { return kind == type_kind_t::array_ty; }
     bool is_func() const noexcept { return kind == type_kind_t::func_ty; }
     bool is_record() const noexcept { return kind == type_kind_t::record_ty; }
     bool is_enum() const noexcept { return kind == type_kind_t::enum_ty; }
+    bool is_scoped_enum() const noexcept { return is_enum() && enm != nullptr && enm->is_scoped; }
     bool is_complete() const noexcept { return (flags & tyf_complete) != 0; }
     bool is_const() const noexcept { return (quals & qual_const) != 0; }
     bool is_volatile() const noexcept { return (quals & qual_volatile) != 0; }
+
+    type_t* non_ref() noexcept { return is_reference() ? pointee : this; }
+    const type_t* non_ref() const noexcept { return is_reference() ? pointee : this; }
 
     bool is_integer() const noexcept;
     bool is_signed() const noexcept;
@@ -177,6 +359,10 @@ public:
     type_t* char_ty() const noexcept { return m_char; }
     type_t* schar_ty() const noexcept { return m_schar; }
     type_t* uchar_ty() const noexcept { return m_uchar; }
+    type_t* wchar_ty() const noexcept { return m_wchar; }
+    type_t* char8_ty() const noexcept { return m_char8; }
+    type_t* char16_ty() const noexcept { return m_char16; }
+    type_t* char32_ty() const noexcept { return m_char32; }
     type_t* short_ty() const noexcept { return m_short; }
     type_t* ushort_ty() const noexcept { return m_ushort; }
     type_t* int_ty() const noexcept { return m_int; }
@@ -191,6 +377,8 @@ public:
     type_t* double_ty() const noexcept { return m_double; }
     type_t* ldouble_ty() const noexcept { return m_ldouble; }
     type_t* float128_ty() const noexcept { return m_float128; }
+    type_t* nullptr_ty() const noexcept { return m_nullptr; }
+    type_t* auto_ty() const noexcept { return m_auto; }
     type_t* va_list_ty() const noexcept { return m_va_list; }
     type_t* size_ty() const noexcept { return m_ulong; }
     type_t* ptrdiff_ty() const noexcept { return m_long; }
@@ -198,16 +386,30 @@ public:
     type_t* qual_of(type_t* base, u8 add_quals);
     type_t* unqual(type_t* ty) const noexcept { return ty != nullptr ? ty->unq : nullptr; }
     type_t* ptr_of(type_t* pointee);
+    type_t* lref_of(type_t* referent);
+    type_t* rref_of(type_t* referent);
+    type_t* member_ptr_of(record_decl_t* cls, type_t* member_ty);
     type_t* array_of(type_t* elem, u64 count, bool has_size, bool is_vla = false);
     type_t* func_of(type_t* ret, std::span<type_t* const> params,
-                    bool is_variadic, bool is_knr = false);
+                    bool is_variadic, bool is_knr = false, u16 extra_flags = tyf_none);
 
-    record_decl_t* make_record(sym_id_t name, bool is_union, span_t span);
-    enum_decl_t*   make_enum(sym_id_t name, span_t span);
+    record_decl_t* make_record(sym_id_t name, bool is_union, span_t span, bool is_class = false);
+    enum_decl_t*   make_enum(sym_id_t name, span_t span, bool is_scoped = false, type_t* underlying = nullptr);
 
     void           layout_record(record_decl_t* rec, std::span<const field_t> fields, u32 min_align = 1u);
+    void           layout_cxx_class(record_decl_t*               rec,
+                                    std::span<const base_spec_t> bases,
+                                    std::span<const field_t>     fields,
+                                    u32                          min_align = 1u);
+    void           build_vtable_layout(record_decl_t* rec);
+    void           build_method_index(record_decl_t* rec);
+    void           rebuild_bloom_filters(record_decl_t* rec) noexcept;
     void           sync_record_quals(record_decl_t* rec) noexcept;
+
     field_lookup_t lookup_field(record_decl_t* rec, sym_id_t name);
+    void           lookup_methods(record_decl_t* rec, sym_id_t name, std::vector<decl_t*>& out);
+    base_path_t    find_base_path(const record_decl_t* derived, const record_decl_t* base) const noexcept;
+    bool           is_derived_from(const record_decl_t* derived, const record_decl_t* base) const noexcept;
 
     type_t* decay(type_t* ty);
     type_t* integer_promote(type_t* ty);
@@ -223,6 +425,7 @@ private:
 
     arena_t& m_arena;
     bool     m_char_signed = false;
+    u32      m_next_anon_id = 1u;
 
     type_t* m_error    = nullptr;
     type_t* m_void     = nullptr;
@@ -230,6 +433,10 @@ private:
     type_t* m_char     = nullptr;
     type_t* m_schar    = nullptr;
     type_t* m_uchar    = nullptr;
+    type_t* m_wchar    = nullptr;
+    type_t* m_char8    = nullptr;
+    type_t* m_char16   = nullptr;
+    type_t* m_char32   = nullptr;
     type_t* m_short    = nullptr;
     type_t* m_ushort   = nullptr;
     type_t* m_int      = nullptr;
@@ -244,6 +451,8 @@ private:
     type_t* m_double   = nullptr;
     type_t* m_ldouble  = nullptr;
     type_t* m_float128 = nullptr;
+    type_t* m_nullptr  = nullptr;
+    type_t* m_auto     = nullptr;
     type_t* m_va_list  = nullptr;
 };
 

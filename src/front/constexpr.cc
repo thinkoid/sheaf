@@ -1,0 +1,1174 @@
+#include "xf/front/constexpr.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <unordered_map>
+#include <vector>
+
+namespace xf {
+
+namespace {
+
+struct ce_val_t {
+    enum class kind_t : u8 {
+        none = 0,
+        int_v,
+        float_v,
+        ptr_v,
+        agg_v,
+    };
+
+    kind_t kind        = kind_t::none;
+    bool   is_unsigned = false;
+    i64    ival        = 0;
+    double fval        = 0.0;
+
+    // Pointer value: either points to a slot inside evaluator's store (obj_id >= 0)
+    // with element index, or null (obj_id < 0).
+    i32                   ptr_obj   = -1;
+    i64                   ptr_index = 0;
+    const record_decl_t*  ptr_cls   = nullptr;
+    i64                   ptr_off   = 0; // byte offset for base subobject adjustment
+
+    // Aggregate: for array, elements[0..N-1]; for record, fields mapped by byte_offset or flat slots.
+    std::vector<ce_val_t>                           elems;
+    std::unordered_map<u64, std::size_t>            field_by_off; // byte_offset -> elems index
+    const type_t*                                   ty = nullptr;
+
+    bool is_truthy() const noexcept {
+        switch (kind) {
+        case kind_t::int_v:   return ival != 0;
+        case kind_t::float_v: return fval != 0.0;
+        case kind_t::ptr_v:   return ptr_obj >= 0;
+        default:              return false;
+        }
+    }
+};
+
+struct ce_lval_t {
+    bool      valid  = false;
+    ce_val_t* slot   = nullptr;
+    i32       obj_id = -1;
+    i64       index  = 0;
+    i64       byte_off = 0;
+};
+
+enum class flow_t : u8 {
+    normal = 0,
+    ret,
+    brk,
+    cont,
+    err,
+};
+
+class ce_interp_t {
+public:
+    explicit ce_interp_t(const tu_t& tu)
+        : m_tu(tu) {}
+
+    constexpr_result_t eval_root(const expr_t* e) {
+        ce_val_t v = eval_rval(e);
+        if (!m_err.empty() || v.kind == ce_val_t::kind_t::none)
+            return constexpr_result_t{false, false, false, 0, 0.0, m_err};
+
+        constexpr_result_t res;
+        res.ok = true;
+        if (v.kind == ce_val_t::kind_t::float_v) {
+            res.is_float = true;
+            res.fval     = v.fval;
+            res.ival     = static_cast<i64>(v.fval);
+        } else if (v.kind == ce_val_t::kind_t::int_v) {
+            res.is_unsigned = v.is_unsigned;
+            res.ival        = v.ival;
+            res.fval        = static_cast<double>(v.ival);
+        } else if (v.kind == ce_val_t::kind_t::ptr_v) {
+            res.ival = v.ptr_obj >= 0 ? 1 : 0;
+        } else {
+            res.ok    = false;
+            res.error = "expression does not evaluate to a scalar constant";
+        }
+
+        return res;
+    }
+
+private:
+    static constexpr u32 max_steps = 200000u;
+    static constexpr u32 max_depth = 128u;
+
+    struct frame_t {
+        std::unordered_map<const decl_t*, i32> locals;
+        i32                                    this_obj = -1;
+        i64                                    this_off = 0;
+        ce_val_t                               ret_val;
+    };
+
+    bool tick() {
+        if (++m_steps > max_steps) {
+            fail("constexpr evaluation exceeded step limit");
+            return false;
+        }
+        return m_err.empty();
+    }
+
+    void fail(std::string msg) {
+        if (m_err.empty())
+            m_err = std::move(msg);
+    }
+
+    i32 alloc_obj(ce_val_t init) {
+        i32 id = static_cast<i32>(m_store.size());
+        m_store.push_back(std::move(init));
+        return id;
+    }
+
+    ce_val_t make_int(i64 v, const type_t* ty) const noexcept {
+        ce_val_t r;
+        r.kind = ce_val_t::kind_t::int_v;
+        r.ty   = ty;
+
+        if (ty == nullptr) {
+            r.ival = v;
+            return r;
+        }
+
+        const type_t* u = ty->non_ref()->unq;
+        if (u->is_bool()) {
+            r.ival        = v != 0 ? 1 : 0;
+            r.is_unsigned = false;
+            return r;
+        }
+
+        bool is_sig = (u->kind == type_kind_t::char_ty) ? m_tu.types.char_is_signed() : u->is_signed();
+        u64  uv     = static_cast<u64>(v);
+        if (u->size == 1u)
+            uv = is_sig ? static_cast<u64>(static_cast<i64>(static_cast<i8>(uv))) : (uv & 0xffu);
+        else if (u->size == 2u)
+            uv = is_sig ? static_cast<u64>(static_cast<i64>(static_cast<i16>(uv))) : (uv & 0xffffu);
+        else if (u->size == 4u)
+            uv = is_sig ? static_cast<u64>(static_cast<i64>(static_cast<i32>(uv))) : (uv & 0xffffffffu);
+
+        r.ival        = static_cast<i64>(uv);
+        r.is_unsigned = !is_sig;
+
+        return r;
+    }
+
+    ce_val_t make_float(double v, const type_t* ty) const noexcept {
+        ce_val_t r;
+        r.kind = ce_val_t::kind_t::float_v;
+        r.ty   = ty;
+        r.fval = (ty != nullptr && ty->non_ref()->kind == type_kind_t::float_ty)
+                     ? static_cast<double>(static_cast<float>(v))
+                     : v;
+        return r;
+    }
+
+    ce_val_t make_zero(const type_t* ty) {
+        if (ty == nullptr)
+            return make_int(0, nullptr);
+
+        const type_t* u = ty->non_ref()->unq;
+        if (u->is_floating())
+            return make_float(0.0, u);
+        if (u->is_pointer() || u->is_nullptr()) {
+            ce_val_t r;
+            r.kind    = ce_val_t::kind_t::ptr_v;
+            r.ptr_obj = -1;
+            r.ty      = u;
+            return r;
+        }
+        if (u->is_integer() || u->is_enum() || u->is_member_ptr())
+            return make_int(0, u);
+
+        if (u->is_array()) {
+            ce_val_t r;
+            r.kind = ce_val_t::kind_t::agg_v;
+            r.ty   = u;
+            r.elems.reserve(static_cast<std::size_t>(u->arr.count));
+            for (u64 i = 0; i < u->arr.count; ++i)
+                r.elems.push_back(make_zero(u->arr.elem));
+            return r;
+        }
+
+        if (u->is_record() && u->record != nullptr) {
+            ce_val_t r;
+            r.kind = ce_val_t::kind_t::agg_v;
+            r.ty   = u;
+            populate_record_zero(r, u->record, 0u);
+            return r;
+        }
+
+        return make_int(0, u);
+    }
+
+    void populate_record_zero(ce_val_t& dst, const record_decl_t* rec, u64 base_off) {
+        if (rec == nullptr)
+            return;
+        for (u32 i = 0; i < rec->base_count; ++i) {
+            if (!rec->bases[i].is_virtual && rec->bases[i].base != nullptr)
+                populate_record_zero(dst, rec->bases[i].base, base_off + rec->bases[i].offset);
+        }
+        for (u32 i = 0; i < rec->field_count; ++i) {
+            u64 off = base_off + rec->fields[i].byte_offset;
+            if (!dst.field_by_off.contains(off)) {
+                dst.field_by_off[off] = dst.elems.size();
+                dst.elems.push_back(make_zero(rec->fields[i].type));
+            }
+        }
+        if (base_off == 0u) {
+            for (u32 vi = 0; vi < rec->vbase_count; ++vi)
+                populate_record_zero(dst, rec->vbases[vi].base, rec->vbases[vi].complete_offset);
+        }
+    }
+
+    ce_val_t* resolve_field_slot(ce_val_t& agg, u64 off) {
+        auto it = agg.field_by_off.find(off);
+        if (it != agg.field_by_off.end())
+            return &agg.elems[it->second];
+        return nullptr;
+    }
+
+    ce_lval_t eval_lval(const expr_t* e) {
+        ce_lval_t res;
+        if (!tick() || e == nullptr)
+            return res;
+
+        switch (e->kind) {
+        case expr_kind_t::decl_ref: {
+            const decl_t* d = e->ref.decl;
+            if (d == nullptr)
+                return res;
+            if (!m_frames.empty()) {
+                auto it = m_frames.back().locals.find(d);
+                if (it != m_frames.back().locals.end()) {
+                    i32 oid = it->second;
+                    // Dereference reference variables automatically!
+                    if (d->type != nullptr && d->type->is_reference()) {
+                        ce_val_t& rv = m_store[static_cast<std::size_t>(oid)];
+                        if (rv.kind == ce_val_t::kind_t::ptr_v && rv.ptr_obj >= 0) {
+                            res.valid    = true;
+                            res.obj_id   = rv.ptr_obj;
+                            res.byte_off = rv.ptr_off;
+                            res.slot     = &m_store[static_cast<std::size_t>(rv.ptr_obj)];
+                            if (rv.ptr_off > 0 && res.slot->kind == ce_val_t::kind_t::agg_v) {
+                                if (ce_val_t* f = resolve_field_slot(*res.slot, static_cast<u64>(rv.ptr_off)))
+                                    res.slot = f;
+                            }
+                            return res;
+                        }
+                        return res;
+                    }
+                    res.valid  = true;
+                    res.obj_id = oid;
+                    res.slot   = &m_store[static_cast<std::size_t>(oid)];
+                    return res;
+                }
+            }
+            // Global constexpr/const variable.
+            auto git = m_globals.find(d);
+            if (git != m_globals.end()) {
+                res.valid  = true;
+                res.obj_id = git->second;
+                res.slot   = &m_store[static_cast<std::size_t>(git->second)];
+                return res;
+            }
+            if (d->kind == decl_kind_t::var_decl && d->init != nullptr
+                && (d->is_constexpr() || (d->type != nullptr && d->type->is_const()))) {
+                ce_val_t v = eval_init(d->type, d->init);
+                if (!m_err.empty())
+                    return res;
+                i32 oid      = alloc_obj(std::move(v));
+                m_globals[d] = oid;
+                res.valid    = true;
+                res.obj_id   = oid;
+                res.slot     = &m_store[static_cast<std::size_t>(oid)];
+                return res;
+            }
+            return res;
+        }
+
+        case expr_kind_t::member: {
+            bool is_arrow = (e->flags & ef_arrow) != 0;
+            u64  off      = e->member.byte_offset;
+            if (is_arrow) {
+                ce_val_t pv = eval_rval(e->member.base);
+                if (pv.kind != ce_val_t::kind_t::ptr_v || pv.ptr_obj < 0)
+                    return res;
+                ce_val_t& obj = m_store[static_cast<std::size_t>(pv.ptr_obj)];
+                u64       tot = static_cast<u64>(pv.ptr_off) + off;
+                if (ce_val_t* f = resolve_field_slot(obj, tot)) {
+                    res.valid    = true;
+                    res.obj_id   = pv.ptr_obj;
+                    res.byte_off = static_cast<i64>(tot);
+                    res.slot     = f;
+                }
+                return res;
+            }
+            ce_lval_t blv = eval_lval(e->member.base);
+            if (!blv.valid || blv.slot == nullptr)
+                return res;
+            u64 tot = static_cast<u64>(blv.byte_off) + off;
+            if (ce_val_t* f = resolve_field_slot(m_store[static_cast<std::size_t>(blv.obj_id)], tot)) {
+                res.valid    = true;
+                res.obj_id   = blv.obj_id;
+                res.byte_off = static_cast<i64>(tot);
+                res.slot     = f;
+            }
+            return res;
+        }
+
+        case expr_kind_t::subscript: {
+            ce_val_t  bv  = eval_rval(e->binary.lhs);
+            ce_val_t  iv  = eval_rval(e->binary.rhs);
+            if (bv.kind == ce_val_t::kind_t::ptr_v && bv.ptr_obj >= 0 && iv.kind == ce_val_t::kind_t::int_v) {
+                ce_val_t& arr = m_store[static_cast<std::size_t>(bv.ptr_obj)];
+                i64       idx = bv.ptr_index + iv.ival;
+                if (arr.kind == ce_val_t::kind_t::agg_v && idx >= 0
+                    && static_cast<std::size_t>(idx) < arr.elems.size()) {
+                    res.valid  = true;
+                    res.obj_id = bv.ptr_obj;
+                    res.index  = idx;
+                    res.slot   = &arr.elems[static_cast<std::size_t>(idx)];
+                }
+            }
+            return res;
+        }
+
+        case expr_kind_t::unary:
+            if (static_cast<unary_op_t>(e->op) == unary_op_t::deref) {
+                ce_val_t pv = eval_rval(e->unary.operand);
+                if (pv.kind == ce_val_t::kind_t::ptr_v && pv.ptr_obj >= 0) {
+                    ce_val_t& obj = m_store[static_cast<std::size_t>(pv.ptr_obj)];
+                    res.valid     = true;
+                    res.obj_id    = pv.ptr_obj;
+                    res.byte_off  = pv.ptr_off;
+                    res.index     = pv.ptr_index;
+                    if (obj.kind == ce_val_t::kind_t::agg_v && pv.ptr_off == 0 && pv.ptr_index >= 0
+                        && static_cast<std::size_t>(pv.ptr_index) < obj.elems.size()
+                        && obj.ty != nullptr && obj.ty->is_array()) {
+                        res.slot = &obj.elems[static_cast<std::size_t>(pv.ptr_index)];
+                    } else {
+                        res.slot = &obj;
+                    }
+                }
+            }
+            return res;
+
+        case expr_kind_t::derived_to_base: {
+            ce_lval_t sub = eval_lval(e->base_conv.operand);
+            if (sub.valid) {
+                sub.byte_off += e->base_conv.offset;
+                return sub;
+            }
+            return res;
+        }
+
+        default:
+            return res;
+        }
+    }
+
+    ce_val_t eval_init(const type_t* target_ty, const expr_t* init) {
+        if (init == nullptr)
+            return make_zero(target_ty);
+
+        if (init->kind == expr_kind_t::init_list) {
+            ce_val_t agg = make_zero(target_ty);
+            if (target_ty != nullptr && target_ty->is_array()) {
+                u32 n = std::min<u32>(init->aux, static_cast<u32>(agg.elems.size()));
+                for (u32 i = 0; i < n; ++i)
+                    agg.elems[i] = eval_init(target_ty->arr.elem, init->init_list.items[i]);
+                return agg;
+            }
+            if (target_ty != nullptr && target_ty->is_record() && target_ty->record != nullptr) {
+                const record_decl_t* rec = target_ty->record;
+                u32                  idx = 0u;
+                for (u32 i = 0; i < init->aux; ++i) {
+                    const expr_t* item = init->init_list.items[i];
+                    if (item->kind == expr_kind_t::designated_init) {
+                        for (u32 fi = 0; fi < rec->field_count; ++fi) {
+                            if (rec->fields[fi].name == item->designated.field) {
+                                if (ce_val_t* slot = resolve_field_slot(agg, rec->fields[fi].byte_offset))
+                                    *slot = eval_init(rec->fields[fi].type, item->designated.value);
+                                idx = fi + 1u;
+                                break;
+                            }
+                        }
+                    } else if (idx < rec->field_count) {
+                        if (ce_val_t* slot = resolve_field_slot(agg, rec->fields[idx].byte_offset))
+                            *slot = eval_init(rec->fields[idx].type, item);
+                        ++idx;
+                    }
+                }
+                return agg;
+            }
+            if (init->aux >= 1u)
+                return eval_rval(init->init_list.items[0]);
+            return make_zero(target_ty);
+        }
+
+        if (init->kind == expr_kind_t::construct_ex)
+            return eval_construct(init);
+
+        ce_val_t v = eval_rval(init);
+        if (target_ty != nullptr && target_ty->is_integer() && v.kind == ce_val_t::kind_t::int_v)
+            return make_int(v.ival, target_ty);
+        if (target_ty != nullptr && target_ty->is_floating()) {
+            double d = v.kind == ce_val_t::kind_t::float_v ? v.fval : static_cast<double>(v.ival);
+            return make_float(d, target_ty);
+        }
+
+        return v;
+    }
+
+    ce_val_t eval_construct(const expr_t* e) {
+        const decl_t* ctor = e->ctor.ctor;
+        ce_val_t      obj  = make_zero(e->type);
+        if (ctor == nullptr)
+            return obj;
+
+        i32 oid = alloc_obj(std::move(obj));
+        std::vector<ce_val_t> args;
+        args.reserve(e->ctor.arg_count);
+        for (u32 i = 0; i < e->ctor.arg_count; ++i)
+            args.push_back(eval_rval(e->ctor.args[i]));
+        if (!m_err.empty())
+            return {};
+
+        invoke_ctor(ctor, oid, 0, args);
+        if (!m_err.empty())
+            return {};
+
+        return m_store[static_cast<std::size_t>(oid)];
+    }
+
+    void invoke_ctor(const decl_t* ctor, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
+        if (ctor == nullptr)
+            return;
+        if (m_frames.size() >= max_depth) {
+            fail("constexpr call depth exceeded");
+            return;
+        }
+
+        // Implicit/defaulted copy ctor.
+        if (ctor->is_defaulted() && ctor->fn.body == nullptr && ctor->fn.ctor_init_count == 0u) {
+            if (args.size() == 1u && args[0].kind == ce_val_t::kind_t::agg_v) {
+                if (this_off == 0)
+                    m_store[static_cast<std::size_t>(this_obj)] = args[0];
+            } else if (ctor->parent_rec != nullptr) {
+                // Apply default member initializers.
+                for (u32 i = 0; i < ctor->parent_rec->field_count; ++i) {
+                    const field_t& f = ctor->parent_rec->fields[i];
+                    if (f.default_init != nullptr) {
+                        ce_val_t fv = eval_init(f.type, f.default_init);
+                        if (ce_val_t* s = resolve_field_slot(m_store[static_cast<std::size_t>(this_obj)],
+                                                             static_cast<u64>(this_off) + f.byte_offset)) {
+                            *s = std::move(fv);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        frame_t fr;
+        fr.this_obj = this_obj;
+        fr.this_off = this_off;
+        for (u32 i = 0; i < ctor->fn.param_count && i < args.size(); ++i) {
+            const decl_t* pd = ctor->fn.params != nullptr ? ctor->fn.params[i] : nullptr;
+            if (pd != nullptr) {
+                if (pd->type != nullptr && pd->type->is_reference()) {
+                    ce_val_t rv;
+                    rv.kind    = ce_val_t::kind_t::ptr_v;
+                    rv.ptr_obj = alloc_obj(args[i]);
+                    fr.locals[pd] = alloc_obj(std::move(rv));
+                } else {
+                    fr.locals[pd] = alloc_obj(args[i]);
+                }
+            }
+        }
+
+        m_frames.push_back(std::move(fr));
+
+        // Run base and member initializers.
+        for (u32 i = 0; i < ctor->fn.ctor_init_count && m_err.empty(); ++i) {
+            const ctor_init_t& ci = ctor->fn.ctor_inits[i];
+            if (ci.is_base && ci.base_cls != nullptr) {
+                u64 boff = 0u;
+                if (ctor->parent_rec != nullptr) {
+                    base_path_t bp = m_tu.types.find_base_path(ctor->parent_rec, ci.base_cls);
+                    boff           = bp.offset;
+                }
+                if (ci.init_expr != nullptr && ci.init_expr->kind == expr_kind_t::construct_ex) {
+                    std::vector<ce_val_t> bargs;
+                    for (u32 ai = 0; ai < ci.init_expr->ctor.arg_count; ++ai)
+                        bargs.push_back(eval_rval(ci.init_expr->ctor.args[ai]));
+                    invoke_ctor(ci.init_expr->ctor.ctor, this_obj, this_off + static_cast<i64>(boff), bargs);
+                }
+            } else if (ci.field != nullptr) {
+                ce_val_t fv = ci.init_expr != nullptr
+                                  ? eval_init(ci.field->type, ci.init_expr)
+                                  : (ci.arg_count > 0u ? eval_init(ci.field->type, ci.args[0])
+                                                       : make_zero(ci.field->type));
+                if (ce_val_t* s = resolve_field_slot(m_store[static_cast<std::size_t>(this_obj)],
+                                                     static_cast<u64>(this_off) + ci.field->byte_offset)) {
+                    *s = std::move(fv);
+                }
+            }
+        }
+
+        // Default member initializers for unmentioned fields.
+        if (ctor->parent_rec != nullptr) {
+            for (u32 fi = 0; fi < ctor->parent_rec->field_count && m_err.empty(); ++fi) {
+                const field_t& f = ctor->parent_rec->fields[fi];
+                if (f.default_init == nullptr)
+                    continue;
+                bool mentioned = false;
+                for (u32 i = 0; i < ctor->fn.ctor_init_count; ++i) {
+                    if (ctor->fn.ctor_inits[i].field == &f) {
+                        mentioned = true;
+                        break;
+                    }
+                }
+                if (!mentioned) {
+                    ce_val_t fv = eval_init(f.type, f.default_init);
+                    if (ce_val_t* s = resolve_field_slot(m_store[static_cast<std::size_t>(this_obj)],
+                                                         static_cast<u64>(this_off) + f.byte_offset)) {
+                        *s = std::move(fv);
+                    }
+                }
+            }
+        }
+
+        if (ctor->fn.body != nullptr && m_err.empty())
+            exec_stmt(ctor->fn.body);
+
+        m_frames.pop_back();
+    }
+
+    ce_val_t invoke_func(const decl_t* fn, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
+        if (fn == nullptr || fn->fn.body == nullptr) {
+            fail("cannot evaluate function without definition in constexpr context");
+            return {};
+        }
+        if (!fn->is_constexpr() && !fn->is_consteval()) {
+            fail("call to non-constexpr function in constant expression");
+            return {};
+        }
+        if (m_frames.size() >= max_depth) {
+            fail("constexpr call depth exceeded");
+            return {};
+        }
+
+        frame_t fr;
+        fr.this_obj = this_obj;
+        fr.this_off = this_off;
+        for (u32 i = 0; i < fn->fn.param_count && i < args.size(); ++i) {
+            const decl_t* pd = fn->fn.params != nullptr ? fn->fn.params[i] : nullptr;
+            if (pd != nullptr) {
+                if (pd->type != nullptr && pd->type->is_reference()) {
+                    ce_val_t rv;
+                    rv.kind    = ce_val_t::kind_t::ptr_v;
+                    rv.ptr_obj = alloc_obj(args[i]);
+                    fr.locals[pd] = alloc_obj(std::move(rv));
+                } else {
+                    fr.locals[pd] = alloc_obj(args[i]);
+                }
+            }
+        }
+
+        m_frames.push_back(std::move(fr));
+        flow_t fl = exec_stmt(fn->fn.body);
+        ce_val_t r = m_frames.back().ret_val;
+        m_frames.pop_back();
+
+        if (fl == flow_t::err || !m_err.empty())
+            return {};
+        if (fl == flow_t::ret)
+            return r;
+
+        return make_zero(fn->type != nullptr && fn->type->is_func() ? fn->type->fn.ret : nullptr);
+    }
+
+    flow_t exec_stmt(const stmt_t* s) {
+        if (!tick() || s == nullptr)
+            return m_err.empty() ? flow_t::normal : flow_t::err;
+
+        switch (s->kind) {
+        case stmt_kind_t::empty_st:
+            return flow_t::normal;
+
+        case stmt_kind_t::compound_st:
+            for (u32 i = 0; i < s->count; ++i) {
+                flow_t fl = exec_stmt(s->items[i]);
+                if (fl != flow_t::normal)
+                    return fl;
+            }
+            return flow_t::normal;
+
+        case stmt_kind_t::expr_st:
+            if (s->expr != nullptr)
+                eval_rval(s->expr);
+            return m_err.empty() ? flow_t::normal : flow_t::err;
+
+        case stmt_kind_t::decl_st:
+            for (u32 i = 0; i < s->count; ++i) {
+                const decl_t* d = s->decls[i];
+                if (d == nullptr)
+                    continue;
+                if (d->kind == decl_kind_t::var_decl) {
+                    if (d->type != nullptr && d->type->is_reference()) {
+                        ce_lval_t lv = eval_lval(d->init);
+                        ce_val_t  rv;
+                        rv.kind    = ce_val_t::kind_t::ptr_v;
+                        rv.ptr_obj = lv.valid ? lv.obj_id : alloc_obj(eval_rval(d->init));
+                        rv.ptr_off = lv.valid ? lv.byte_off : 0;
+                        m_frames.back().locals[d] = alloc_obj(std::move(rv));
+                    } else {
+                        ce_val_t v                = eval_init(d->type, d->init);
+                        m_frames.back().locals[d] = alloc_obj(std::move(v));
+                    }
+                    if (!m_err.empty())
+                        return flow_t::err;
+                } else if (d->kind == decl_kind_t::structured_binding_decl && d->sbind != nullptr) {
+                    const decl_t* bv = d->sbind->backing_var;
+                    ce_val_t      v  = eval_init(bv->type, bv->init);
+                    i32           bo = alloc_obj(std::move(v));
+                    m_frames.back().locals[bv] = bo;
+                    for (u32 bi = 0; bi < d->sbind->binding_count; ++bi) {
+                        const decl_t* bd = d->sbind->bindings[bi];
+                        ce_val_t      ev = eval_rval(bd->init);
+                        m_frames.back().locals[bd] = alloc_obj(std::move(ev));
+                    }
+                }
+            }
+            return flow_t::normal;
+
+        case stmt_kind_t::if_st: {
+            ce_val_t c = eval_rval(s->if_s.cond);
+            if (!m_err.empty())
+                return flow_t::err;
+            if (c.is_truthy())
+                return exec_stmt(s->if_s.then_st);
+            if (s->if_s.else_st != nullptr)
+                return exec_stmt(s->if_s.else_st);
+            return flow_t::normal;
+        }
+
+        case stmt_kind_t::while_st:
+            while (tick()) {
+                ce_val_t c = eval_rval(s->loop_s.cond);
+                if (!m_err.empty())
+                    return flow_t::err;
+                if (!c.is_truthy())
+                    break;
+                flow_t fl = exec_stmt(s->loop_s.body);
+                if (fl == flow_t::brk)
+                    break;
+                if (fl == flow_t::ret || fl == flow_t::err)
+                    return fl;
+            }
+            return m_err.empty() ? flow_t::normal : flow_t::err;
+
+        case stmt_kind_t::do_while_st:
+            do {
+                if (!tick())
+                    return flow_t::err;
+                flow_t fl = exec_stmt(s->loop_s.body);
+                if (fl == flow_t::brk)
+                    break;
+                if (fl == flow_t::ret || fl == flow_t::err)
+                    return fl;
+                ce_val_t c = eval_rval(s->loop_s.cond);
+                if (!m_err.empty())
+                    return flow_t::err;
+                if (!c.is_truthy())
+                    break;
+            } while (true);
+            return flow_t::normal;
+
+        case stmt_kind_t::for_st:
+            if (s->for_s.init != nullptr) {
+                flow_t fl = exec_stmt(s->for_s.init);
+                if (fl != flow_t::normal)
+                    return fl;
+            }
+            while (tick()) {
+                if (s->for_s.cond != nullptr) {
+                    ce_val_t c = eval_rval(s->for_s.cond);
+                    if (!m_err.empty())
+                        return flow_t::err;
+                    if (!c.is_truthy())
+                        break;
+                }
+                flow_t fl = exec_stmt(s->for_s.body);
+                if (fl == flow_t::brk)
+                    break;
+                if (fl == flow_t::ret || fl == flow_t::err)
+                    return fl;
+                if (s->for_s.step != nullptr) {
+                    eval_rval(s->for_s.step);
+                    if (!m_err.empty())
+                        return flow_t::err;
+                }
+            }
+            return m_err.empty() ? flow_t::normal : flow_t::err;
+
+        case stmt_kind_t::switch_st: {
+            ce_val_t sv = eval_rval(s->loop_s.cond);
+            if (!m_err.empty() || sv.kind != ce_val_t::kind_t::int_v)
+                return flow_t::err;
+            const stmt_t* body = s->loop_s.body;
+            if (body != nullptr && body->kind == stmt_kind_t::compound_st) {
+                i32 match_idx   = -1;
+                i32 default_idx = -1;
+                for (u32 i = 0; i < body->count; ++i) {
+                    const stmt_t* st = body->items[i];
+                    if (st->kind == stmt_kind_t::case_st && sv.ival >= st->case_s.lo && sv.ival <= st->case_s.hi) {
+                        match_idx = static_cast<i32>(i);
+                        break;
+                    }
+                    if (st->kind == stmt_kind_t::default_st)
+                        default_idx = static_cast<i32>(i);
+                }
+                i32 start = match_idx >= 0 ? match_idx : default_idx;
+                if (start >= 0) {
+                    for (u32 i = static_cast<u32>(start); i < body->count; ++i) {
+                        flow_t fl = exec_stmt(body->items[i]);
+                        if (fl == flow_t::brk)
+                            break;
+                        if (fl != flow_t::normal)
+                            return fl;
+                    }
+                }
+            }
+            return flow_t::normal;
+        }
+
+        case stmt_kind_t::case_st:
+            return exec_stmt(s->case_s.body);
+
+        case stmt_kind_t::default_st:
+            return exec_stmt(s->label_s.body);
+
+        case stmt_kind_t::break_st:
+            return flow_t::brk;
+
+        case stmt_kind_t::continue_st:
+            return flow_t::cont;
+
+        case stmt_kind_t::return_st:
+            if (s->expr != nullptr) {
+                m_frames.back().ret_val = eval_rval(s->expr);
+                if (!m_err.empty())
+                    return flow_t::err;
+            }
+            return flow_t::ret;
+
+        default:
+            fail("unsupported statement in constexpr function");
+            return flow_t::err;
+        }
+    }
+
+    ce_val_t eval_rval(const expr_t* e) {
+        if (!tick() || e == nullptr)
+            return {};
+
+        switch (e->kind) {
+        case expr_kind_t::int_lit:
+        case expr_kind_t::char_lit:
+        case expr_kind_t::offsetof_ex:
+            return make_int(static_cast<i64>(e->uval), e->type);
+
+        case expr_kind_t::bool_lit:
+            return make_int(e->uval != 0u ? 1 : 0, e->type);
+
+        case expr_kind_t::float_lit:
+            return make_float(e->fval, e->type);
+
+        case expr_kind_t::nullptr_lit: {
+            ce_val_t r;
+            r.kind    = ce_val_t::kind_t::ptr_v;
+            r.ptr_obj = -1;
+            r.ty      = e->type;
+            return r;
+        }
+
+        case expr_kind_t::this_ex: {
+            if (m_frames.empty() || m_frames.back().this_obj < 0) {
+                fail("'this' is not available in constant expression");
+                return {};
+            }
+            ce_val_t r;
+            r.kind    = ce_val_t::kind_t::ptr_v;
+            r.ptr_obj = m_frames.back().this_obj;
+            r.ptr_off = m_frames.back().this_off;
+            r.ty      = e->type;
+            return r;
+        }
+
+        case expr_kind_t::sizeof_type:
+        case expr_kind_t::sizeof_expr:
+            return make_int(static_cast<i64>(e->cast.target != nullptr ? e->cast.target->size : 0u), e->type);
+
+        case expr_kind_t::alignof_type:
+            return make_int(static_cast<i64>(e->cast.target != nullptr ? e->cast.target->align : 1u), e->type);
+
+        case expr_kind_t::decl_ref: {
+            const decl_t* d = e->ref.decl;
+            if (d == nullptr)
+                return {};
+            if (d->kind == decl_kind_t::enum_const_decl)
+                return make_int(d->enum_value, e->type);
+            ce_lval_t lv = eval_lval(e);
+            if (lv.valid && lv.slot != nullptr) {
+                // Array decays to pointer to element 0.
+                if (e->type != nullptr && e->type->is_array()) {
+                    ce_val_t p;
+                    p.kind      = ce_val_t::kind_t::ptr_v;
+                    p.ptr_obj   = lv.obj_id;
+                    p.ptr_index = 0;
+                    p.ty        = e->type;
+                    return p;
+                }
+                return *lv.slot;
+            }
+            fail("cannot read non-constant variable in constexpr");
+            return {};
+        }
+
+        case expr_kind_t::member: {
+            if ((e->flags & ef_arrow) == 0 && !e->member.base->is_lvalue()) {
+                ce_val_t bv = eval_rval(e->member.base);
+                if (ce_val_t* f = resolve_field_slot(bv, e->member.byte_offset))
+                    return *f;
+                fail("field not found in constexpr prvalue");
+                return {};
+            }
+            ce_lval_t lv = eval_lval(e);
+            if (lv.valid && lv.slot != nullptr)
+                return *lv.slot;
+            fail("cannot read member in constexpr");
+            return {};
+        }
+
+        case expr_kind_t::subscript: {
+            ce_lval_t lv = eval_lval(e);
+            if (lv.valid && lv.slot != nullptr)
+                return *lv.slot;
+            fail("invalid subscript in constexpr");
+            return {};
+        }
+
+        case expr_kind_t::bind_temp:
+            return eval_rval(e->bind_temp.operand);
+
+        case expr_kind_t::construct_ex:
+            return eval_construct(e);
+
+        case expr_kind_t::lambda_ex: {
+            ce_val_t agg = make_zero(e->type);
+            if (e->lambda_ex != nullptr && e->lambda_ex->closure_rec != nullptr) {
+                const record_decl_t* crec = e->lambda_ex->closure_rec;
+                u32                  n    = std::min(e->lambda_ex->capture_count, crec->field_count);
+                for (u32 i = 0; i < n; ++i) {
+                    if (ce_val_t* s = resolve_field_slot(agg, crec->fields[i].byte_offset))
+                        *s = eval_init(crec->fields[i].type, e->lambda_ex->capture_inits[i]);
+                }
+            }
+            return agg;
+        }
+
+        case expr_kind_t::cast:
+        case expr_kind_t::cxx_cast: {
+            ce_val_t sub = eval_rval(e->cast.operand);
+            if (!m_err.empty())
+                return {};
+            const type_t* dst = e->cast.target != nullptr ? e->cast.target->non_ref()->unq : nullptr;
+            if (dst == nullptr)
+                return sub;
+            if (dst->is_floating()) {
+                double d = sub.kind == ce_val_t::kind_t::float_v ? sub.fval
+                                                                 : (sub.is_unsigned ? static_cast<double>(static_cast<u64>(sub.ival))
+                                                                                    : static_cast<double>(sub.ival));
+                return make_float(d, dst);
+            }
+            if (dst->is_bool())
+                return make_int(sub.is_truthy() ? 1 : 0, dst);
+            if (dst->is_integer() || dst->is_enum()) {
+                i64 v = sub.kind == ce_val_t::kind_t::float_v ? static_cast<i64>(sub.fval) : sub.ival;
+                return make_int(v, dst);
+            }
+            return sub;
+        }
+
+        case expr_kind_t::derived_to_base: {
+            ce_val_t sub = eval_rval(e->base_conv.operand);
+            if (sub.kind == ce_val_t::kind_t::ptr_v && sub.ptr_obj >= 0) {
+                sub.ptr_off += e->base_conv.offset;
+                return sub;
+            }
+            return sub;
+        }
+
+        case expr_kind_t::unary: {
+            auto op = static_cast<unary_op_t>(e->op);
+            if (op == unary_op_t::addr_of) {
+                ce_lval_t lv = eval_lval(e->unary.operand);
+                if (!lv.valid) {
+                    fail("cannot take address in constexpr");
+                    return {};
+                }
+                ce_val_t p;
+                p.kind      = ce_val_t::kind_t::ptr_v;
+                p.ptr_obj   = lv.obj_id;
+                p.ptr_index = lv.index;
+                p.ptr_off   = lv.byte_off;
+                p.ty        = e->type;
+                return p;
+            }
+            if (op == unary_op_t::deref) {
+                ce_lval_t lv = eval_lval(e);
+                if (lv.valid && lv.slot != nullptr)
+                    return *lv.slot;
+                fail("cannot dereference pointer in constexpr");
+                return {};
+            }
+            if (op == unary_op_t::pre_inc || op == unary_op_t::pre_dec
+                || op == unary_op_t::post_inc || op == unary_op_t::post_dec) {
+                ce_lval_t lv = eval_lval(e->unary.operand);
+                if (!lv.valid || lv.slot == nullptr) {
+                    fail("cannot mutate non-lvalue in constexpr");
+                    return {};
+                }
+                ce_val_t old = *lv.slot;
+                i64      d   = (op == unary_op_t::pre_inc || op == unary_op_t::post_inc) ? 1 : -1;
+                if (lv.slot->kind == ce_val_t::kind_t::int_v)
+                    *lv.slot = make_int(lv.slot->ival + d, e->type);
+                else if (lv.slot->kind == ce_val_t::kind_t::float_v)
+                    *lv.slot = make_float(lv.slot->fval + static_cast<double>(d), e->type);
+                else if (lv.slot->kind == ce_val_t::kind_t::ptr_v)
+                    lv.slot->ptr_index += d;
+                return (op == unary_op_t::post_inc || op == unary_op_t::post_dec) ? old : *lv.slot;
+            }
+
+            ce_val_t sub = eval_rval(e->unary.operand);
+            if (!m_err.empty())
+                return {};
+            if (op == unary_op_t::log_not)
+                return make_int(sub.is_truthy() ? 0 : 1, e->type);
+            if (sub.kind == ce_val_t::kind_t::float_v)
+                return make_float(op == unary_op_t::minus ? -sub.fval : sub.fval, e->type);
+            if (op == unary_op_t::plus)
+                return make_int(sub.ival, e->type);
+            if (op == unary_op_t::minus)
+                return make_int(static_cast<i64>(-static_cast<u64>(sub.ival)), e->type);
+            if (op == unary_op_t::bit_not)
+                return make_int(static_cast<i64>(~static_cast<u64>(sub.ival)), e->type);
+            return {};
+        }
+
+        case expr_kind_t::assign: {
+            ce_lval_t lv = eval_lval(e->binary.lhs);
+            if (!lv.valid || lv.slot == nullptr) {
+                fail("cannot assign in constexpr");
+                return {};
+            }
+            ce_val_t rv = eval_rval(e->binary.rhs);
+            if (!m_err.empty())
+                return {};
+            auto op = static_cast<assign_op_t>(e->op);
+            if (op == assign_op_t::simple) {
+                if (e->type != nullptr && e->type->is_integer() && rv.kind == ce_val_t::kind_t::int_v)
+                    *lv.slot = make_int(rv.ival, e->type);
+                else if (e->type != nullptr && e->type->is_floating())
+                    *lv.slot = make_float(rv.kind == ce_val_t::kind_t::float_v ? rv.fval : static_cast<double>(rv.ival), e->type);
+                else
+                    *lv.slot = rv;
+                return *lv.slot;
+            }
+            binary_op_t bop = binary_op_t::add;
+            switch (op) {
+            case assign_op_t::mul:     bop = binary_op_t::mul;     break;
+            case assign_op_t::div:     bop = binary_op_t::div;     break;
+            case assign_op_t::mod:     bop = binary_op_t::mod;     break;
+            case assign_op_t::add:     bop = binary_op_t::add;     break;
+            case assign_op_t::sub:     bop = binary_op_t::sub;     break;
+            case assign_op_t::shl:     bop = binary_op_t::shl;     break;
+            case assign_op_t::shr:     bop = binary_op_t::shr;     break;
+            case assign_op_t::bit_and: bop = binary_op_t::bit_and; break;
+            case assign_op_t::bit_xor: bop = binary_op_t::bit_xor; break;
+            case assign_op_t::bit_or:  bop = binary_op_t::bit_or;  break;
+            default:                   break;
+            }
+            *lv.slot = eval_binary_vals(bop, *lv.slot, rv, e->type);
+            return *lv.slot;
+        }
+
+        case expr_kind_t::ternary: {
+            ce_val_t c = eval_rval(e->ternary.cond);
+            if (!m_err.empty())
+                return {};
+            return eval_rval(c.is_truthy() ? e->ternary.then_ex : e->ternary.else_ex);
+        }
+
+        case expr_kind_t::binary: {
+            auto     op = static_cast<binary_op_t>(e->op);
+            ce_val_t l  = eval_rval(e->binary.lhs);
+            if (!m_err.empty())
+                return {};
+            if (op == binary_op_t::log_and) {
+                if (!l.is_truthy())
+                    return make_int(0, e->type);
+                ce_val_t r = eval_rval(e->binary.rhs);
+                return make_int(r.is_truthy() ? 1 : 0, e->type);
+            }
+            if (op == binary_op_t::log_or) {
+                if (l.is_truthy())
+                    return make_int(1, e->type);
+                ce_val_t r = eval_rval(e->binary.rhs);
+                return make_int(r.is_truthy() ? 1 : 0, e->type);
+            }
+            if (op == binary_op_t::comma)
+                return eval_rval(e->binary.rhs);
+
+            ce_val_t r = eval_rval(e->binary.rhs);
+            if (!m_err.empty())
+                return {};
+            return eval_binary_vals(op, l, r, e->type);
+        }
+
+        case expr_kind_t::call: {
+            if (e->call.callee->kind != expr_kind_t::decl_ref || e->call.callee->ref.decl == nullptr) {
+                fail("indirect call not supported in constexpr");
+                return {};
+            }
+            const decl_t*         fn = e->call.callee->ref.decl;
+            std::vector<ce_val_t> args;
+            args.reserve(e->aux);
+            for (u32 i = 0; i < e->aux; ++i)
+                args.push_back(eval_rval(e->call.args[i]));
+            if (!m_err.empty())
+                return {};
+            return invoke_func(fn, -1, 0, args);
+        }
+
+        case expr_kind_t::member_call: {
+            const decl_t* fn = e->mcall.method;
+            i32           toid = -1;
+            i64           toff = 0;
+            if ((fn->cxx_flags & df_static_member) == 0) {
+                if ((e->flags & ef_arrow) != 0) {
+                    ce_val_t pv = eval_rval(e->mcall.base);
+                    toid        = pv.ptr_obj;
+                    toff        = pv.ptr_off;
+                } else {
+                    ce_lval_t lv = eval_lval(e->mcall.base);
+                    if (lv.valid) {
+                        toid = lv.obj_id;
+                        toff = lv.byte_off;
+                    } else {
+                        toid = alloc_obj(eval_rval(e->mcall.base));
+                        toff = 0;
+                    }
+                }
+            }
+            std::vector<ce_val_t> args;
+            args.reserve(e->mcall.arg_count);
+            for (u32 i = 0; i < e->mcall.arg_count; ++i)
+                args.push_back(eval_rval(e->mcall.args[i]));
+            if (!m_err.empty())
+                return {};
+            return invoke_func(fn, toid, toff, args);
+        }
+
+        default:
+            fail("expression is not a constant expression");
+            return {};
+        }
+    }
+
+    ce_val_t eval_binary_vals(binary_op_t op, const ce_val_t& l, const ce_val_t& r, const type_t* res_ty) {
+        if (l.kind == ce_val_t::kind_t::ptr_v && r.kind == ce_val_t::kind_t::int_v) {
+            ce_val_t p = l;
+            if (op == binary_op_t::add)
+                p.ptr_index += r.ival;
+            else if (op == binary_op_t::sub)
+                p.ptr_index -= r.ival;
+            return p;
+        }
+        if (l.kind == ce_val_t::kind_t::ptr_v && r.kind == ce_val_t::kind_t::ptr_v) {
+            if (op == binary_op_t::sub)
+                return make_int(l.ptr_index - r.ptr_index, res_ty);
+            if (op == binary_op_t::eq)
+                return make_int((l.ptr_obj == r.ptr_obj && l.ptr_index == r.ptr_index && l.ptr_off == r.ptr_off) ? 1 : 0, res_ty);
+            if (op == binary_op_t::ne)
+                return make_int((l.ptr_obj != r.ptr_obj || l.ptr_index != r.ptr_index || l.ptr_off != r.ptr_off) ? 1 : 0, res_ty);
+        }
+
+        if (l.kind == ce_val_t::kind_t::float_v || r.kind == ce_val_t::kind_t::float_v) {
+            double lv = l.kind == ce_val_t::kind_t::float_v ? l.fval : static_cast<double>(l.ival);
+            double rv = r.kind == ce_val_t::kind_t::float_v ? r.fval : static_cast<double>(r.ival);
+            switch (op) {
+            case binary_op_t::add: return make_float(lv + rv, res_ty);
+            case binary_op_t::sub: return make_float(lv - rv, res_ty);
+            case binary_op_t::mul: return make_float(lv * rv, res_ty);
+            case binary_op_t::div: return make_float(lv / rv, res_ty);
+            case binary_op_t::lt:  return make_int(lv < rv ? 1 : 0, res_ty);
+            case binary_op_t::le:  return make_int(lv <= rv ? 1 : 0, res_ty);
+            case binary_op_t::gt:  return make_int(lv > rv ? 1 : 0, res_ty);
+            case binary_op_t::ge:  return make_int(lv >= rv ? 1 : 0, res_ty);
+            case binary_op_t::eq:  return make_int(lv == rv ? 1 : 0, res_ty);
+            case binary_op_t::ne:  return make_int(lv != rv ? 1 : 0, res_ty);
+            default:               return {};
+            }
+        }
+
+        bool uns = l.is_unsigned || r.is_unsigned;
+        u64  lu  = static_cast<u64>(l.ival);
+        u64  ru  = static_cast<u64>(r.ival);
+
+        switch (op) {
+        case binary_op_t::mul:     return make_int(static_cast<i64>(lu * ru), res_ty);
+        case binary_op_t::div:
+            if (ru == 0u) { fail("division by zero in constexpr"); return {}; }
+            return make_int(uns ? static_cast<i64>(lu / ru) : (l.ival == INT64_MIN && r.ival == -1 ? INT64_MIN : l.ival / r.ival), res_ty);
+        case binary_op_t::mod:
+            if (ru == 0u) { fail("modulo by zero in constexpr"); return {}; }
+            return make_int(uns ? static_cast<i64>(lu % ru) : (l.ival == INT64_MIN && r.ival == -1 ? 0 : l.ival % r.ival), res_ty);
+        case binary_op_t::add:     return make_int(static_cast<i64>(lu + ru), res_ty);
+        case binary_op_t::sub:     return make_int(static_cast<i64>(lu - ru), res_ty);
+        case binary_op_t::shl:     return make_int(static_cast<i64>(lu << (ru & 63u)), res_ty);
+        case binary_op_t::shr:     return make_int(l.is_unsigned ? static_cast<i64>(lu >> (ru & 63u)) : (l.ival >> (ru & 63u)), res_ty);
+        case binary_op_t::bit_and: return make_int(static_cast<i64>(lu & ru), res_ty);
+        case binary_op_t::bit_xor: return make_int(static_cast<i64>(lu ^ ru), res_ty);
+        case binary_op_t::bit_or:  return make_int(static_cast<i64>(lu | ru), res_ty);
+        case binary_op_t::lt:      return make_int((uns ? (lu < ru) : (l.ival < r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::le:      return make_int((uns ? (lu <= ru) : (l.ival <= r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::gt:      return make_int((uns ? (lu > ru) : (l.ival > r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::ge:      return make_int((uns ? (lu >= ru) : (l.ival >= r.ival)) ? 1 : 0, res_ty);
+        case binary_op_t::eq:      return make_int((lu == ru) ? 1 : 0, res_ty);
+        case binary_op_t::ne:      return make_int((lu != ru) ? 1 : 0, res_ty);
+        default:                   return {};
+        }
+    }
+
+    const tu_t&                            m_tu;
+    std::deque<ce_val_t>                   m_store;
+    std::vector<frame_t>                   m_frames;
+    std::unordered_map<const decl_t*, i32> m_globals;
+    u32                                    m_steps = 0u;
+    std::string                            m_err;
+};
+
+} // namespace
+
+constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& /*interner*/) {
+    ce_interp_t interp(tu);
+
+    return interp.eval_root(e);
+}
+
+} // namespace xf

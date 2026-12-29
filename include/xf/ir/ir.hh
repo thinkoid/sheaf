@@ -239,6 +239,8 @@ enum class op_t : u8 {
     call,
     invoke,
     landingpad,
+    eh_selector,
+    eh_typeid,
     resume,
     br,
     cond_br,
@@ -364,6 +366,7 @@ struct module_t {
     std::vector<global_t>  globals;
     std::vector<func_t>    funcs;
     std::vector<abi_sig_t> sigs;
+    std::vector<u32>       global_ctors;
 
     u32 add_global(global_t g) {
         u32 gid = static_cast<u32>(globals.size());

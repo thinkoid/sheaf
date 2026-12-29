@@ -17,6 +17,12 @@ struct const_val_t {
     bool valid       = false;
 };
 
+struct overload_res_t {
+    decl_t* best      = nullptr;
+    bool    ambiguous = false;
+    bool    no_viable = false;
+};
+
 class sema_t {
 public:
     sema_t(tu_t&          tu,
@@ -29,11 +35,30 @@ public:
     interner_t&    interner() noexcept { return m_interner; }
     diag_engine_t& diag() noexcept { return m_diag; }
     undo_log_t&    undo() noexcept { return m_undo; }
+    bool           cpp_mode() const noexcept { return m_tu.cpp_mode; }
 
     void push_scope();
     void pop_scope() noexcept;
     u32  scope_depth() const noexcept { return m_depth; }
     bool at_file_scope() const noexcept { return m_depth == 0; }
+
+    // Namespaces and class contexts.
+    ns_decl_t*     current_ns() const noexcept { return m_current_ns; }
+    ns_decl_t*     enter_namespace(sym_id_t name, bool is_inline, bool is_anonymous, span_t sp);
+    void           leave_namespace() noexcept;
+    void           add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d);
+    void           add_using_namespace(ns_decl_t* target);
+    void           add_using_decl(decl_t* target, sym_id_t name);
+    ns_decl_t*     lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept;
+    decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
+    decl_t*        lookup_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
+
+    void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
+    void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
+    record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
+
+    void set_extern_c(bool on) noexcept { m_extern_c = on; }
+    bool in_extern_c() const noexcept { return m_extern_c; }
 
     decl_t* declare_ordinary(decl_t* d);
     decl_t* declare_tag(decl_t* d);
@@ -42,13 +67,46 @@ public:
     decl_t* lookup_ordinary_current(sym_id_t name) const noexcept;
     decl_t* lookup_tag(sym_id_t name) const noexcept;
     decl_t* lookup_tag_current(sym_id_t name) const noexcept;
+    decl_t* lookup_type(sym_id_t name) const noexcept;
     bool    is_typedef(sym_id_t name) const noexcept;
+    bool    is_type_name(sym_id_t name) const noexcept;
+    bool    is_namespace_name(sym_id_t name) const noexcept;
 
-    void    set_current_func(decl_t* fn) noexcept { m_current_func = fn; }
+    void    set_current_func(decl_t* fn) noexcept {
+        m_current_func     = fn;
+        m_func_scope_depth = m_depth;
+    }
     decl_t* current_func() const noexcept { return m_current_func; }
 
     void set_speculating(bool on) noexcept { m_speculating = on; }
     bool speculating() const noexcept { return m_speculating; }
+
+    // Access control & class finalization.
+    bool check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what);
+    void finalize_class(record_decl_t*               rec,
+                        std::span<const base_spec_t> bases,
+                        std::span<const field_t>     fields,
+                        std::span<decl_t* const>     methods,
+                        std::span<decl_t* const>     static_members,
+                        std::span<decl_t* const>     nested_decls,
+                        u32                          min_align = 1u);
+
+    // Overload resolution (with direct-mapped cache + XF_VERIFY_MEMO).
+    overload_res_t resolve_overload(std::span<decl_t* const> candidates,
+                                    std::span<expr_t* const> args,
+                                    type_t*                  obj_ty      = nullptr,
+                                    bool                     obj_is_lval = true) const;
+    decl_t*        resolve_constructor(record_decl_t*           rec,
+                                       std::span<expr_t* const> args,
+                                       span_t                   sp,
+                                       bool                     allow_explicit = true);
+    expr_t*        resolve_member_call(expr_t*                  base,
+                                       sym_id_t                 name,
+                                       bool                     is_arrow,
+                                       bool                     is_qualified,
+                                       record_decl_t*           qual_cls,
+                                       std::span<expr_t* const> args,
+                                       span_t                   sp);
 
     expr_t* make_expr(expr_kind_t k, span_t sp, type_t* ty);
     stmt_t* make_stmt(stmt_kind_t k, span_t sp);
@@ -56,8 +114,15 @@ public:
 
     expr_t* make_int_lit(u64 val, bool is_unsigned, span_t sp, type_t* ty);
     expr_t* make_float_lit(double val, span_t sp, type_t* ty);
+    expr_t* make_bool_lit(bool val, span_t sp);
+    expr_t* make_nullptr_lit(span_t sp);
+    expr_t* make_this_expr(span_t sp);
     expr_t* make_str_lit(sym_id_t sym, u32 byte_len, span_t sp);
     expr_t* make_decl_ref(sym_id_t name, span_t sp);
+    expr_t* make_decl_ref_direct(decl_t* d, span_t sp);
+    expr_t* make_derived_to_base(expr_t* operand, record_decl_t* from_cls, record_decl_t* to_cls, span_t sp);
+    expr_t* make_construct_expr(record_decl_t* rec, std::span<expr_t* const> args, span_t sp, bool allow_explicit = true);
+    expr_t* make_bind_temp(expr_t* operand);
 
     expr_t* check_unary(unary_op_t op, expr_t* operand, span_t sp);
     expr_t* check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp);
@@ -66,12 +131,24 @@ public:
     expr_t* check_call(expr_t* callee, std::span<expr_t* const> args, span_t sp);
     expr_t* check_subscript(expr_t* base, expr_t* index, span_t sp);
     expr_t* check_member(expr_t* base, sym_id_t field_name, bool is_arrow, span_t sp);
+    expr_t* check_member_ptr_op(expr_t* base, expr_t* mptr, bool is_arrow, span_t sp);
+    expr_t* check_member_addr(record_decl_t* cls, sym_id_t name, span_t sp);
     expr_t* check_cast(type_t* target, expr_t* operand, span_t sp);
+    expr_t* check_cxx_cast(cxx_cast_kind_t kind, type_t* target, expr_t* operand, span_t sp);
+    expr_t* check_typeid(type_t* target_ty, expr_t* operand, span_t sp);
+    expr_t* check_new(type_t* alloc_ty, expr_t* arr_len, expr_t* placement,
+                      std::span<expr_t* const> args, expr_t* init_ex,
+                      bool is_array, bool global_scope, span_t sp);
+    expr_t* check_delete(expr_t* operand, bool is_array, span_t sp);
+    expr_t* check_throw(expr_t* operand, span_t sp);
     expr_t* check_sizeof_type(type_t* target, span_t sp);
     expr_t* check_sizeof_expr(expr_t* operand, span_t sp);
     expr_t* check_alignof_type(type_t* target, span_t sp);
 
-    void check_return(expr_t* value, span_t sp);
+    type_t* deduce_auto_type(type_t* pattern, const expr_t* init, span_t sp);
+    expr_t* implicit_convert(expr_t* src, type_t* dst, span_t sp);
+
+    expr_t* check_return(expr_t* value, span_t sp);
     bool check_assignable(type_t* dst, const expr_t* src, span_t sp, std::string_view context);
     bool is_null_ptr_const(const expr_t* e) const noexcept;
 
@@ -89,19 +166,34 @@ private:
         binding_t* prev_in_scope = nullptr;
     };
 
-    void ensure_sym_slot(sym_id_t sym);
+    struct overload_cache_entry_t {
+        u64            key  = 0;
+        overload_res_t res{};
+    };
 
-    tu_t&                   m_tu;
-    interner_t&             m_interner;
-    diag_engine_t&          m_diag;
-    undo_log_t&             m_undo;
-    std::vector<binding_t*> m_ord_head;
-    std::vector<binding_t*> m_tag_head;
-    std::vector<binding_t*> m_scope_head;
-    u32                     m_depth        = 0;
-    u32                     m_decl_seq     = 1u;
-    decl_t*                 m_current_func = nullptr;
-    bool                    m_speculating  = false;
+    static constexpr std::size_t overload_cache_size = 256u;
+
+    void ensure_sym_slot(sym_id_t sym);
+    bool same_param_sig(const type_t* a, const type_t* b) const noexcept;
+
+    tu_t&                             m_tu;
+    interner_t&                       m_interner;
+    diag_engine_t&                    m_diag;
+    undo_log_t&                       m_undo;
+    std::vector<binding_t*>           m_ord_head;
+    std::vector<binding_t*>           m_tag_head;
+    std::vector<binding_t*>           m_scope_head;
+    std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
+    std::vector<record_decl_t*>       m_class_stack;
+    ns_decl_t*                        m_current_ns   = nullptr;
+    u32                               m_depth            = 0;
+    u32                               m_func_scope_depth = 0;
+    u32                               m_decl_seq         = 1u;
+    decl_t*                           m_current_func = nullptr;
+    bool                              m_speculating  = false;
+    bool                              m_extern_c     = false;
+
+    mutable std::vector<overload_cache_entry_t> m_overload_cache;
 };
 
 } // namespace xf

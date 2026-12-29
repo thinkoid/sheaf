@@ -68,8 +68,12 @@ xf_lex_dep = declare_dependency(
 
 xf_front_sources = files(
     'src/front/type.cc',
+    'src/front/mangle.cc',
+    'src/front/constexpr.cc',
     'src/front/sema.cc',
+    'src/front/cxx_sema.cc',
     'src/front/parser.cc',
+    'src/front/cxx_parser.cc',
 )
 
 libxf_front = static_library(
@@ -91,6 +95,7 @@ xf_ir_sources = files(
     'src/ir/verify.cc',
     'src/ir/text.cc',
     'src/ir/lower.cc',
+    'src/ir/lower_cxx.cc',
 )
 
 libxf_ir = static_library(

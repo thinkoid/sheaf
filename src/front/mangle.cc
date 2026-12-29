@@ -1,0 +1,673 @@
+#include "xf/front/mangle.hh"
+
+#include <algorithm>
+#include <cassert>
+#include <vector>
+
+namespace xf {
+
+namespace {
+
+std::string encode_base36(u32 n) {
+    static constexpr char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (n == 0u)
+        return "0";
+
+    std::string s;
+    while (n > 0u) {
+        s.push_back(digits[n % 36u]);
+        n /= 36u;
+    }
+    std::reverse(s.begin(), s.end());
+
+    return s;
+}
+
+std::string_view operator_code(cxx_op_t op, u32 arity) noexcept {
+    switch (op) {
+    case cxx_op_t::plus:          return arity == 0u ? "ps" : "pl";
+    case cxx_op_t::minus:         return arity == 0u ? "ng" : "mi";
+    case cxx_op_t::mul:           return arity == 0u ? "de" : "ml";
+    case cxx_op_t::div:           return "dv";
+    case cxx_op_t::mod:           return "rm";
+    case cxx_op_t::bit_xor:       return "eo";
+    case cxx_op_t::bit_and:       return arity == 0u ? "ad" : "an";
+    case cxx_op_t::bit_or:        return "or";
+    case cxx_op_t::bit_not:       return "co";
+    case cxx_op_t::log_not:       return "nt";
+    case cxx_op_t::assign:        return "aS";
+    case cxx_op_t::lt:            return "lt";
+    case cxx_op_t::gt:            return "gt";
+    case cxx_op_t::plus_eq:       return "pL";
+    case cxx_op_t::minus_eq:      return "mI";
+    case cxx_op_t::mul_eq:        return "mL";
+    case cxx_op_t::div_eq:        return "dV";
+    case cxx_op_t::mod_eq:        return "rM";
+    case cxx_op_t::bit_xor_eq:    return "eO";
+    case cxx_op_t::bit_and_eq:    return "aN";
+    case cxx_op_t::bit_or_eq:     return "oR";
+    case cxx_op_t::shl:           return "ls";
+    case cxx_op_t::shr:           return "rs";
+    case cxx_op_t::shl_eq:        return "lS";
+    case cxx_op_t::shr_eq:        return "rS";
+    case cxx_op_t::eq:            return "eq";
+    case cxx_op_t::ne:            return "ne";
+    case cxx_op_t::le:            return "le";
+    case cxx_op_t::ge:            return "ge";
+    case cxx_op_t::spaceship:     return "ss";
+    case cxx_op_t::log_and:       return "aa";
+    case cxx_op_t::log_or:        return "oo";
+    case cxx_op_t::inc:           return "pp";
+    case cxx_op_t::dec:           return "mm";
+    case cxx_op_t::comma:         return "cm";
+    case cxx_op_t::arrow_star:    return "pm";
+    case cxx_op_t::arrow:         return "pt";
+    case cxx_op_t::call:          return "cl";
+    case cxx_op_t::subscript:     return "ix";
+    case cxx_op_t::op_new:        return "nw";
+    case cxx_op_t::op_new_arr:    return "na";
+    case cxx_op_t::op_delete:     return "dl";
+    case cxx_op_t::op_delete_arr: return "da";
+    default:                      return "";
+    }
+}
+
+void append_source_name(std::string& out, std::string_view name) {
+    out += std::to_string(name.size());
+    out.append(name.data(), name.size());
+}
+
+class mangler_t {
+public:
+    explicit mangler_t(const interner_t& interner)
+        : m_in(interner) {}
+
+    std::string take() { return std::move(m_out); }
+
+    void write_raw(std::string_view s) { m_out.append(s.data(), s.size()); }
+
+    bool emit_sub(const std::string& key) {
+        for (std::size_t i = 0; i < m_subs.size(); ++i) {
+            if (m_subs[i] == key) {
+                m_out.push_back('S');
+                if (i > 0u)
+                    m_out += encode_base36(static_cast<u32>(i - 1u));
+                m_out.push_back('_');
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void add_sub(std::string key) {
+        for (const std::string& s : m_subs) {
+            if (s == key)
+                return;
+        }
+        m_subs.push_back(std::move(key));
+    }
+
+    struct scope_item_t {
+        std::string name;
+        bool        is_std = false;
+    };
+
+    void collect_ns_chain(const ns_decl_t* ns, std::vector<scope_item_t>& out) const {
+        if (ns == nullptr || ns->parent == nullptr)
+            return; // global namespace has parent == nullptr
+        collect_ns_chain(ns->parent, out);
+        if (ns->is_anonymous) {
+            out.push_back(scope_item_t{"_GLOBAL__N_1", false});
+        } else if (ns->name != sym_invalid) {
+            std::string_view sv = m_in.view(ns->name);
+            bool             is_std = (ns->parent->parent == nullptr && sv == "std");
+            out.push_back(scope_item_t{std::string(sv), is_std});
+        }
+    }
+
+    std::string record_leaf_name(const record_decl_t* rec) const {
+        if (rec->name != sym_invalid)
+            return std::string(m_in.view(rec->name));
+        if (rec->is_lambda)
+            return "UlvE" + (rec->anon_id > 1u ? std::to_string(rec->anon_id - 2u) : std::string()) + "_";
+        return "_anon_" + std::to_string(rec->anon_id);
+    }
+
+    void collect_record_chain(const record_decl_t* rec, std::vector<scope_item_t>& out) const {
+        if (rec == nullptr)
+            return;
+        if (rec->parent_rec != nullptr)
+            collect_record_chain(rec->parent_rec, out);
+        else if (rec->parent_ns != nullptr)
+            collect_ns_chain(rec->parent_ns, out);
+        out.push_back(scope_item_t{record_leaf_name(rec), false});
+    }
+
+    void encode_scoped_name(const std::vector<scope_item_t>& prefixes,
+                            std::string_view                 leaf_encoded,
+                            u16                              method_quals,
+                            bool                             record_leaf_sub) {
+        if (prefixes.empty() && method_quals == 0u) {
+            m_out.append(leaf_encoded.data(), leaf_encoded.size());
+            if (record_leaf_sub)
+                add_sub("N:" + std::string(leaf_encoded));
+            return;
+        }
+
+        // Standard shortcut `St` for top-level std::foo when unqualified.
+        if (prefixes.size() == 1u && prefixes[0].is_std && method_quals == 0u) {
+            m_out += "St";
+            m_out.append(leaf_encoded.data(), leaf_encoded.size());
+            if (record_leaf_sub)
+                add_sub("N:std::" + std::string(leaf_encoded));
+            return;
+        }
+
+        // Check full-name substitution first if recording leaf.
+        std::string full_key = "N:";
+        for (const auto& p : prefixes) {
+            full_key += p.name;
+            full_key += "::";
+        }
+        full_key.append(leaf_encoded.data(), leaf_encoded.size());
+        if (record_leaf_sub && emit_sub(full_key))
+            return;
+
+        m_out.push_back('N');
+
+        // Method CV & ref-qualifiers precede prefix in Itanium ABI §5.1.5.
+        if ((method_quals & tyf_volatile_method) != 0)
+            m_out.push_back('V');
+        if ((method_quals & tyf_const_method) != 0)
+            m_out.push_back('K');
+        if ((method_quals & tyf_lref_method) != 0)
+            m_out.push_back('R');
+        else if ((method_quals & tyf_rref_method) != 0)
+            m_out.push_back('O');
+
+        // Emit prefixes with longest matching substitution prefix.
+        std::size_t start_idx = 0u;
+        for (std::size_t len = prefixes.size(); len > 0u; --len) {
+            std::string pkey = "N:";
+            for (std::size_t j = 0u; j < len; ++j) {
+                if (j > 0u) pkey += "::";
+                pkey += prefixes[j].name;
+            }
+            if (len == 1u && prefixes[0].is_std) {
+                m_out += "St";
+                start_idx = 1u;
+                break;
+            }
+            if (emit_sub(pkey)) {
+                start_idx = len;
+                break;
+            }
+        }
+
+        std::string running_key = "N:";
+        for (std::size_t i = 0u; i < start_idx; ++i) {
+            if (i > 0u) running_key += "::";
+            running_key += prefixes[i].name;
+        }
+
+        for (std::size_t i = start_idx; i < prefixes.size(); ++i) {
+            append_source_name(m_out, prefixes[i].name);
+            if (i > 0u) running_key += "::";
+            running_key += prefixes[i].name;
+            add_sub(running_key);
+        }
+
+        m_out.append(leaf_encoded.data(), leaf_encoded.size());
+        m_out.push_back('E');
+
+        if (record_leaf_sub)
+            add_sub(full_key);
+    }
+
+    void encode_record_name(const record_decl_t* rec, bool use_sub) {
+        std::vector<scope_item_t> prefixes;
+        if (rec->parent_rec != nullptr)
+            collect_record_chain(rec->parent_rec, prefixes);
+        else if (rec->parent_ns != nullptr)
+            collect_ns_chain(rec->parent_ns, prefixes);
+
+        std::string leaf_raw = record_leaf_name(rec);
+        std::string leaf_enc;
+        if (rec->is_lambda)
+            leaf_enc = leaf_raw;
+        else
+            append_source_name(leaf_enc, leaf_raw);
+
+        if (use_sub) {
+            std::string key = "N:";
+            for (const auto& p : prefixes) {
+                key += p.name;
+                key += "::";
+            }
+            key += leaf_raw;
+            if (emit_sub(key))
+                return;
+        }
+
+        if (prefixes.empty()) {
+            m_out += leaf_enc;
+            if (use_sub)
+                add_sub("N:" + leaf_raw);
+        } else {
+            encode_scoped_name(prefixes, leaf_enc, 0u, false);
+            if (use_sub) {
+                std::string key = "N:";
+                for (const auto& p : prefixes) {
+                    key += p.name;
+                    key += "::";
+                }
+                key += leaf_raw;
+                add_sub(key);
+            }
+        }
+    }
+
+    void encode_enum_name(const enum_decl_t* enm) {
+        std::vector<scope_item_t> prefixes;
+        if (enm->parent_rec != nullptr)
+            collect_record_chain(enm->parent_rec, prefixes);
+        else if (enm->parent_ns != nullptr)
+            collect_ns_chain(enm->parent_ns, prefixes);
+
+        std::string leaf_raw = enm->name != sym_invalid ? std::string(m_in.view(enm->name)) : "_anon_enum";
+        std::string leaf_enc;
+        append_source_name(leaf_enc, leaf_raw);
+
+        std::string key = "E:";
+        for (const auto& p : prefixes) {
+            key += p.name;
+            key += "::";
+        }
+        key += leaf_raw;
+        if (emit_sub(key))
+            return;
+
+        if (prefixes.empty())
+            m_out += leaf_enc;
+        else
+            encode_scoped_name(prefixes, leaf_enc, 0u, false);
+
+        add_sub(key);
+    }
+
+    std::string type_sub_key(const type_t* ty) const {
+        if (ty == nullptr)
+            return "T:err";
+        mangler_t tmp(m_in);
+        tmp.m_record_subs = false;
+        tmp.encode_type(ty);
+        return "T:" + tmp.take();
+    }
+
+    void encode_type(const type_t* ty) {
+        if (ty == nullptr) {
+            m_out.push_back('v');
+            return;
+        }
+
+        // CV-qualifiers (on non-reference types) are substitutable as a compound type.
+        if (ty->quals != qual_none && !ty->is_reference()) {
+            std::string key;
+            if (m_record_subs) {
+                key = type_sub_key(ty);
+                if (emit_sub(key))
+                    return;
+            }
+            if ((ty->quals & qual_restrict) != 0) m_out.push_back('r');
+            if ((ty->quals & qual_volatile) != 0) m_out.push_back('V');
+            if ((ty->quals & qual_const) != 0)    m_out.push_back('K');
+            encode_type(ty->unq);
+            if (m_record_subs)
+                add_sub(std::move(key));
+            return;
+        }
+
+        switch (ty->kind) {
+        case type_kind_t::void_ty:     m_out.push_back('v'); return;
+        case type_kind_t::bool_ty:     m_out.push_back('b'); return;
+        case type_kind_t::char_ty:     m_out.push_back('c'); return;
+        case type_kind_t::schar_ty:    m_out.push_back('a'); return;
+        case type_kind_t::uchar_ty:    m_out.push_back('h'); return;
+        case type_kind_t::wchar_ty:    m_out.push_back('w'); return;
+        case type_kind_t::char8_ty:    m_out += "Du"; return;
+        case type_kind_t::char16_ty:   m_out += "Ds"; return;
+        case type_kind_t::char32_ty:   m_out += "Di"; return;
+        case type_kind_t::short_ty:    m_out.push_back('s'); return;
+        case type_kind_t::ushort_ty:   m_out.push_back('t'); return;
+        case type_kind_t::int_ty:      m_out.push_back('i'); return;
+        case type_kind_t::uint_ty:     m_out.push_back('j'); return;
+        case type_kind_t::long_ty:     m_out.push_back('l'); return;
+        case type_kind_t::ulong_ty:    m_out.push_back('m'); return;
+        case type_kind_t::llong_ty:    m_out.push_back('x'); return;
+        case type_kind_t::ullong_ty:   m_out.push_back('y'); return;
+        case type_kind_t::int128_ty:   m_out.push_back('n'); return;
+        case type_kind_t::uint128_ty:  m_out.push_back('o'); return;
+        case type_kind_t::float_ty:    m_out.push_back('f'); return;
+        case type_kind_t::double_ty:   m_out.push_back('d'); return;
+        case type_kind_t::ldouble_ty:  m_out.push_back('e'); return;
+        case type_kind_t::float128_ty: m_out.push_back('g'); return;
+        case type_kind_t::nullptr_ty:  m_out += "Dn"; return;
+
+        case type_kind_t::pointer_ty:
+        case type_kind_t::lvalue_ref_ty:
+        case type_kind_t::rvalue_ref_ty: {
+            std::string key;
+            if (m_record_subs) {
+                key = type_sub_key(ty);
+                if (emit_sub(key))
+                    return;
+            }
+            if (ty->kind == type_kind_t::pointer_ty)
+                m_out.push_back('P');
+            else if (ty->kind == type_kind_t::lvalue_ref_ty)
+                m_out.push_back('R');
+            else
+                m_out.push_back('O');
+            encode_type(ty->pointee);
+            if (m_record_subs)
+                add_sub(std::move(key));
+            return;
+        }
+
+        case type_kind_t::array_ty: {
+            std::string key;
+            if (m_record_subs) {
+                key = type_sub_key(ty);
+                if (emit_sub(key))
+                    return;
+            }
+            m_out.push_back('A');
+            if ((ty->flags & tyf_incomplete_array) == 0)
+                m_out += std::to_string(ty->arr.count);
+            m_out.push_back('_');
+            encode_type(ty->arr.elem);
+            if (m_record_subs)
+                add_sub(std::move(key));
+            return;
+        }
+
+        case type_kind_t::func_ty: {
+            std::string key;
+            if (m_record_subs) {
+                key = type_sub_key(ty);
+                if (emit_sub(key))
+                    return;
+            }
+            if ((ty->flags & tyf_volatile_method) != 0) m_out.push_back('V');
+            if ((ty->flags & tyf_const_method) != 0)    m_out.push_back('K');
+            m_out.push_back('F');
+            encode_type(ty->fn.ret);
+            encode_bare_fn_params(ty);
+            if ((ty->flags & tyf_lref_method) != 0) m_out.push_back('R');
+            else if ((ty->flags & tyf_rref_method) != 0) m_out.push_back('O');
+            m_out.push_back('E');
+            if (m_record_subs)
+                add_sub(std::move(key));
+            return;
+        }
+
+        case type_kind_t::member_ptr_ty: {
+            std::string key;
+            if (m_record_subs) {
+                key = type_sub_key(ty);
+                if (emit_sub(key))
+                    return;
+            }
+            m_out.push_back('M');
+            encode_record_name(ty->mptr.cls, m_record_subs);
+            encode_type(ty->mptr.member);
+            if (m_record_subs)
+                add_sub(std::move(key));
+            return;
+        }
+
+        case type_kind_t::record_ty:
+            encode_record_name(ty->record, m_record_subs);
+            return;
+
+        case type_kind_t::enum_ty:
+            encode_enum_name(ty->enm);
+            return;
+
+        default:
+            m_out.push_back('v');
+            return;
+        }
+    }
+
+    void encode_bare_fn_params(const type_t* fn_ty) {
+        if (fn_ty == nullptr || !fn_ty->is_func()) {
+            m_out.push_back('v');
+            return;
+        }
+        bool is_var = (fn_ty->flags & tyf_variadic) != 0;
+        if (fn_ty->fn.param_count == 0u && !is_var) {
+            m_out.push_back('v');
+            return;
+        }
+        for (u32 i = 0; i < fn_ty->fn.param_count; ++i)
+            encode_type(fn_ty->fn.params[i]);
+        if (is_var)
+            m_out.push_back('z');
+    }
+
+    void encode_decl_encoding(const decl_t* d,
+                              bool          override_special,
+                              std::string_view special_tag) {
+        // Function-local static variable: Z<fn-encoding>E<var-name>
+        if (d->kind == decl_kind_t::var_decl && d->parent_func != nullptr) {
+            m_out.push_back('Z');
+            encode_decl_encoding(d->parent_func, false, "");
+            m_out.push_back('E');
+            append_source_name(m_out, m_in.view(d->name));
+            return;
+        }
+
+        std::vector<scope_item_t> prefixes;
+        if (d->parent_rec != nullptr)
+            collect_record_chain(d->parent_rec, prefixes);
+        else if (d->parent_ns != nullptr)
+            collect_ns_chain(d->parent_ns, prefixes);
+
+        std::string leaf_enc;
+        if (override_special) {
+            leaf_enc.assign(special_tag.data(), special_tag.size());
+        } else if (d->cxx_flags & df_conv_op) {
+            mangler_t cv(m_in);
+            cv.m_out = "cv";
+            cv.encode_type(d->type != nullptr && d->type->is_func() ? d->type->fn.ret : nullptr);
+            leaf_enc = cv.take();
+        } else if (d->op_kind != cxx_op_t::none) {
+            u32 arity = (d->type != nullptr && d->type->is_func()) ? d->type->fn.param_count : 0u;
+            if (!d->is_method() && arity > 0u)
+                arity -= 1u;
+            std::string_view code = operator_code(d->op_kind, arity);
+            leaf_enc.assign(code.data(), code.size());
+        } else {
+            append_source_name(leaf_enc, m_in.view(d->name));
+        }
+
+        u16 method_quals = 0u;
+        if (d->is_method() && d->type != nullptr && d->type->is_func()) {
+            method_quals = static_cast<u16>(
+                d->type->flags & (tyf_const_method | tyf_volatile_method | tyf_lref_method | tyf_rref_method));
+        }
+
+        encode_scoped_name(prefixes, leaf_enc, method_quals, false);
+
+        if (d->kind == decl_kind_t::func_decl)
+            encode_bare_fn_params(d->type);
+    }
+
+private:
+    const interner_t&        m_in;
+    std::string              m_out;
+    std::vector<std::string> m_subs;
+    bool                     m_record_subs = true;
+};
+
+bool is_unmangled_decl(const decl_t* d, const interner_t& in) noexcept {
+    if (d == nullptr)
+        return true;
+
+    if (d->is_extern_c())
+        return true;
+
+    if (d->kind == decl_kind_t::func_decl && d->parent_rec == nullptr
+        && (d->parent_ns == nullptr || d->parent_ns->parent == nullptr)
+        && d->name != sym_invalid && in.view(d->name) == "main") {
+        return true;
+    }
+
+    // Global-scope variables (outside namespaces/classes and not function-local) are unmangled in Itanium ABI.
+    if (d->kind == decl_kind_t::var_decl && d->parent_rec == nullptr && d->parent_func == nullptr
+        && (d->parent_ns == nullptr || d->parent_ns->parent == nullptr)) {
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace
+
+std::string mangle_decl(const decl_t* d, const interner_t& interner) {
+    if (d == nullptr)
+        return "__xf_null";
+
+    if (is_unmangled_decl(d, interner))
+        return d->name != sym_invalid ? std::string(interner.view(d->name)) : "__xf_anon";
+
+    if (d->is_ctor())
+        return mangle_ctor(d, ctor_kind_t::complete, interner);
+    if (d->is_dtor())
+        return mangle_dtor(d, dtor_kind_t::complete, interner);
+
+    mangler_t m(interner);
+    m.write_raw("_Z");
+    m.encode_decl_encoding(d, false, "");
+
+    return m.take();
+}
+
+std::string mangle_ctor(const decl_t* d, ctor_kind_t kind, const interner_t& interner) {
+    mangler_t m(interner);
+    m.write_raw("_Z");
+    m.encode_decl_encoding(d, true, kind == ctor_kind_t::complete ? "C1" : "C2");
+
+    return m.take();
+}
+
+std::string mangle_dtor(const decl_t* d, dtor_kind_t kind, const interner_t& interner) {
+    mangler_t m(interner);
+    m.write_raw("_Z");
+    std::string_view tag = (kind == dtor_kind_t::deleting)
+                               ? "D0"
+                               : (kind == dtor_kind_t::complete ? "D1" : "D2");
+    m.encode_decl_encoding(d, true, tag);
+
+    return m.take();
+}
+
+std::string mangle_type(const type_t* ty, const interner_t& interner) {
+    mangler_t m(interner);
+    m.encode_type(ty);
+
+    return m.take();
+}
+
+std::string mangle_record_name(const record_decl_t* rec, const interner_t& interner) {
+    mangler_t m(interner);
+    m.encode_record_name(rec, false);
+
+    return m.take();
+}
+
+std::string mangle_vtable(const record_decl_t* rec, const interner_t& interner) {
+    return "_ZTV" + mangle_record_name(rec, interner);
+}
+
+std::string mangle_vtt(const record_decl_t* rec, const interner_t& interner) {
+    return "_ZTT" + mangle_record_name(rec, interner);
+}
+
+std::string mangle_ctor_vtable(const record_decl_t* derived, u64 offset, const record_decl_t* base,
+                               const interner_t& interner) {
+    return "_ZTC" + mangle_record_name(derived, interner) + std::to_string(offset)
+         + "_" + mangle_record_name(base, interner);
+}
+
+std::string mangle_rtti(const type_t* ty, const interner_t& interner) {
+    return "_ZTI" + mangle_type(ty, interner);
+}
+
+std::string mangle_rtti_name(const type_t* ty, const interner_t& interner) {
+    return "_ZTS" + mangle_type(ty, interner);
+}
+
+std::string mangle_rtti_name_string(const type_t* ty, const interner_t& interner) {
+    return mangle_type(ty, interner);
+}
+
+std::string mangle_guard(const decl_t* var, const interner_t& interner) {
+    mangler_t m(interner);
+    m.write_raw("_ZGV");
+    m.encode_decl_encoding(var, false, "");
+
+    return m.take();
+}
+
+std::string mangle_nv_thunk(const decl_t* fn, i64 this_adj, i64 ret_adj,
+                            bool is_dtor, dtor_kind_t dk, const interner_t& interner) {
+    std::string target = is_dtor ? mangle_dtor(fn, dk, interner) : mangle_decl(fn, interner);
+    // Strip leading "_Z" from target.
+    std::string_view enc = target.size() >= 2u && target[0] == '_' && target[1] == 'Z'
+                               ? std::string_view(target).substr(2u)
+                               : std::string_view(target);
+
+    auto fmt_off = [](i64 v) -> std::string {
+        if (v < 0)
+            return "n" + std::to_string(-v);
+        return std::to_string(v);
+    };
+
+    std::string out = "_ZT";
+    if (ret_adj != 0) {
+        out += "ch" + fmt_off(this_adj) + "_h" + fmt_off(ret_adj) + "_";
+    } else {
+        out += "h" + fmt_off(this_adj) + "_";
+    }
+    out.append(enc.data(), enc.size());
+
+    return out;
+}
+
+std::string mangle_v_thunk(const decl_t* fn, i64 vcall_off, i64 ret_adj,
+                           bool is_dtor, dtor_kind_t dk, const interner_t& interner) {
+    std::string target = is_dtor ? mangle_dtor(fn, dk, interner) : mangle_decl(fn, interner);
+    std::string_view enc = target.size() >= 2u && target[0] == '_' && target[1] == 'Z'
+                               ? std::string_view(target).substr(2u)
+                               : std::string_view(target);
+
+    auto fmt_off = [](i64 v) -> std::string {
+        if (v < 0)
+            return "n" + std::to_string(-v);
+        return std::to_string(v);
+    };
+
+    std::string out = "_ZT";
+    if (ret_adj != 0) {
+        out += "cv0_" + fmt_off(vcall_off) + "_h" + fmt_off(ret_adj) + "_";
+    } else {
+        out += "v0_" + fmt_off(vcall_off) + "_";
+    }
+    out.append(enc.data(), enc.size());
+
+    return out;
+}
+
+} // namespace xf

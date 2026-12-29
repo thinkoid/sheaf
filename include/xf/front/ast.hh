@@ -21,15 +21,31 @@ enum class expr_kind_t : u8 {
     float_lit,
     char_lit,
     str_lit,
+    bool_lit,
+    nullptr_lit,
+    this_ex,
     decl_ref,
     unary,
     binary,
     assign,
     ternary,
     call,
+    member_call,
+    construct_ex,
     subscript,
     member,
+    member_ptr_op,
+    member_addr,
     cast,
+    cxx_cast,
+    derived_to_base,
+    base_to_derived,
+    typeid_ex,
+    new_ex,
+    delete_ex,
+    throw_ex,
+    bind_temp,
+    lambda_ex,
     sizeof_type,
     sizeof_expr,
     alignof_type,
@@ -40,6 +56,13 @@ enum class expr_kind_t : u8 {
     generic_ex,
     stmt_expr,
     va_arg,
+};
+
+enum class cxx_cast_kind_t : u8 {
+    static_c = 0,
+    const_c,
+    reinterpret_c,
+    dynamic_c,
 };
 
 enum class unary_op_t : u8 {
@@ -92,13 +115,33 @@ enum class assign_op_t : u8 {
 };
 
 enum expr_flag_t : u8 {
-    ef_none     = 0,
-    ef_lvalue   = 1u << 0,
-    ef_implicit = 1u << 1,
-    ef_paren    = 1u << 2,
-    ef_unsigned = 1u << 3,
-    ef_arrow    = 1u << 4,
-    ef_idx_des  = 1u << 5,
+    ef_none      = 0,
+    ef_lvalue    = 1u << 0,
+    ef_implicit  = 1u << 1,
+    ef_paren     = 1u << 2,
+    ef_unsigned  = 1u << 3,
+    ef_arrow     = 1u << 4,
+    ef_idx_des   = 1u << 5,
+    ef_xvalue    = 1u << 6,
+    ef_qualified = 1u << 7,
+};
+
+struct new_expr_data_t {
+    type_t*  alloc_ty     = nullptr;
+    expr_t*  array_len    = nullptr;
+    expr_t*  placement    = nullptr;
+    decl_t*  ctor         = nullptr;
+    expr_t** args         = nullptr;
+    u32      arg_count    = 0;
+    expr_t*  init_expr    = nullptr;
+    bool     is_array     = false;
+    bool     global_scope = false;
+};
+
+struct lambda_data_t {
+    record_decl_t* closure_rec   = nullptr;
+    expr_t**       capture_inits = nullptr;
+    u32            capture_count = 0;
 };
 
 struct expr_t {
@@ -140,6 +183,19 @@ struct expr_t {
         expr_t** args;
     };
 
+    struct mcall_data_t {
+        expr_t*  base;
+        decl_t*  method;
+        expr_t** args;
+        u32      arg_count;
+    };
+
+    struct ctor_data_t {
+        decl_t*  ctor;
+        expr_t** args;
+        u32      arg_count;
+    };
+
     struct member_data_t {
         expr_t*  base;
         field_t* field;
@@ -147,9 +203,28 @@ struct expr_t {
         u32      byte_offset;
     };
 
+    struct maddr_data_t {
+        record_decl_t* cls;
+        decl_t*        decl;
+        field_t*       field;
+        u32            byte_offset;
+    };
+
     struct cast_data_t {
         expr_t* operand;
         type_t* target;
+    };
+
+    struct base_conv_data_t {
+        expr_t*        operand;
+        record_decl_t* from_cls;
+        record_decl_t* to_cls;
+        i64            offset;
+    };
+
+    struct bind_temp_data_t {
+        expr_t* operand;
+        decl_t* dtor;
     };
 
     struct init_list_data_t {
@@ -176,14 +251,23 @@ struct expr_t {
         binary_data_t     binary;
         ternary_data_t    ternary;
         call_data_t       call;
+        mcall_data_t      mcall;
+        ctor_data_t       ctor;
         member_data_t     member;
+        maddr_data_t      maddr;
         cast_data_t       cast;
+        base_conv_data_t  base_conv;
+        bind_temp_data_t  bind_temp;
         init_list_data_t  init_list;
         designated_data_t designated;
         stmt_ex_data_t    stmt_ex;
+        new_expr_data_t*  new_ex;
+        lambda_data_t*    lambda_ex;
     };
 
     bool is_lvalue() const noexcept { return (flags & ef_lvalue) != 0; }
+    bool is_xvalue() const noexcept { return (flags & ef_xvalue) != 0; }
+    bool is_glvalue() const noexcept { return is_lvalue() || is_xvalue(); }
     bool is_unsigned_lit() const noexcept { return (flags & ef_unsigned) != 0; }
 };
 
@@ -207,7 +291,22 @@ enum class stmt_kind_t : u8 {
     break_st,
     continue_st,
     return_st,
+    try_st,
     asm_st,
+};
+
+struct catch_handler_t {
+    decl_t* param        = nullptr;
+    type_t* catch_type   = nullptr;
+    stmt_t* body         = nullptr;
+    bool    is_catch_all = false;
+    span_t  span{};
+};
+
+struct try_stmt_data_t {
+    stmt_t*          try_body      = nullptr;
+    catch_handler_t* handlers      = nullptr;
+    u32              handler_count = 0;
 };
 
 struct stmt_t {
@@ -247,14 +346,15 @@ struct stmt_t {
     };
 
     union {
-        stmt_t**     items;
-        decl_t**     decls;
-        expr_t*      expr;
-        if_data_t    if_s;
-        loop_data_t  loop_s;
-        for_data_t   for_s;
-        case_data_t  case_s;
-        label_data_t label_s;
+        stmt_t**         items;
+        decl_t**         decls;
+        expr_t*          expr;
+        if_data_t        if_s;
+        loop_data_t      loop_s;
+        for_data_t       for_s;
+        case_data_t      case_s;
+        label_data_t     label_s;
+        try_stmt_data_t* try_s;
     };
 };
 
@@ -270,6 +370,10 @@ enum class decl_kind_t : u8 {
     enum_decl,
     enum_const_decl,
     static_assert_decl,
+    namespace_decl,
+    using_decl,
+    using_directive,
+    structured_binding_decl,
 };
 
 enum storage_class_t : u16 {
@@ -282,43 +386,194 @@ enum storage_class_t : u16 {
     sc_auto         = 1u << 5,
     sc_thread_local = 1u << 6,
     sc_noreturn     = 1u << 7,
+    sc_mutable      = 1u << 8,
+};
+
+enum decl_flag_t : u32 {
+    df_none             = 0,
+    df_virtual          = 1u << 0,
+    df_pure             = 1u << 1,
+    df_override         = 1u << 2,
+    df_final            = 1u << 3,
+    df_ctor             = 1u << 4,
+    df_dtor             = 1u << 5,
+    df_conv_op          = 1u << 6,
+    df_operator         = 1u << 7,
+    df_deleted          = 1u << 8,
+    df_defaulted        = 1u << 9,
+    df_implicit         = 1u << 10,
+    df_constexpr        = 1u << 11,
+    df_consteval        = 1u << 12,
+    df_constinit        = 1u << 13,
+    df_explicit         = 1u << 14,
+    df_extern_c         = 1u << 15,
+    df_static_member    = 1u << 16,
+    df_is_method        = 1u << 17,
+    df_is_defined       = 1u << 18,
+    df_in_class_defined = 1u << 19,
+    df_is_local_static  = 1u << 20,
+    df_has_dynamic_init = 1u << 21,
+    df_ref_binding      = 1u << 22,
+};
+
+enum class cxx_op_t : u8 {
+    none = 0,
+    plus,
+    minus,
+    mul,
+    div,
+    mod,
+    bit_xor,
+    bit_and,
+    bit_or,
+    bit_not,
+    log_not,
+    assign,
+    lt,
+    gt,
+    plus_eq,
+    minus_eq,
+    mul_eq,
+    div_eq,
+    mod_eq,
+    bit_xor_eq,
+    bit_and_eq,
+    bit_or_eq,
+    shl,
+    shr,
+    shl_eq,
+    shr_eq,
+    eq,
+    ne,
+    le,
+    ge,
+    spaceship,
+    log_and,
+    log_or,
+    inc,
+    dec,
+    comma,
+    arrow_star,
+    arrow,
+    call,
+    subscript,
+    op_new,
+    op_new_arr,
+    op_delete,
+    op_delete_arr,
+    conv,
+};
+
+struct ctor_init_t {
+    bool           is_base       = false;
+    bool           is_delegating = false;
+    record_decl_t* base_cls      = nullptr;
+    field_t*       field         = nullptr;
+    expr_t**       args          = nullptr;
+    u32            arg_count     = 0;
+    expr_t*        init_expr     = nullptr;
+    span_t         span{};
+};
+
+struct ns_member_t {
+    sym_id_t     name   = sym_invalid;
+    decl_t*      decl   = nullptr;
+    ns_decl_t*   sub_ns = nullptr;
+    ns_member_t* next   = nullptr;
+};
+
+struct ns_decl_t {
+    sym_id_t     name           = sym_invalid;
+    ns_decl_t*   parent         = nullptr;
+    bool         is_inline      = false;
+    bool         is_anonymous   = false;
+    span_t       span{};
+    ns_member_t* members        = nullptr;
+    ns_decl_t**  using_ns       = nullptr;
+    u32          using_ns_count = 0;
+    u32          using_ns_cap   = 0;
+};
+
+struct structured_binding_data_t {
+    decl_t*  backing_var   = nullptr;
+    decl_t** bindings      = nullptr;
+    u32      binding_count = 0;
+    bool     is_ref        = false;
+    bool     is_const      = false;
 };
 
 struct decl_t {
-    decl_kind_t kind           = decl_kind_t::var_decl;
-    u8          flags          = 0;
-    u16         storage        = sc_none;
-    u32         decl_seq       = 0;
-    sym_id_t    name           = sym_invalid;
-    u32         align_override = 0;
-    span_t      span{};
-    type_t*     type           = nullptr;
+    decl_kind_t    kind           = decl_kind_t::var_decl;
+    access_t       access         = access_t::pub;
+    cxx_op_t       op_kind        = cxx_op_t::none;
+    u8             flags          = 0;
+    u16            storage        = sc_none;
+    u16            pad0           = 0;
+    u32            cxx_flags      = df_none;
+    u32            decl_seq       = 0;
+    sym_id_t       name           = sym_invalid;
+    u32            align_override = 0;
+    u32            vslot_index    = ~u32{0};
+    span_t         span{};
+    type_t*        type           = nullptr;
+    ns_decl_t*     parent_ns      = nullptr;
+    record_decl_t* parent_rec     = nullptr;
+    decl_t*        parent_func    = nullptr;
+    decl_t*        next_overload  = nullptr;
+    const char*    mangled_name   = nullptr;
 
     struct fn_decl_data_t {
-        decl_t** params;
-        u32      param_count;
-        stmt_t*  body;
+        decl_t**     params;
+        u32          param_count;
+        stmt_t*      body;
+        expr_t**     default_args;
+        ctor_init_t* ctor_inits;
+        u32          ctor_init_count;
+        u32          body_tok_start;
+        u32          body_tok_end;
+        u32          init_tok_start;
+        u32          init_tok_end;
     };
 
     union {
-        expr_t*        init;
-        record_decl_t* record;
-        enum_decl_t*   enm;
-        i64            enum_value;
-        fn_decl_data_t fn;
+        expr_t*                    init;
+        record_decl_t*             record;
+        enum_decl_t*               enm;
+        ns_decl_t*                 ns;
+        decl_t*                    using_target;
+        structured_binding_data_t* sbind;
+        i64                        enum_value;
+        fn_decl_data_t             fn;
     };
+
+    bool is_virtual() const noexcept { return (cxx_flags & df_virtual) != 0; }
+    bool is_pure() const noexcept { return (cxx_flags & df_pure) != 0; }
+    bool is_ctor() const noexcept { return (cxx_flags & df_ctor) != 0; }
+    bool is_dtor() const noexcept { return (cxx_flags & df_dtor) != 0; }
+    bool is_method() const noexcept { return (cxx_flags & df_is_method) != 0; }
+    bool is_deleted() const noexcept { return (cxx_flags & df_deleted) != 0; }
+    bool is_defaulted() const noexcept { return (cxx_flags & df_defaulted) != 0; }
+    bool is_constexpr() const noexcept { return (cxx_flags & df_constexpr) != 0; }
+    bool is_consteval() const noexcept { return (cxx_flags & df_consteval) != 0; }
+    bool is_extern_c() const noexcept { return (cxx_flags & df_extern_c) != 0; }
 };
 
 static_assert(std::is_trivially_destructible_v<decl_t>);
 
 struct tu_t {
-    arena_t              sema_arena;
-    arena_t              ast_arena;
-    type_system_t        types;
-    std::vector<decl_t*> decls;
+    arena_t                     sema_arena;
+    arena_t                     ast_arena;
+    type_system_t               types;
+    bool                        cpp_mode  = false;
+    ns_decl_t*                  global_ns = nullptr;
+    std::vector<decl_t*>        decls;
+    std::vector<record_decl_t*> records;
 
-    explicit tu_t(bool char_is_signed = false)
-        : types(sema_arena, char_is_signed) {}
+    explicit tu_t(bool char_is_signed = false, bool is_cpp = false)
+        : types(sema_arena, char_is_signed),
+          cpp_mode(is_cpp) {
+        global_ns = sema_arena.make<ns_decl_t>();
+    }
 
     tu_t(const tu_t&)            = delete;
     tu_t& operator=(const tu_t&) = delete;

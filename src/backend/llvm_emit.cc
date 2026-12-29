@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -207,10 +208,35 @@ public:
     std::string emit() {
         std::ostringstream body;
 
+        for (const global_t& g : m_mod.globals) {
+            if (!g.is_declaration && !g.comdat.empty())
+                m_comdats.insert(g.comdat);
+        }
+        for (const func_t& fn : m_mod.funcs) {
+            if (!fn.is_declaration && !fn.comdat.empty())
+                m_comdats.insert(fn.comdat);
+        }
+
+        for (const std::string& c : m_comdats)
+            body << "$" << c << " = comdat any\n";
+        if (!m_comdats.empty())
+            body << "\n";
+
         for (const global_t& g : m_mod.globals)
             emit_global(body, g);
 
-        if (!m_mod.globals.empty())
+        if (!m_mod.global_ctors.empty()) {
+            body << "@llvm.global_ctors = appending global [" << m_mod.global_ctors.size()
+                 << " x { i32, ptr, ptr }] [";
+            for (std::size_t i = 0; i < m_mod.global_ctors.size(); ++i) {
+                if (i > 0u) body << ", ";
+                body << "{ i32, ptr, ptr } { i32 65535, ptr @"
+                     << m_mod.funcs[m_mod.global_ctors[i]].name << ", ptr null }";
+            }
+            body << "]\n";
+        }
+
+        if (!m_mod.globals.empty() || !m_mod.global_ctors.empty())
             body << "\n";
 
         for (const func_t& fn : m_mod.funcs) {
@@ -234,9 +260,13 @@ public:
             out << "declare void @llvm.va_copy.p0(ptr, ptr)\n";
         if (m_need_trap)
             out << "declare void @llvm.trap()\n";
+        if (m_need_eh_typeid)
+            out << "declare i32 @llvm.eh.typeid.for.p0(ptr)\n";
 
-        if (m_need_memcpy || m_need_memset || m_need_va_start || m_need_va_end || m_need_va_copy || m_need_trap)
+        if (m_need_memcpy || m_need_memset || m_need_va_start || m_need_va_end
+            || m_need_va_copy || m_need_trap || m_need_eh_typeid) {
             out << "\n";
+        }
 
         out << body.str();
 
@@ -248,14 +278,28 @@ private:
         os << "@" << g.name << " = ";
         if (g.is_declaration) {
             os << llvm_linkage(g.linkage, true) << "external " << llvm_visibility(g.visibility)
-               << (g.is_const ? "constant " : "global ")
-               << "[" << g.byte_size << " x i8], align " << std::max<u32>(1u, g.align) << "\n";
+               << (g.is_const ? "constant " : "global ");
+            if (g.byte_size == 0u)
+                os << "ptr";
+            else
+                os << "[" << g.byte_size << " x i8]";
+            if (g.align > 0u)
+                os << ", align " << g.align;
+            os << "\n";
             return;
         }
 
         os << llvm_linkage(g.linkage, false) << llvm_visibility(g.visibility)
            << (g.unnamed_addr ? "unnamed_addr " : "")
            << (g.is_const ? "constant " : "global ");
+
+        auto emit_global_tail = [&]() {
+            if (!g.section.empty())
+                os << ", section \"" << g.section << "\"";
+            if (!g.comdat.empty())
+                os << ", comdat($" << g.comdat << ")";
+            os << ", align " << std::max<u32>(1u, g.align) << "\n";
+        };
 
         if (g.relocs.empty()) {
             os << "[" << g.byte_size << " x i8] ";
@@ -267,7 +311,7 @@ private:
                     bytes.resize(static_cast<std::size_t>(g.byte_size), 0u);
                 os << escape_llvm_bytes(bytes.data(), static_cast<std::size_t>(g.byte_size));
             }
-            os << ", align " << std::max<u32>(1u, g.align) << "\n";
+            emit_global_tail();
             return;
         }
 
@@ -322,7 +366,8 @@ private:
             if (i > 0u) os << ", ";
             os << field_vals[i];
         }
-        os << " }>, align " << std::max<u32>(1u, g.align) << "\n";
+        os << " }>";
+        emit_global_tail();
     }
 
     std::string val_ref(const func_t& fn, u32 iid, const std::vector<std::string>& param_names) const {
@@ -343,6 +388,8 @@ private:
             return "@" + m_mod.funcs[ins.target_id].name;
         case op_t::param:
             return param_names[ins.target_id];
+        case op_t::eh_selector:
+            return "%sel" + std::to_string(ins.ops[0]);
         default:
             return "%v" + std::to_string(iid);
         }
@@ -392,6 +439,13 @@ private:
             return;
         }
 
+        if (!fn.section.empty())
+            os << " section \"" << fn.section << "\"";
+        if (!fn.comdat.empty())
+            os << " comdat($" << fn.comdat << ")";
+        if (fn.personality_fn != invalid_id)
+            os << " personality ptr @" << m_mod.funcs[fn.personality_fn].name;
+
         os << " {\n";
 
         // Compute max ABI staging buffer needed for coerce arg/ret marshalling.
@@ -400,7 +454,7 @@ private:
             max_abi_tmp = std::max(max_abi_tmp, std::max(fn.sig.ret.size, coerce_byte_size(fn.sig.ret)));
 
         for (const inst_t& ins : fn.insts) {
-            if (ins.op == op_t::call && ins.sig_id != invalid_id) {
+            if ((ins.op == op_t::call || ins.op == op_t::invoke) && ins.sig_id != invalid_id) {
                 const abi_sig_t& csig = m_mod.sigs[ins.sig_id];
                 if (csig.ret.kind == abi_kind_t::coerce)
                     max_abi_tmp = std::max(max_abi_tmp, std::max(csig.ret.size, coerce_byte_size(csig.ret)));
@@ -413,13 +467,21 @@ private:
 
         u32 tmp_id = 0u;
 
-        // Precompute final LLVM block label per xf::ir block (va_arg expands into internal sub-blocks).
+        // Precompute final LLVM block label per xf::ir block (va_arg and coerce-invoke expand into sub-blocks).
         std::vector<std::string> block_exit_label(fn.blocks.size());
         for (const block_t& b : fn.blocks) {
             std::string lbl = "b" + std::to_string(b.id);
             for (u32 iid : b.insts) {
-                if (fn.insts[iid].op == op_t::va_arg)
+                const inst_t& ii = fn.insts[iid];
+                if (ii.op == op_t::va_arg) {
                     lbl = "b" + std::to_string(b.id) + "_va" + std::to_string(iid) + "_end";
+                } else if (ii.op == op_t::invoke) {
+                    const abi_sig_t& csig = ii.sig_id != invalid_id
+                                                ? m_mod.sigs[ii.sig_id]
+                                                : m_mod.funcs[ii.target_id].sig;
+                    if (csig.ret.kind == abi_kind_t::coerce)
+                        lbl = "b" + std::to_string(b.id) + "_inv" + std::to_string(iid) + "_norm";
+                }
             }
             block_exit_label[b.id] = std::move(lbl);
         }
@@ -451,11 +513,11 @@ private:
             for (u32 iid : b.insts) {
                 const inst_t& ins = fn.insts[iid];
 
-                // Pure constants / addresses / params are inlined directly at use sites.
+                // Pure constants / addresses / params / eh_selector are inlined directly at use sites.
                 if (ins.op == op_t::const_int || ins.op == op_t::const_float
                     || ins.op == op_t::const_null || ins.op == op_t::undef
                     || ins.op == op_t::global_addr || ins.op == op_t::func_addr
-                    || ins.op == op_t::param) {
+                    || ins.op == op_t::param || ins.op == op_t::eh_selector) {
                     continue;
                 }
 
@@ -711,10 +773,12 @@ private:
                     os << "\n";
                     break;
 
-                case op_t::call: {
-                    const abi_sig_t& csig = ins.sig_id != invalid_id
-                                                ? m_mod.sigs[ins.sig_id]
-                                                : m_mod.funcs[ins.target_id].sig;
+                case op_t::call:
+                case op_t::invoke: {
+                    bool             is_inv = (ins.op == op_t::invoke);
+                    const abi_sig_t& csig   = ins.sig_id != invalid_id
+                                                  ? m_mod.sigs[ins.sig_id]
+                                                  : m_mod.funcs[ins.target_id].sig;
 
                     std::size_t arg_off    = 0u;
                     std::string callee_str;
@@ -729,7 +793,6 @@ private:
                     if (csig.ret.kind == abi_kind_t::sret || csig.ret.kind == abi_kind_t::coerce)
                         ret_dst_ptr = op_ref(arg_off++);
 
-                    // Prepare call arguments (marshalling coerce args safely via %__xf_abi_tmp if padded).
                     std::vector<std::string> call_args;
                     std::vector<std::string> fn_param_tys;
 
@@ -766,7 +829,6 @@ private:
                         }
                     }
 
-                    // Trailing variadic arguments.
                     while (arg_off < ins.ops.size()) {
                         std::string vty  = op_ty(arg_off);
                         std::string vval = op_ref(arg_off);
@@ -790,21 +852,33 @@ private:
                         fnty_sig = llvm_ret_ty(csig.ret);
                     }
 
+                    std::string kw = is_inv ? "invoke " : "call ";
                     std::string call_res;
                     if (csig.ret.kind == abi_kind_t::direct) {
-                        os << "  " << dst << " = call " << fnty_sig << " " << callee_str << "(";
+                        os << "  " << dst << " = " << kw << fnty_sig << " " << callee_str << "(";
                     } else if (csig.ret.kind == abi_kind_t::coerce) {
                         call_res = "%t" + std::to_string(tmp_id++);
-                        os << "  " << call_res << " = call " << fnty_sig << " " << callee_str << "(";
+                        os << "  " << call_res << " = " << kw << fnty_sig << " " << callee_str << "(";
                     } else {
-                        os << "  call " << fnty_sig << " " << callee_str << "(";
+                        os << "  " << kw << fnty_sig << " " << callee_str << "(";
                     }
 
                     for (std::size_t k = 0u; k < call_args.size(); ++k) {
                         if (k > 0u) os << ", ";
                         os << call_args[k];
                     }
-                    os << ")\n";
+                    os << ")";
+
+                    if (is_inv) {
+                        std::string norm_lbl = (csig.ret.kind == abi_kind_t::coerce)
+                                                   ? ("b" + std::to_string(b.id) + "_inv" + std::to_string(iid) + "_norm")
+                                                   : ("b" + std::to_string(ins.bb_true));
+                        os << " to label %" << norm_lbl << " unwind label %b" << ins.bb_false << "\n";
+                        if (csig.ret.kind == abi_kind_t::coerce)
+                            os << norm_lbl << ":\n";
+                    } else {
+                        os << "\n";
+                    }
 
                     if (csig.ret.kind == abi_kind_t::coerce) {
                         u32         cbytes = coerce_byte_size(csig.ret);
@@ -818,7 +892,40 @@ private:
                             os << "  store " << cty << " " << call_res << ", ptr " << ret_dst_ptr
                                << ", align 1\n";
                         }
+                        if (is_inv)
+                            os << "  br label %b" << ins.bb_true << "\n";
                     }
+                    break;
+                }
+
+                case op_t::landingpad: {
+                    std::string lp = "%lp" + std::to_string(iid);
+                    os << "  " << lp << " = landingpad { ptr, i32 }\n";
+                    if (ins.lp_cleanup)
+                        os << "    cleanup\n";
+                    for (u32 cg : ins.catch_globals) {
+                        if (cg == invalid_id)
+                            os << "    catch ptr null\n";
+                        else
+                            os << "    catch ptr @" << m_mod.globals[cg].name << "\n";
+                    }
+                    os << "  " << dst << " = extractvalue { ptr, i32 } " << lp << ", 0\n";
+                    os << "  %sel" << iid << " = extractvalue { ptr, i32 } " << lp << ", 1\n";
+                    break;
+                }
+
+                case op_t::eh_typeid:
+                    m_need_eh_typeid = true;
+                    os << "  " << dst << " = call i32 @llvm.eh.typeid.for.p0(ptr @"
+                       << m_mod.globals[ins.target_id].name << ")\n";
+                    break;
+
+                case op_t::resume: {
+                    std::string r0 = "%t" + std::to_string(tmp_id++);
+                    std::string r1 = "%t" + std::to_string(tmp_id++);
+                    os << "  " << r0 << " = insertvalue { ptr, i32 } poison, ptr " << op_ref(0) << ", 0\n";
+                    os << "  " << r1 << " = insertvalue { ptr, i32 } " << r0 << ", i32 " << op_ref(1) << ", 1\n";
+                    os << "  resume { ptr, i32 } " << r1 << "\n";
                     break;
                 }
 
@@ -877,13 +984,15 @@ private:
         os << "}\n";
     }
 
-    const module_t& m_mod;
-    bool            m_need_memcpy   = false;
-    bool            m_need_memset   = false;
-    bool            m_need_va_start = false;
-    bool            m_need_va_end   = false;
-    bool            m_need_va_copy  = false;
-    bool            m_need_trap     = false;
+    const module_t&       m_mod;
+    std::set<std::string> m_comdats;
+    bool                  m_need_memcpy    = false;
+    bool                  m_need_memset    = false;
+    bool                  m_need_va_start  = false;
+    bool                  m_need_va_end    = false;
+    bool                  m_need_va_copy   = false;
+    bool                  m_need_trap      = false;
+    bool                  m_need_eh_typeid = false;
 };
 
 } // namespace

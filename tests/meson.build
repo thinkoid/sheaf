@@ -62,6 +62,14 @@ test_ir = executable(
 )
 test('ir_verify_text_and_abi', test_ir)
 
+test_cxx = executable(
+    'test_cxx',
+    files('test_cxx.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_backend_dep],
+)
+test('cxx_core_sema_and_mangle', test_cxx)
+
 bench_support = executable(
     'bench_support',
     files('bench_support.cc'),
@@ -104,5 +112,12 @@ test(
     'abi_and_codegen_diff',
     python3,
     args: [files('test_abi_diff.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
+)
+
+test(
+    'cxx_abi_and_eh_diff',
+    python3,
+    args: [files('test_cxx_abi_diff.py'), '--xf', xf_exe.full_path()],
     depends: [xf_exe],
 )

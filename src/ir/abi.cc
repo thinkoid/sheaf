@@ -45,7 +45,11 @@ void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
 
     case type_kind_t::record_ty: {
         const record_decl_t* rec = ty->record;
-        if (rec == nullptr || !rec->is_complete || rec->field_count == 0u || rec->is_packed) {
+        if (rec == nullptr || !rec->is_complete || rec->is_packed || rec->is_polymorphic || rec->has_virtual_bases) {
+            info.valid = false;
+            return;
+        }
+        if (rec->field_count == 0u && rec->base_count == 0u) {
             info.valid = false;
             return;
         }
@@ -66,6 +70,10 @@ void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
             if (info.count > 4u)
                 info.valid = false;
             return;
+        }
+        for (u32 i = 0; i < rec->base_count && info.valid; ++i) {
+            if (rec->bases[i].base != nullptr && !rec->bases[i].base->is_empty)
+                collect_hfa(rec->bases[i].base->self_type, info);
         }
         for (u32 i = 0; i < rec->field_count && info.valid; ++i) {
             if (rec->fields[i].is_bitfield) {
@@ -120,6 +128,10 @@ void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2]) noexcep
         const record_decl_t* rec = ty->record;
         if (rec == nullptr)
             return;
+        for (u32 i = 0; i < rec->base_count; ++i) {
+            if (!rec->bases[i].is_virtual && rec->bases[i].base != nullptr && !rec->bases[i].base->is_empty)
+                classify_sysv_eb(rec->bases[i].base->self_type, base_off + rec->bases[i].offset, cls);
+        }
         for (u32 i = 0; i < rec->field_count; ++i) {
             const field_t& f = rec->fields[i];
             if (f.is_bitfield) {
@@ -223,12 +235,19 @@ val_ty_t lower_scalar_type(const type_t* ty) noexcept {
     case type_kind_t::bool_ty:
     case type_kind_t::char_ty:
     case type_kind_t::schar_ty:
-    case type_kind_t::uchar_ty:   return val_ty_t::i8;
+    case type_kind_t::uchar_ty:
+    case type_kind_t::char8_ty:   return val_ty_t::i8;
     case type_kind_t::short_ty:
-    case type_kind_t::ushort_ty:  return val_ty_t::i16;
+    case type_kind_t::ushort_ty:
+    case type_kind_t::char16_ty:  return val_ty_t::i16;
     case type_kind_t::int_ty:
     case type_kind_t::uint_ty:
-    case type_kind_t::enum_ty:    return val_ty_t::i32;
+    case type_kind_t::wchar_ty:
+    case type_kind_t::char32_ty:
+    case type_kind_t::enum_ty:
+        if (ty->kind == type_kind_t::enum_ty && ty->enm != nullptr && ty->enm->underlying != nullptr)
+            return lower_scalar_type(ty->enm->underlying);
+        return val_ty_t::i32;
     case type_kind_t::long_ty:
     case type_kind_t::ulong_ty:
     case type_kind_t::llong_ty:
@@ -238,8 +257,13 @@ val_ty_t lower_scalar_type(const type_t* ty) noexcept {
     case type_kind_t::ldouble_ty:
     case type_kind_t::float128_ty: return val_ty_t::f64;
     case type_kind_t::pointer_ty:
+    case type_kind_t::lvalue_ref_ty:
+    case type_kind_t::rvalue_ref_ty:
+    case type_kind_t::nullptr_ty:
     case type_kind_t::array_ty:
     case type_kind_t::func_ty:    return val_ty_t::ptr;
+    case type_kind_t::member_ptr_ty:
+        return val_ty_t::i64;
     default:                      return val_ty_t::ptr;
     }
 }
@@ -255,10 +279,27 @@ abi_arg_t classify_abi_type(const type_t* ty,
     }
 
     if (ty->is_record()) {
+        // Itanium C++ ABI §3.1.1 & §3.1.4: non-trivial records are always passed/returned indirectly.
+        if (ty->record != nullptr && !ty->record->is_trivial_for_calls()) {
+            a.kind  = is_return ? abi_kind_t::sret : abi_kind_t::indirect;
+            a.size  = static_cast<u32>(ty->size);
+            a.align = std::max<u32>(1u, ty->align);
+            return a;
+        }
         if (target.arch == arch_t::aarch64)
             return classify_record_aarch64(ty, is_return);
 
         return classify_record_x86_64(ty, is_return);
+    }
+
+    if (ty->is_member_func_ptr()) {
+        // 16-byte Itanium member-function pointer `{ i64 ptr_or_voff, i64 adj }`.
+        a.kind  = abi_kind_t::coerce;
+        a.size  = 16u;
+        a.align = 8u;
+        a.coerce_tys.push_back(val_ty_t::i64);
+        a.coerce_tys.push_back(val_ty_t::i64);
+        return a;
     }
 
     if (ty->kind == type_kind_t::va_list_ty) {

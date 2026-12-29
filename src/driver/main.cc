@@ -458,6 +458,7 @@ int main(int argc, char** argv) {
     temp_dir_t               tmp;
     std::vector<std::string> link_objects;
     std::size_t              obj_idx = 0u;
+    bool                     any_cpp = (std_explicit && explicit_cpp);
 
     auto ensure_tmp = [&]() -> bool {
         if (!tmp.path.empty())
@@ -478,6 +479,8 @@ int main(int argc, char** argv) {
         xf::pp_config_t   pp_cfg = base_pp_cfg;
 
         pp_cfg.cpp_mode = std_explicit ? explicit_cpp : is_cpp_source_ext(input_path);
+        if (pp_cfg.cpp_mode)
+            any_cpp = true;
         if (has_image) {
             interner.attach_base(img_file.interner_base());
             pp_cfg.header_image = &img_file;
@@ -489,6 +492,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        bool           tu_is_cpp = pp_cfg.cpp_mode;
         xf::preprocessor_t pp(tu_sm, interner, tu_diag, std::move(pp_cfg));
         for (const std::string& spec : raw_defines)
             pp.define_from_cli(spec);
@@ -504,7 +508,7 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        xf::tu_t       tu(char_is_signed);
+        xf::tu_t       tu(char_is_signed, tu_is_cpp);
         xf::undo_log_t undo;
         xf::sema_t     sema(tu, interner, tu_diag, undo);
         xf::parser_t   parser(toks, sema);
@@ -604,7 +608,7 @@ int main(int argc, char** argv) {
             chosen_ld = "lld";
     }
 
-    std::vector<std::string> link_cmd = {"clang"};
+    std::vector<std::string> link_cmd = {any_cpp ? "clang++" : "clang"};
     if (!chosen_ld.empty())
         link_cmd.push_back("-fuse-ld=" + chosen_ld);
     link_cmd.emplace_back("-o");

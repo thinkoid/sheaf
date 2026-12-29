@@ -387,6 +387,36 @@ verify_result_t verify_func(const module_t& mod, const func_t& fn) {
                     return fail("function @" + fn.name + " call sig_id out of bounds");
                 break;
 
+            case op_t::landingpad:
+                if (ins.ty != val_ty_t::ptr)
+                    return fail("function @" + fn.name + " landingpad must produce ptr");
+                if (fn.personality_fn == invalid_id)
+                    return fail("function @" + fn.name + " landingpad requires personality_fn");
+                for (u32 cg : ins.catch_globals) {
+                    if (cg != invalid_id && cg >= mod.globals.size())
+                        return fail("function @" + fn.name + " landingpad catch global out of bounds");
+                }
+                break;
+
+            case op_t::eh_selector:
+                if (ins.ops.size() != 1u || ins.ty != val_ty_t::i32
+                    || fn.insts[ins.ops[0]].op != op_t::landingpad) {
+                    return fail("function @" + fn.name + " eh_selector requires landingpad operand and i32 result");
+                }
+                break;
+
+            case op_t::eh_typeid:
+                if (ins.ty != val_ty_t::i32 || ins.target_id >= mod.globals.size())
+                    return fail("function @" + fn.name + " eh_typeid requires valid global target and i32 result");
+                break;
+
+            case op_t::resume:
+                if (ins.ops.size() != 2u || fn.insts[ins.ops[0]].ty != val_ty_t::ptr
+                    || fn.insts[ins.ops[1]].ty != val_ty_t::i32) {
+                    return fail("function @" + fn.name + " resume requires (ptr, i32)");
+                }
+                break;
+
             default:
                 break;
             }
@@ -410,7 +440,14 @@ verify_result_t verify(const module_t& mod) {
         }
     }
 
+    for (u32 cid : mod.global_ctors) {
+        if (cid >= mod.funcs.size())
+            return fail("global_ctors function id out of bounds");
+    }
+
     for (const func_t& fn : mod.funcs) {
+        if (fn.personality_fn != invalid_id && fn.personality_fn >= mod.funcs.size())
+            return fail("function @" + fn.name + " personality_fn out of bounds");
         verify_result_t r = verify_func(mod, fn);
         if (!r.ok)
             return r;
