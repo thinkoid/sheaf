@@ -1,0 +1,193 @@
+# sheaf — Performance & Bottleneck Closure Plan
+
+This document records the measured baseline profile of `sheaf` after Phase 7
+(3-stage self-hosting fixed point, daemon/ODR sharing, stdlib fast-paths) and
+Phase 6b (targeted `sret`/`coerce` inlining, dead-function stripping, AArch64
+addressing modes, jump tables, `fmov` immediates), along with the ordered
+five-stage plan (Stages A–E) to close the remaining compile-time, RSS, and
+generated-code gaps.
+
+---
+
+## 1. Measured Baseline (AArch64, 12-core Oryon 3.42 GHz, `653d038`)
+
+### 1.1 Compile Throughput & Memory
+
+| Workload | Wall | CPU (`user / sys`) | LOC/wall-s | LOC/CPU-s | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Pure C++23 (10k LOC, no stdlib) `-O0` | `23.0 ms` | `28.7 ms` (`2.4 / 26.3`) | `434,783` | `313,285` | `23 MB` |
+| Pure C++23 (10k LOC, no stdlib) `-O2` | `32.4 ms` | `94.3 ms` (`77.0 / 17.3`) | `308,642` | `95,453` | `27 MB` |
+| 18 host `libc++` headers only (`-O2 --image`) | `105.4 ms` | `97.1 ms` (`68.0 / 29.1`) | — | — | `73 MB` |
+| 18 host `libc++` headers only (`-O2`, no `.xfi`) | `177.8 ms` | `140.9 ms` (`77.7 / 63.1`) | — | — | `80 MB` |
+| `src/driver/main.cc` alone (1,590 LOC + `libc++`, `-O2 --image`) | `642.1 ms` | `752.0 ms` (`523.1 / 228.9`) | `2,476` | `2,114` | `288 MB` |
+| All 32 `sheaf` TUs (`59,572` LOC) `-j1 -O0 --image` | `6.945 s` | `7.17 s` (`5.87 / 1.30`) | `8,578` | `8,309` | `348 MB` |
+| All 32 `sheaf` TUs `-j1 -O2 --image` (ODR cache on) | `7.997 s` | `10.20 s` (`7.99 / 2.21`) | `7,449` | `5,840` | `400 MB` |
+| All 32 `sheaf` TUs `-j1 -O2 --image --no-odr-cache` | `7.754 s` | `9.86 s` (`7.70 / 2.16`) | `7,683` | `6,042` | `352 MB` |
+| All 32 `sheaf` TUs `-j0 -O0 --image` (+`0.059 s` `mold`) | `1.133 s` | `8.31 s` (`6.68 / 1.64`) | `52,599` | `7,167` | `1,641 MB` |
+| All 32 `sheaf` TUs `-j0 -O2 --image` (+`0.055 s` `mold`) | `1.399 s` | `10.60 s` (`8.96 / 1.64`) | `42,597` | `5,619` | `1,940 MB` |
+| Self-hosted `stage2/xf` `-j0 -O2 --image` (+`0.055 s` `mold`) | `7.886 s` | `41.15 s` (`33.12 / 8.03`) | `7,554` | `1,448` | `9,502 MB` |
+| Host `clang++ -O0` (`-P $(nproc)`, 32 `sheaf` TUs) | `3.803 s` | `33.07 s` (`30.40 / 2.68`) | `15,663` | `1,801` | `282 MB` |
+| Host `clang++ -O2` (`-P $(nproc)`, 32 `sheaf` TUs) | `6.529 s` | `60.17 s` (`57.17 / 3.00`) | `9,124` | `990` | `297 MB` |
+
+Object and binary sizes on the 32-TU `sheaf` build:
+- `xf -O0`: `39.15 MB` `.o` total, `10.56 MB` linked `xf`.
+- `xf -O2`: `20.10 MB` `.o` total, `7.00 MB` linked `xf`.
+- `clang++ -O0`: `24.85 MB` `.o` total; `clang++ -O2`: `3.60 MB` `.o` total.
+
+### 1.2 Non-Contended Per-Phase Breakdown (`-j1 -O2 --image`, 32 `sheaf` TUs)
+
+Total CPU: `10.20 s` (`7.99 s` user + `2.21 s` sys).
+
+| Phase | Wall | User CPU | Share of User | Notes |
+|---|---:|---:|---:|---|
+| `parse+sema` | `4,629.6 ms` | `3,957.8 ms` | `50.4%` | `61.1%` of single-thread wall |
+| `backend` | `1,293.1 ms` | `2,504.9 ms` | `31.9%` | `-O0` is `573 ms`; `-O2` opt+regalloc = `1,932 ms` |
+| `lex+pp` | `1,013.3 ms` | `806.9 ms` | `10.3%` | `.xfi` already cuts header `lex+pp` ~2x |
+| `ir_lower` | `546.3 ms` | `489.1 ms` | `6.2%` | — |
+| `ir_verify` | `93.2 ms` | `89.1 ms` | `1.1%` | — |
+| Kernel `sys` | — | `2,210 ms` sys | `21.7%` of total CPU | `mmap`/`munmap` + page faults of `SemaArena` |
+
+### 1.3 Generated-Code Runtime Baseline (`-O2`, ms, best of 3)
+
+| Compiler | `fib(38)` | `sieve(2M)` | `matmul(256)` | `qsort(200k)` | `nbody(400k)` | `switch(20M)` |
+|---|---:|---:|---:|---:|---:|---:|
+| `xf --backend=native -O2` | `216.6` | `4.8` | `10.8` | `13.5` | `17.2` | `46.9` |
+| `xf --backend=llvm -O2` | `106.7` | `2.8` | `3.1` | `10.3` | `17.8` | `35.2` |
+| `clang++ -O2` | `106.7` | `2.1` | `2.8` | `10.8` | `23.0` | `35.2` |
+| `g++ -O2` | `105.4` | `3.4` | `3.4` | `10.8` | `16.4` | `2.9` |
+
+`xf --backend=native -O2` matches `xf --backend=llvm -O2` bit-for-bit on all 6
+kernels.
+
+### 1.4 Root-Cause Findings (`gprof` on 6 Representative TUs + `--ast-stats`)
+
+1. **`SemaArena` hemorrhage (`170 MB` on `main.cc` alone; `2.21 s` kernel `sys` time; `1.94 GB` `-j0` RSS)**:
+   - On 6 TUs (`main.cc`, `sema.cc`, `template.cc`, `lower.cc`, `opt.cc`, `a64_codegen.cc`): `2.64 M` `make_decl` calls, `960 k` `instantiate_class_or_alias` calls, `405 k` `instantiate_func_template` calls, `88.5 k` `instantiate_var_template` calls, `2.86 M` `parse_decl_specs` calls.
+   - Failed SFINAE and tentative parses leak `decl_t`, `binding_t`, `token_t[]`, `template_inst_info_t`, and `type_t` permanently into `SemaArena`.
+   - `src/front/template.cc` copies expanded function-template token arrays into `sema_arena` before checking trailing `requires`/SFINAE and retains them even for non-lazy bodies.
+   - `src/support/arena.cc` calls `mmap(4 MiB) + 2x munmap + madvise(MADV_HUGEPAGE)` per `2 MiB` chunk and unmaps every chunk between TUs instead of recycling chunks across TUs.
+2. **Cross-TU ODR cache is currently a net negative (`10.20 s` on vs `9.86 s` off)**:
+   - Only `1,342` of `14,859` ODR hits skip body parsing in Sema (`odr_sema_skips=1342`, `odr_ir_hits=14859`, `odr_ir_misses=28883`).
+   - Caching *unoptimized* IR still runs the full `-O2` backend (`opt` + `regalloc` + `codegen`) on all `14,859` hit functions in every TU, while deep-copying/remapping unoptimized IR (`489 ms`) costs slightly more than lowering fresh (`479 ms`).
+3. **Repeated host `libc++` AST/Sema parsing across TUs**:
+   - `.xfi` cuts `lex+pp` in half (`120 -> 55 ms`), but each of the 32 TUs still parses 662k stdlib tokens into AST/Sema and re-runs hundreds of thousands of `std::` template/SFINAE lookups.
+4. **IR & backend data-structure overhead (`opt.cc` = `1.93 s` user at `-O2`)**:
+   - `inst_t` embeds three `std::vector`s (`phi_in`, `cases`, `catch_globals`) causing `5.20 M` `inst_t::~inst_t()` calls and fat cache lines.
+   - `block_succs()` heap-allocates a `std::vector<u32>` `623 k` times.
+   - `insert_inst_before(fn, 0, 0, ...)` performs `178 k` O(N²) front-insertions.
+   - `compact_func` (`15.2 k` calls, #3 hottest function) and `apply_replacements` (`183 k` calls, `11.5 M` `resolve_rep` calls) run unconditionally even when a pass made no changes.
+   - `compile_native` and `optimize_module` spawn and join worker threads twice per TU in `-j1` mode.
+5. **Generated-code quality (`stage2/xf` `3.70x` slower than GCC `-O2`) and `9.5 GB` RSS anomaly**:
+   - Every function — including 3-instruction leaf helpers — allocates a 192-byte `m_abi_tmp` and saves `(x29, x30)`.
+   - Targeted inlining runs only *before* `mem2reg`, so unoptimized C++ accessors (`vector::operator[]`, `arena_t::alloc`, `parser_t::cur()`/`advance()`, `small_vec_t`) exceed the 48-inst raw-IR budget and remain out-of-line calls.
+   - No tail-call optimization, no loop-depth-weighted spill costs in `regalloc.cc`, and missing AArch64 `cbz`/`cbnz`/`tbz`/`tbnz`/`madd`/`cmn` peepholes.
+   - Self-hosted `stage2/xf` peaked at `9,502 MB` RSS vs `build/xf`'s `1,940 MB` (`4.9x` higher), which requires root-cause diagnosis before relying on self-hosted RSS numbers.
+
+---
+
+## 2. Five-Stage Execution Plan
+
+Every stage must keep `23/23` tests green under GCC 16 (`debugoptimized`, 0
+warnings) and Clang 23 (`address,undefined` + `XF_VERIFY_MEMO=1` +
+`-Dwerror=true`, 0 warnings), preserve `IR::verify()`, maintain byte-identical
+3-stage `-O2` self-hosting (`stage2 == stage3` on AArch64 and x86-64), and
+record before/after measurements.
+
+### Stage A — `SemaArena` Reclamation, Chunk Pooling, and Sema Hot-Spot Cuts
+- **Arena chunk pool (`src/support/arena.cc`)**: recycle `2 MiB` mapped chunks
+  in a bounded thread-safe free list across TUs in batch/daemon mode instead of
+  repeated `mmap`/`munmap` + kernel page-faulting.
+- **Speculative arena rollback (`include/xf/support/arena.hh`, `src/front/template.cc`, `src/front/cxx_parser.cc`)**:
+  add `arena_t::mark()` / `rewind()` (or a dedicated speculative arena) tied to
+  failed SFINAE / tentative parse rollback so rejected `decl_t`, `binding_t`,
+  `token_t[]`, and `template_inst_info_t` allocations are immediately reclaimed.
+- **Scratch token expansion (`src/front/template.cc`)**: stop copying non-lazy
+  function-template token expansions into `sema_arena` before trailing
+  `requires`/SFINAE checks; keep in reusable scratch unless retained by a lazy
+  body.
+- **Sema hot-spot audit (`src/front/sema.cc`, `src/front/cxx_sema.cc`, `src/front/template.cc`, `src/front/mangle.cc`)**:
+  instrument hit/miss rates on `m_inst_cache`, `m_overload_cache`,
+  `m_concept_cache` to find why `main.cc` runs `~160k` class/alias and `~67k`
+  function-template instantiations; shrink `decl_t`; optimize `lookup_template`,
+  `ns_hash_find`, `same_param_sig`, and `mangler_t::hash_scoped_parent`.
+- **Target**: `main.cc` `sema_bytes` `170 MB -> < 40 MB`; `-j0` peak RSS
+  `1,940 MB -> < 700 MB`; `-j1` `sys` CPU `2.21 s -> < 0.4 s`.
+
+### Stage B — Compiled-Code ODR Cache & Early Sema Body Skipping
+- **Cache `compiled_func_t` in `odr_cache_t` (`include/xf/ir/odr_cache.hh`, `src/ir/odr_cache.cc`, `src/backend/native.cc`, `src/backend/elf_emit.cc`)**:
+  key by `(odr_key, arch, opt_level, pic, debug_info)` so ODR hits bypass
+  `ir_lower`, `ir_verify`, `opt.cc`, `regalloc.cc`, and machine codegen
+  entirely, remapping relocations deterministically into `elf_emit` (preserving
+  byte-identical `stage2 == stage3`).
+- **Hoist ODR probe to Sema (`src/front/cxx_sema.cc`, `src/front/template.cc`)**:
+  raise `odr_sema_skips` from `1,342` to `> 12,000` of `14,859` hits by probing
+  before template method/function body instantiation and skipping tiny leaf
+  bodies (`< 8` tokens) where lowering is cheaper than ODR lookup.
+- **Target**: ODR cache shifts from `-0.34 s` net loss to `-2.5 to -3.5 s` CPU
+  win across 32 TUs (`-O2` wall `< 1.0 s`, CPU `< 7.0 s`).
+
+### Stage C — Compact `xf::ir` & Low-Overhead `-O2` Optimizer
+- **Trivially copyable `inst_t` (`<= 48 B`) (`include/xf/ir/ir.hh`, `src/ir/*.cc`, `src/backend/*.cc`)**:
+  move `phi_in`, `cases`, and `catch_globals` out of `inst_t` into flat pooled
+  side-tables on `func_t`, eliminating `5.2 M` vector destructors and shrinking
+  IR working set ~3x.
+- **Eliminate O(N²) and heap-allocation hot spots (`src/ir/opt.cc`, `src/backend/native.cc`)**:
+  - Replace `block_succs()` returning `std::vector<u32>` with a stack-allocated
+    fixed struct / iterator (`623 k` heap allocs -> 0).
+  - Replace `insert_inst_before(fn, 0, 0, ...)` (`178 k` front-shifts) with an
+    entry-prefix buffer spliced once.
+  - Skip `compact_func` and `apply_replacements` when no instructions changed;
+    path-compress `resolve_rep`.
+  - Reuse a persistent thread pool across TUs instead of per-TU thread spawn/join.
+- **Target**: `-O2` backend user CPU on 32 TUs `2,505 ms -> < 800 ms`;
+  `pure10k -O2` `95,453 -> > 180,000 LOC/CPU-s`.
+
+### Stage D — Generated-Code Quality & Self-Hosted `stage2/xf` Parity
+- **Diagnose and fix `stage2/xf` `9.5 GB` RSS anomaly**: isolate why the
+  self-hosted binary consumes `4.9x` more RAM than `build/xf` (`1.94 GB`) on
+  the exact same workload.
+- **Frameless leaf functions & conditional `m_abi_tmp` (`src/backend/a64_codegen.cc`, `src/backend/x64_codegen.cc`)**:
+  only reserve `m_abi_tmp` when the function uses indirect/coerce calls, `i128`,
+  or atomics; elide `(x29, x30)` save and `sp` adjustment on leaf functions with
+  no spills/allocas.
+- **Tail-call optimization**: lower direct/self tail calls (`call` immediately
+  followed by `ret` with matching/void return and no stack args) to epilogue +
+  `b callee` (`jmp callee` on x86-64).
+- **Post-`mem2reg` inlining round (`src/ir/opt.cc`)**: run lightweight
+  `sroa + mem2reg + dce` on small functions before a second targeted inlining
+  pass so C++ helpers (`vector::operator[]`, `arena_t::alloc`, `cur()`/`advance()`,
+  `small_vec_t`) collapse to ~8–15 SSA insts and inline into hot loops.
+- **Loop-weighted linear scan & AArch64 peepholes (`src/backend/regalloc.cc`, `src/backend/a64_codegen.cc`)**:
+  weight interval spill costs by loop nesting depth; add `cbz`/`cbnz`,
+  `tbz`/`tbnz`, `madd`/`msub`, `cmn`, and immediate logical ops.
+- **Target**: self-hosted `stage2/xf` user CPU `33.12 s -> < 14 s` (`<= 1.5x`
+  GCC `-O2`), `stage2/xf` RSS aligned with `build/xf`; `fib` `2.03x -> ~1.1x`,
+  `sieve` `2.28x -> ~1.2x`, `qsort` `1.25x -> ~1.05x` vs `clang++ -O2`.
+
+### Stage E — Pre-Parsed Stdlib Sema Snapshot (Clean-Prefix Overlay / `.xfi` v4)
+- **Motivation**: after Stages A–D, re-parsing the same ~662k unmodified
+  `libc++` tokens into AST/Sema 32 times remains a `~1.0–1.3 s` CPU floor.
+- **Stage E1 (in-memory batch/daemon clean-prefix Sema overlay)**: parse the
+  common leading clean `#include <...>` stdlib prefix once into a frozen base
+  `Sema` layer and mount per-TU copy-on-write overlays (mirroring `Interner`'s
+  two-layer design, guarded by `XF_VERIFY_MEMO`).
+- **Stage E2 (optional `.xfi` v4 disk persistence)**: serialize the frozen
+  stdlib Sema prefix alongside the token image so cold single-TU invocations
+  skip stdlib parsing too.
+- **Target**: full 32-TU `sheaf` `-O2` clean build reaches **`>= 15,000 LOC/CPU-s`**
+  (`< 4.0 s` CPU, `< 0.65 s` wall including `mold` link — ~10x faster wall and
+  ~15x less CPU than `clang++ -O2`).
+
+---
+
+## 3. Irreducible Floors & Architectural Tradeoffs
+
+Any target that cannot match a closed-world or custom-stdlib compiler has an
+explicit contract or hardware reason documented here:
+
+| Dimension | Irreducible Floor | Reason |
+|---|---|---|
+| Cold single-TU C++23 with unmodified host `libc++` (no `.xfi`/daemon/snapshot) | `~50–80 ms` one-time header parse | Consuming unmodified host `libc++`/`libstdc++` (660k–1M tokens of C++20 concepts & SFINAE) is required for 100% host ABI compatibility (`docs/architecture.md` §1.1). Amortized away by `.xfi`/daemon/Stage E, not on a cold raw single invocation. |
+| External `mold` link + ELF64/Itanium ABI emission | `~55 ms` link + `~5–8%` backend | Standard relocatable `.o` files with COMDAT `SHT_GROUP`, `_ZTV`/`_ZTT`, RTTI, GOT/PIC, and DWARF `.eh_frame`/LSDA zero-cost exceptions are non-negotiable for bidirectional Clang/GCC link interop (`docs/architecture.md` §1.2). |
+| Dense SIMD-bound numeric loops (`matmul`) under `--backend=native -O2` | `~2.5x–3.5x` vs Clang `-O2` NEON | A fast linear-scan scalar backend cannot match 128-bit NEON 2-lane `fmla` without an auto-vectorizer. Tiered by design: `--backend=native -O2` targets `<= 1.2–1.5x` on scalar/branchy C++ code; `--backend=llvm -O3` provides auto-vectorized release codegen (`3.1 ms` vs Clang `2.8 ms` on `matmul`). |
+| Full ISO C++23 SFINAE & two-phase lookup conformance | Small per-lookup `decl_seq` / `UndoLog` overhead | Required to compile unmodified host stdlibs and real C++23 corpora without false accepts. Header-free throughput (`313k` `-O0` / `95k` `-O2` LOC/CPU-s) demonstrates this overhead is tiny once speculative arena leaks are fixed in Stage A. |
