@@ -37,6 +37,16 @@ def main() -> int:
         src = td / "probe.c"
         src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
 
+        # Verify --time-phases telemetry prints phase lines to stderr without polluting --emit-llvm.
+        tp = subprocess.run(
+            [args.xf, "--time-phases", "--emit-llvm", str(src), "-o", "-"],
+            capture_output=True, text=True, check=False,
+        )
+        assert tp.returncode == 0, tp.stderr
+        assert "define i32 @main()" in tp.stdout, tp.stdout
+        for label in ("lex+pp", "parse+sema", "ir_lower", "ir_verify", "ir_emit", "total", "ir_stats"):
+            assert label in tp.stderr, f"missing {label!r} in --time-phases output:\n{tp.stderr}"
+
         good_cc = td / "good_cc.sh"
         bad_stdout_cc = td / "bad_stdout_cc.sh"
         bad_exit_cc = td / "bad_exit_cc.sh"

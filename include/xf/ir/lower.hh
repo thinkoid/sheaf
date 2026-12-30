@@ -7,9 +7,17 @@
 
 namespace xf::ir {
 
+struct lower_timing_t {
+    u64 lower_wall_ns  = 0u;
+    u64 lower_user_ns  = 0u;
+    u64 verify_wall_ns = 0u;
+    u64 verify_user_ns = 0u;
+};
+
 struct lower_options_t {
-    target_spec_t target;
-    bool          release_ast_after = false;
+    target_spec_t   target;
+    bool            release_ast_after = false;
+    lower_timing_t* timing            = nullptr;
 };
 
 // Lower a type-checked translation unit into a verified xf::ir::module_t.

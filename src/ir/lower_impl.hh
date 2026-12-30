@@ -60,10 +60,28 @@ private:
         std::vector<u32> catch_globals;
     };
 
+    struct pending_func_t {
+        enum class kind_t : u8 {
+            normal = 0,
+            ctor_c1,
+            ctor_c2,
+            dtor_d1,
+            dtor_d2,
+            dtor_d0,
+        };
+
+        decl_t* decl = nullptr;
+        kind_t  kind = kind_t::normal;
+    };
+
     bool type_is_signed(const type_t* ty) const noexcept;
     bool is_cpp() const noexcept { return m_tu.cpp_mode; }
 
-    // Symbols, functions, globals.
+    // Symbols, functions, globals, and ODR-root classification.
+    bool        is_root_func(const decl_t* d) const noexcept;
+    bool        is_root_global(const decl_t* d) const;
+    void        enqueue_root_func(decl_t* d);
+    void        init_global_decl(decl_t* d);
     std::string decl_symbol_name(decl_t* d) const;
     abi_sig_t   classify_decl_sig(decl_t* d) const;
     abi_sig_t   classify_method_type_sig(const type_t* fn_ty, bool has_vtt = false) const;
@@ -84,7 +102,7 @@ private:
     u32  ensure_ctor_vtable(record_decl_t* derived, u64 base_off, record_decl_t* base);
     u32  ensure_nv_thunk(const vslot_t& slot);
     u32  ensure_v_thunk(const vslot_t& slot);
-    void emit_all_record_abi();
+    void emit_root_record_abi();
     void emit_global_ctors();
 
     bool is_key_func_defined_here(const record_decl_t* rec) const noexcept;
@@ -93,9 +111,10 @@ private:
                                       const std::string& sym) const;
 
     // Constant evaluation & global initializers.
-    bool eval_const_scalar(const expr_t* e, u64& out_u64, double& out_f64, bool& is_fp);
+    bool eval_const_scalar(const expr_t* e, u64& out_u64, double& out_f64, bool& is_fp) const;
+    bool is_const_reloc_expr(const expr_t* e) const;
     bool eval_const_reloc(const expr_t* e, bool& is_func, u32& target_id, i64& addend);
-    bool is_const_init_expr(const type_t* ty, const expr_t* init);
+    bool is_const_init_expr(const type_t* ty, const expr_t* init) const;
     void write_const_at(u32 gid, u64 off, type_t* ty, const expr_t* init);
     void fill_global_init(u32 gid, type_t* ty, const expr_t* init);
 
@@ -164,13 +183,16 @@ private:
     tu_t&                                m_tu;
     interner_t&                          m_interner;
     module_t                             m_mod;
-    std::unordered_map<decl_t*, u32>     m_func_map;
-    std::unordered_map<std::string, u32> m_func_by_name;
-    std::unordered_set<u32>              m_lowered_funcs;
-    std::vector<decl_t*>                 m_pending_funcs;
-    std::unordered_map<decl_t*, u32>     m_global_map;
-    std::unordered_map<std::string, u32> m_global_by_name;
-    std::unordered_set<u32>              m_inited_globals;
+    std::unordered_map<decl_t*, u32>                 m_func_map;
+    std::unordered_map<std::string, u32>             m_func_by_name;
+    std::unordered_set<u32>                          m_lowered_funcs;
+    std::vector<pending_func_t>                      m_pending_funcs;
+    std::unordered_map<sym_id_t, std::vector<decl_t*>> m_defined_funcs_by_sym;
+    std::unordered_map<decl_t*, u32>                 m_global_map;
+    std::unordered_map<std::string, u32>             m_global_by_name;
+    std::unordered_set<u32>                          m_inited_globals;
+    std::vector<decl_t*>                             m_pending_globals;
+    std::unordered_map<sym_id_t, std::vector<decl_t*>> m_defined_globals_by_sym;
     std::unordered_map<sym_id_t, u32>    m_str_globals;
     std::unordered_map<std::string, u32> m_rtti_map;
     std::unordered_map<const record_decl_t*, u32> m_vtable_map;

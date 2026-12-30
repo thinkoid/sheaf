@@ -92,6 +92,9 @@ bool lowerer_t::should_emit_record_metadata(const record_decl_t* rec) const noex
     if (rec == nullptr || !rec->is_complete)
         return false;
 
+    if (rec->tmpl_info != nullptr)
+        return true; // class template instantiations have vague (linkonce_odr) linkage
+
     if (rec->vtable == nullptr || rec->vtable->key_func == nullptr)
         return true; // no key function -> linkonce_odr COMDAT wherever needed
 
@@ -109,8 +112,10 @@ linkage_t lowerer_t::record_metadata_linkage(const record_decl_t* rec,
         }
         if (rec->is_lambda)
             return linkage_t::internal;
-        if (rec->vtable != nullptr && rec->vtable->key_func != nullptr && is_key_func_defined_here(rec))
+        if (rec->tmpl_info == nullptr && rec->vtable != nullptr
+            && rec->vtable->key_func != nullptr && is_key_func_defined_here(rec)) {
             return linkage_t::external;
+        }
     }
 
     out_comdat = sym;
@@ -119,10 +124,20 @@ linkage_t lowerer_t::record_metadata_linkage(const record_decl_t* rec,
 }
 
 u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
-    std::string name = mangle_ctor(d, k, m_interner);
-    auto        it   = m_func_by_name.find(name);
-    if (it != m_func_by_name.end())
-        return it->second;
+    std::string name  = mangle_ctor(d, k, m_interner);
+    auto        pkind = (k == ctor_kind_t::complete)
+                            ? pending_func_t::kind_t::ctor_c1
+                            : pending_func_t::kind_t::ctor_c2;
+    auto        it    = m_func_by_name.find(name);
+    if (it != m_func_by_name.end()) {
+        u32 fid = it->second;
+        if ((d->fn.body != nullptr || d->is_defaulted()) && m_mod.funcs[fid].is_declaration) {
+            m_mod.funcs[fid].is_declaration = false;
+            if (!m_lowered_funcs.contains(fid))
+                m_pending_funcs.push_back(pending_func_t{d, pkind});
+        }
+        return fid;
+    }
 
     bool      has_vtt = (k == ctor_kind_t::base) && d->parent_rec != nullptr && d->parent_rec->has_virtual_bases;
     abi_sig_t sig     = classify_method_type_sig(d->type, has_vtt);
@@ -132,9 +147,20 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
     fn.sig            = std::move(sig);
     fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted());
 
-    bool is_inline = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
-                  || (d->cxx_flags & df_implicit) != 0 || d->is_defaulted() || d->is_constexpr();
-    if (d->parent_rec != nullptr && d->parent_rec->is_lambda) {
+    bool in_anon = false;
+    if (d->parent_rec != nullptr) {
+        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
+            if (ns->is_anonymous) {
+                in_anon = true;
+                break;
+            }
+        }
+    }
+    bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
+    bool is_inline   = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
+                    || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
+                    || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
+    if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
         fn.linkage = linkage_t::internal;
     } else if (is_inline) {
         fn.linkage = linkage_t::linkonce_odr;
@@ -146,17 +172,28 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if (d->fn.body != nullptr || d->is_defaulted())
-        m_pending_funcs.push_back(d);
+    if ((d->fn.body != nullptr || d->is_defaulted()) && !m_lowered_funcs.contains(fid))
+        m_pending_funcs.push_back(pending_func_t{d, pkind});
 
     return fid;
 }
 
 u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
-    std::string name = mangle_dtor(d, k, m_interner);
-    auto        it   = m_func_by_name.find(name);
-    if (it != m_func_by_name.end())
-        return it->second;
+    std::string name  = mangle_dtor(d, k, m_interner);
+    auto        pkind = (k == dtor_kind_t::complete)
+                            ? pending_func_t::kind_t::dtor_d1
+                            : (k == dtor_kind_t::base ? pending_func_t::kind_t::dtor_d2
+                                                      : pending_func_t::kind_t::dtor_d0);
+    auto        it    = m_func_by_name.find(name);
+    if (it != m_func_by_name.end()) {
+        u32 fid = it->second;
+        if ((d->fn.body != nullptr || d->is_defaulted()) && m_mod.funcs[fid].is_declaration) {
+            m_mod.funcs[fid].is_declaration = false;
+            if (!m_lowered_funcs.contains(fid))
+                m_pending_funcs.push_back(pending_func_t{d, pkind});
+        }
+        return fid;
+    }
 
     bool      has_vtt = (k == dtor_kind_t::base) && d->parent_rec != nullptr && d->parent_rec->has_virtual_bases;
     abi_sig_t sig     = classify_method_type_sig(d->type, has_vtt);
@@ -166,9 +203,20 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
     fn.sig            = std::move(sig);
     fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted());
 
-    bool is_inline = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
-                  || (d->cxx_flags & df_implicit) != 0 || d->is_defaulted();
-    if (d->parent_rec != nullptr && d->parent_rec->is_lambda) {
+    bool in_anon = false;
+    if (d->parent_rec != nullptr) {
+        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
+            if (ns->is_anonymous) {
+                in_anon = true;
+                break;
+            }
+        }
+    }
+    bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
+    bool is_inline   = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
+                    || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
+                    || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
+    if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
         fn.linkage = linkage_t::internal;
     } else if (is_inline) {
         fn.linkage = linkage_t::linkonce_odr;
@@ -180,8 +228,8 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if (d->fn.body != nullptr || d->is_defaulted())
-        m_pending_funcs.push_back(d);
+    if ((d->fn.body != nullptr || d->is_defaulted()) && !m_lowered_funcs.contains(fid))
+        m_pending_funcs.push_back(pending_func_t{d, pkind});
 
     return fid;
 }
@@ -825,21 +873,29 @@ u32 lowerer_t::ensure_vtt(record_decl_t* rec) {
     return gid;
 }
 
-void lowerer_t::emit_all_record_abi() {
-    // Emit defined/defaulted/inline methods, ctors, dtors, and polymorphic vtables/VTTs/RTTI for all records.
+void lowerer_t::emit_root_record_abi() {
+    // Emit only TU-root record definitions: out-of-line external methods and polymorphic
+    // vtables/VTTs/RTTI whose key function is defined in this TU.  Inline, implicit, template,
+    // and no-key-function record metadata are emitted on demand when ODR-referenced.
     for (record_decl_t* rec : m_tu.records) {
         if (rec == nullptr || !rec->is_complete)
             continue;
 
         for (u32 i = 0; i < rec->method_count; ++i) {
             decl_t* m = rec->methods[i];
-            if (m == nullptr || m->is_deleted() || m->is_pure())
-                continue;
-            if (m->fn.body != nullptr || (m->is_defaulted() && m->is_virtual() && should_emit_record_metadata(rec)))
-                lower_func_body(m);
+            if (is_root_func(m))
+                enqueue_root_func(m);
         }
 
-        if (rec->is_polymorphic && should_emit_record_metadata(rec)) {
+        bool in_anon = false;
+        for (ns_decl_t* ns = rec->parent_ns; ns != nullptr; ns = ns->parent) {
+            if (ns->is_anonymous) {
+                in_anon = true;
+                break;
+            }
+        }
+        if (rec->is_polymorphic && rec->tmpl_info == nullptr && !rec->is_lambda && !in_anon
+            && is_key_func_defined_here(rec)) {
             ensure_rtti(rec->self_type);
             ensure_vtable(rec);
             if (rec->has_virtual_bases)

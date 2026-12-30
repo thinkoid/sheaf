@@ -257,6 +257,59 @@ void test_ir_verify_cxx() {
     assert(ll.find("@_ZTI7Derived") != std::string::npos);
 }
 
+void test_odr_reachable_lowering() {
+    parse_res_t p;
+    bool        ok = p.parse(R"(
+        // Dead header inline/static/constexpr/polymorphic declarations must not be emitted.
+        inline int dead_inline_fn(int x) { return x + 1; }
+        static int dead_static_fn(int x) { return x + 2; }
+        struct DeadTag { constexpr DeadTag() = default; };
+        inline constexpr DeadTag dead_tag{};
+
+        struct DeadPoly {
+            virtual ~DeadPoly() {}
+            virtual int ping() const { return 7; }
+        };
+
+        // Key-function-anchored polymorphic class MUST emit vtable/RTTI even if unconstructed.
+        struct AnchoredPoly {
+            virtual ~AnchoredPoly();
+            virtual int ping() const { return 11; }
+        };
+        AnchoredPoly::~AnchoredPoly() {}
+
+        // Forward-declared static helper and referenced static constexpr table MUST be emitted.
+        static int live_fwd_static(int x);
+        static constexpr int live_tbl[2] = {10, 32};
+        inline int live_inline_fn(int x) { return live_fwd_static(x) + live_tbl[1]; }
+
+        int live_entry(int x) { return live_inline_fn(x); }
+
+        static int live_fwd_static(int x) { return x + live_tbl[0]; }
+    )");
+    if (!ok)
+        std::cerr << p.err_stream.str() << "\n";
+    assert(ok);
+
+    xf::ir::module_t mod = xf::ir::lower_tu(p.tu, p.interner, p.diag);
+    assert(!p.diag.has_errors());
+
+    std::string ll = xf::backend::emit_llvm_ir(mod);
+    // Dead entities eliminated.
+    assert(ll.find("dead_inline_fn") == std::string::npos);
+    assert(ll.find("dead_static_fn") == std::string::npos);
+    assert(ll.find("dead_tag") == std::string::npos);
+    assert(ll.find("DeadPoly") == std::string::npos);
+    assert(ll.find("_GLOBAL__sub_I_sheaf") == std::string::npos);
+    // Live reachable entities & key-function-anchored vtable retained.
+    assert(ll.find("live_entry") != std::string::npos);
+    assert(ll.find("live_inline_fn") != std::string::npos);
+    assert(ll.find("live_fwd_static") != std::string::npos);
+    assert(ll.find("live_tbl") != std::string::npos);
+    assert(ll.find("@_ZTV12AnchoredPoly") != std::string::npos);
+    assert(ll.find("@_ZTI12AnchoredPoly") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -265,6 +318,7 @@ int main() {
     test_method_index_and_overload_cache();
     test_constexpr_and_consteval();
     test_ir_verify_cxx();
+    test_odr_reachable_lowering();
     std::cout << "test_cxx: all assertions passed\n";
     return 0;
 }

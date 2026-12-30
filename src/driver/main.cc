@@ -1,7 +1,10 @@
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +53,7 @@ void print_usage(std::ostream& out) {
         << "  --target=<arch>       target architecture (aarch64, x86_64)\n"
         << "  --ast-stats           print AST/Sema arena memory stats\n"
         << "  --pp-stats            print preprocessor / .xfi image stats\n"
+        << "  --time-phases         print per-phase wall and user CPU timings\n"
         << "  -stdlib=<lib>         select C++ stdlib (libc++, libstdc++)\n"
         << "  -I<dir>               add include search directory\n"
         << "  -isystem <dir>        add system include search directory\n"
@@ -221,6 +225,47 @@ std::optional<xf::ir::target_spec_t> parse_target_spec(std::string_view spec) {
     return std::nullopt;
 }
 
+xf::u64 rusage_user_ns(int who) noexcept {
+    struct rusage ru {};
+    if (::getrusage(who, &ru) != 0)
+        return 0u;
+
+    return static_cast<xf::u64>(ru.ru_utime.tv_sec) * 1'000'000'000ull
+         + static_cast<xf::u64>(ru.ru_utime.tv_usec) * 1'000ull;
+}
+
+struct phase_timer_t {
+    using clock_t = std::chrono::steady_clock;
+
+    bool                enabled = false;
+    clock_t::time_point wall_t0 {};
+    xf::u64             user_t0 = 0u;
+
+    void start(int who = RUSAGE_SELF) noexcept {
+        if (!enabled)
+            return;
+        wall_t0 = clock_t::now();
+        user_t0 = rusage_user_ns(who);
+    }
+
+    void stop(xf::u64& wall_ns, xf::u64& user_ns, int who = RUSAGE_SELF) noexcept {
+        if (!enabled)
+            return;
+        auto    t1 = clock_t::now();
+        xf::u64 u1 = rusage_user_ns(who);
+        wall_ns    = static_cast<xf::u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - wall_t0).count());
+        user_ns    = u1 >= user_t0 ? (u1 - user_t0) : 0u;
+    }
+};
+
+void print_phase_line(const char* name, xf::u64 wall_ns, xf::u64 user_ns) {
+    std::fprintf(stderr, "  %-10s: %8.2f ms wall %8.2f ms user\n",
+                 name,
+                 static_cast<double>(wall_ns) / 1e6,
+                 static_cast<double>(user_ns) / 1e6);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -230,6 +275,7 @@ int main(int argc, char** argv) {
     driver_mode_t            mode             = driver_mode_t::link;
     bool                     print_ast_stats  = false;
     bool                     print_pp_stats   = false;
+    bool                     time_phases      = false;
     bool                     no_stdinc        = false;
     bool                     std_explicit     = false;
     bool                     explicit_cpp     = false;
@@ -289,6 +335,10 @@ int main(int argc, char** argv) {
         }
         if (arg == "--pp-stats") {
             print_pp_stats = true;
+            continue;
+        }
+        if (arg == "--time-phases") {
+            time_phases = true;
             continue;
         }
         if (arg.starts_with("-stdlib=")) {
@@ -492,6 +542,53 @@ int main(int argc, char** argv) {
             continue;
         }
 
+        phase_timer_t          pt{time_phases};
+        xf::u64                lex_wall_ns    = 0u;
+        xf::u64                lex_user_ns    = 0u;
+        xf::u64                parse_wall_ns  = 0u;
+        xf::u64                parse_user_ns  = 0u;
+        xf::u64                emit_wall_ns   = 0u;
+        xf::u64                emit_user_ns   = 0u;
+        xf::u64                back_wall_ns   = 0u;
+        xf::u64                back_user_ns   = 0u;
+        xf::ir::lower_timing_t lower_timing {};
+        std::size_t            ir_funcs       = 0u;
+        std::size_t            ir_func_defs   = 0u;
+        std::size_t            ir_globals     = 0u;
+        std::size_t            ir_global_defs = 0u;
+        std::size_t            ll_bytes       = 0u;
+        bool                   ran_parse      = false;
+        bool                   ran_lower      = false;
+        bool                   ran_emit       = false;
+        bool                   ran_backend    = false;
+
+        auto dump_phases = [&]() {
+            if (!time_phases)
+                return;
+            xf::u64 tot_wall = lex_wall_ns + parse_wall_ns + lower_timing.lower_wall_ns
+                             + lower_timing.verify_wall_ns + emit_wall_ns + back_wall_ns;
+            xf::u64 tot_user = lex_user_ns + parse_user_ns + lower_timing.lower_user_ns
+                             + lower_timing.verify_user_ns + emit_user_ns + back_user_ns;
+            std::fprintf(stderr, "[time-phases] %s\n", input_path.c_str());
+            print_phase_line("lex+pp", lex_wall_ns, lex_user_ns);
+            if (ran_parse)
+                print_phase_line("parse+sema", parse_wall_ns, parse_user_ns);
+            if (ran_lower) {
+                print_phase_line("ir_lower", lower_timing.lower_wall_ns, lower_timing.lower_user_ns);
+                print_phase_line("ir_verify", lower_timing.verify_wall_ns, lower_timing.verify_user_ns);
+            }
+            if (ran_emit)
+                print_phase_line("ir_emit", emit_wall_ns, emit_user_ns);
+            if (ran_backend)
+                print_phase_line("backend", back_wall_ns, back_user_ns);
+            print_phase_line("total", tot_wall, tot_user);
+            if (ran_lower) {
+                std::fprintf(stderr,
+                             "  ir_stats  : funcs=%zu (defs=%zu) globals=%zu (defs=%zu) ll_bytes=%zu\n",
+                             ir_funcs, ir_func_defs, ir_globals, ir_global_defs, ll_bytes);
+            }
+        };
+
         xf::source_map_t  tu_sm;
         xf::diag_engine_t tu_diag(tu_sm, &std::cerr);
         xf::interner_t    interner;
@@ -542,18 +639,20 @@ int main(int argc, char** argv) {
                 pp_cfg.expected_image_flags = xf::xfi_df_cpp;
         }
 
+        pt.start();
         auto loaded = tu_sm.load_file(input_path);
         if (!loaded.has_value()) {
             tu_diag.error(xf::span_t{}, loaded.error());
             return 1;
         }
 
-        bool           tu_is_cpp = pp_cfg.cpp_mode;
+        bool               tu_is_cpp = pp_cfg.cpp_mode;
         xf::preprocessor_t pp(tu_sm, interner, tu_diag, std::move(pp_cfg));
         for (const std::string& spec : raw_defines)
             pp.define_from_cli(spec);
 
         std::vector<xf::token_t> toks = pp.preprocess_file(*loaded);
+        pt.stop(lex_wall_ns, lex_user_ns);
         if (print_pp_stats) {
             std::cout << "image_hits=" << pp.image_overlay_hits()
                       << " image_fallbacks=" << pp.image_fallback_count()
@@ -567,15 +666,19 @@ int main(int argc, char** argv) {
             std::string text = xf::format_preprocessed(toks, interner);
             if (!write_text_file(output_path, text, tu_diag))
                 return 1;
+            dump_phases();
             continue;
         }
 
+        ran_parse = true;
+        pt.start();
         xf::tu_t       tu(char_is_signed, tu_is_cpp);
         xf::undo_log_t undo;
         xf::sema_t     sema(tu, interner, tu_diag, undo);
         xf::parser_t   parser(toks, sema);
 
         parser.parse_translation_unit();
+        pt.stop(parse_wall_ns, parse_user_ns);
         if (tu_diag.has_errors())
             return 1;
 
@@ -591,34 +694,64 @@ int main(int argc, char** argv) {
                       << " tokens=" << toks.size() << '\n';
         }
 
-        if (mode == driver_mode_t::syntax_only)
-            continue;
-
-        xf::ir::lower_options_t lopts;
-        lopts.target            = target;
-        lopts.release_ast_after = true;
-        xf::ir::module_t mod    = xf::ir::lower_tu(tu, interner, tu_diag, lopts);
-        if (tu_diag.has_errors())
-            return 1;
-
-        if (mode == driver_mode_t::emit_xir) {
-            std::string xir = xf::ir::print_module(mod);
-            if (!write_text_file(output_path, xir, tu_diag))
-                return 1;
+        if (mode == driver_mode_t::syntax_only) {
+            dump_phases();
             continue;
         }
 
+        ran_lower = true;
+        xf::ir::lower_options_t lopts;
+        lopts.target            = target;
+        lopts.release_ast_after = true;
+        if (time_phases)
+            lopts.timing = &lower_timing;
+        xf::ir::module_t mod = xf::ir::lower_tu(tu, interner, tu_diag, lopts);
+        if (tu_diag.has_errors())
+            return 1;
+
+        if (time_phases) {
+            ir_funcs   = mod.funcs.size();
+            ir_globals = mod.globals.size();
+            for (const xf::ir::func_t& f : mod.funcs) {
+                if (!f.is_declaration)
+                    ++ir_func_defs;
+            }
+            for (const xf::ir::global_t& g : mod.globals) {
+                if (!g.is_declaration)
+                    ++ir_global_defs;
+            }
+        }
+
+        if (mode == driver_mode_t::emit_xir) {
+            ran_emit = true;
+            pt.start();
+            std::string xir = xf::ir::print_module(mod);
+            pt.stop(emit_wall_ns, emit_user_ns);
+            ll_bytes = xir.size();
+            if (!write_text_file(output_path, xir, tu_diag))
+                return 1;
+            dump_phases();
+            continue;
+        }
+
+        ran_emit = true;
+        pt.start();
         std::string llvm_ir = xf::backend::emit_llvm_ir(mod);
+        pt.stop(emit_wall_ns, emit_user_ns);
+        ll_bytes = llvm_ir.size();
 
         if (mode == driver_mode_t::emit_llvm) {
             if (!write_text_file(output_path, llvm_ir, tu_diag))
                 return 1;
+            dump_phases();
             continue;
         }
 
         if (!ensure_tmp())
             return 1;
 
+        ran_backend = true;
+        pt.start(RUSAGE_CHILDREN);
         std::string ll_path = (tmp.path / ("tu_" + std::to_string(obj_idx) + ".ll")).string();
         if (!write_text_file(ll_path, llvm_ir, tu_diag))
             return 1;
@@ -651,11 +784,13 @@ int main(int argc, char** argv) {
         cmd.push_back(out_file);
 
         int rc = run_subprocess(cmd);
+        pt.stop(back_wall_ns, back_user_ns, RUSAGE_CHILDREN);
         if (rc != 0) {
             tu_diag.error(xf::span_t{}, "Stage 1 LLVM backend invocation failed with exit code "
                                             + std::to_string(rc));
             return rc;
         }
+        dump_phases();
     }
 
     if (mode != driver_mode_t::link)
