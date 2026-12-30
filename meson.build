@@ -96,6 +96,7 @@ xf_ir_sources = files(
     'src/ir/abi.cc',
     'src/ir/verify.cc',
     'src/ir/text.cc',
+    'src/ir/opt.cc',
     'src/ir/odr_cache.cc',
     'src/ir/lower.cc',
     'src/ir/lower_cxx.cc',
@@ -117,6 +118,11 @@ xf_ir_dep = declare_dependency(
 
 xf_backend_sources = files(
     'src/backend/llvm_emit.cc',
+    'src/backend/regalloc.cc',
+    'src/backend/a64_codegen.cc',
+    'src/backend/x64_codegen.cc',
+    'src/backend/elf_emit.cc',
+    'src/backend/native.cc',
 )
 
 libxf_backend = static_library(

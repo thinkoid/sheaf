@@ -650,7 +650,9 @@ private:
                     std::string cmpx = "%cmpx" + std::to_string(iid);
                     os << "  " << cmpx << " = cmpxchg ptr " << op_ref(0) << ", " << op_ty(1) << " " << op_ref(1)
                        << ", " << op_ty(2) << " " << op_ref(2) << " " << llvm_order(ins.order) << " monotonic\n";
-                    os << "  " << dst << " = extractvalue { " << op_ty(1) << ", i1 } " << cmpx << ", 1\n";
+                    int field_idx = (ins.ty == val_ty_t::i1) ? 1 : 0;
+                    os << "  " << dst << " = extractvalue { " << op_ty(1) << ", i1 } " << cmpx
+                       << ", " << field_idx << "\n";
                     break;
                 }
 

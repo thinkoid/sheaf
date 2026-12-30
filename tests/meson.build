@@ -62,6 +62,22 @@ test_ir = executable(
 )
 test('ir_verify_text_and_abi', test_ir)
 
+test_opt = executable(
+    'test_opt',
+    files('test_opt.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_ir_dep],
+)
+test('ir_ssa_opt_pipeline', test_opt)
+
+test_native_backend = executable(
+    'test_native_backend',
+    files('test_native_backend.cc'),
+    cpp_args: xf_cpp_args,
+    dependencies: [xf_backend_dep],
+)
+test('native_backend_and_elf', test_native_backend)
+
 test_cxx = executable(
     'test_cxx',
     files('test_cxx.cc'),
@@ -142,4 +158,11 @@ test(
     python3,
     args: [files('test_stdlib_and_xfi.py'), '--xf', xf_exe.full_path(), '--xf-img', xf_img_exe.full_path()],
     depends: [xf_exe, xf_img_exe],
+)
+
+test(
+    'native_backend_vs_llvm_oracle',
+    python3,
+    args: [files('test_native_diff.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
 )

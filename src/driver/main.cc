@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "xf/backend/llvm_emit.hh"
+#include "xf/backend/native.hh"
 #include "xf/front/parser.hh"
 #include "xf/front/sema.hh"
 #include "xf/ir/ir.hh"
@@ -55,6 +56,7 @@ void print_usage(std::ostream& out) {
         << "  -S                    emit target assembly (.s)\n"
         << "  -c                    compile to relocatable object (.o)\n"
         << "  -O0|-O1|-O2|-O3|-Os   optimization level (default -O0)\n"
+        << "  --backend=<name>      backend: native (default -O0..-O2) or llvm (-O3/oracle)\n"
         << "  --target=<arch>       target architecture (aarch64, x86_64)\n"
         << "  --ast-stats           print AST/Sema arena memory stats\n"
         << "  --pp-stats            print preprocessor / .xfi image stats\n"
@@ -188,6 +190,23 @@ bool write_text_file(const std::string& path, std::string_view text, xf::diag_en
     return true;
 }
 
+bool write_binary_file(const std::string& path, const std::vector<xf::u8>& bytes, xf::diag_engine_t& diag) {
+    std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!out) {
+        diag.error(xf::span_t{}, "cannot open output file '" + path + "'");
+        return false;
+    }
+    if (!bytes.empty()) {
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!out) {
+            diag.error(xf::span_t{}, "failed writing '" + path + "'");
+            return false;
+        }
+    }
+
+    return true;
+}
+
 struct temp_dir_t {
     fs::path path;
 
@@ -310,7 +329,9 @@ int main(int argc, char** argv) {
     bool                     char_explicit    = false;
     bool                     char_is_signed   = false;
     bool                     opt_pic          = false;
+    bool                     emit_debug_info  = false;
     std::string              opt_level        = "-O0";
+    std::string              backend_choice;
     std::string              linker_choice;
     xf::ir::target_spec_t    target;
     std::string              output_path;
@@ -406,6 +427,23 @@ int main(int argc, char** argv) {
             continue;
         }
         if (arg == "-g" || arg.starts_with("-g")) {
+            emit_debug_info = true;
+            continue;
+        }
+        if (arg.starts_with("--backend=")) {
+            backend_choice = std::string(arg.substr(10u));
+            if (backend_choice != "native" && backend_choice != "llvm") {
+                diag.error(xf::span_t{}, "unsupported backend: " + backend_choice);
+                return 1;
+            }
+            continue;
+        }
+        if (arg == "--backend" && i + 1 < argc) {
+            backend_choice = argv[++i];
+            if (backend_choice != "native" && backend_choice != "llvm") {
+                diag.error(xf::span_t{}, "unsupported backend: " + backend_choice);
+                return 1;
+            }
             continue;
         }
         if (arg == "-fPIC" || arg == "-fpic") {
@@ -601,9 +639,17 @@ int main(int argc, char** argv) {
         src_jobs.push_back(src_job_t{idx, src_jobs.size(), inputs[idx]});
     }
 
+    const bool use_native_backend =
+        backend_choice.empty()
+            ? (opt_level == "-O0" || opt_level == "-O1" || opt_level == "-O2" || opt_level == "-Og")
+            : (backend_choice == "native");
+    const xf::u32 opt_num =
+        (opt_level == "-O0") ? 0u : ((opt_level == "-O1" || opt_level == "-Og") ? 1u : 2u);
+
     temp_dir_t tmp;
-    bool       need_tmp = (mode == driver_mode_t::compile_asm || mode == driver_mode_t::compile_obj
-                           || mode == driver_mode_t::link);
+    bool       need_tmp = (mode == driver_mode_t::link
+                           || (!use_native_backend
+                               && (mode == driver_mode_t::compile_asm || mode == driver_mode_t::compile_obj)));
     if (need_tmp && !src_jobs.empty() && !tmp.create(diag))
         return 1;
 
@@ -931,16 +977,64 @@ int main(int argc, char** argv) {
             return;
         }
 
-        ran_emit = true;
-        pt.start(self_rusage_who);
-        std::string llvm_ir = xf::backend::emit_llvm_ir(mod);
-        pt.stop(emit_wall_ns, emit_user_ns, self_rusage_who);
-        ll_bytes = llvm_ir.size();
+        if (mode == driver_mode_t::emit_llvm || !use_native_backend) {
+            ran_emit = true;
+            pt.start(self_rusage_who);
+            std::string llvm_ir = xf::backend::emit_llvm_ir(mod);
+            pt.stop(emit_wall_ns, emit_user_ns, self_rusage_who);
+            ll_bytes = llvm_ir.size();
 
-        if (mode == driver_mode_t::emit_llvm) {
-            std::string out_file = output_path.empty() ? default_output_in(input_path, ".ll", out_dir) : output_path;
-            if (!write_text_file(out_file, llvm_ir, tu_diag)) {
+            if (mode == driver_mode_t::emit_llvm) {
+                std::string out_file = output_path.empty() ? default_output_in(input_path, ".ll", out_dir) : output_path;
+                if (!write_text_file(out_file, llvm_ir, tu_diag)) {
+                    finish(1);
+                    return;
+                }
+                dump_phases();
+                finish(0);
+                return;
+            }
+
+            ran_backend = true;
+            pt.start(RUSAGE_CHILDREN);
+            std::string ll_path = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".ll")).string();
+            if (!write_text_file(ll_path, llvm_ir, tu_diag)) {
                 finish(1);
+                return;
+            }
+
+            std::string out_file;
+            if (mode == driver_mode_t::compile_asm) {
+                out_file = output_path.empty() ? default_output_in(input_path, ".s", out_dir) : output_path;
+            } else if (mode == driver_mode_t::compile_obj) {
+                out_file = output_path.empty() ? default_output_in(input_path, ".o", out_dir) : output_path;
+            } else {
+                out_file         = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".o")).string();
+                out_res.link_obj = out_file;
+            }
+
+            std::vector<std::string> cmd = {
+                "clang",
+                "-x",
+                "ir",
+                opt_level,
+                "-target",
+                std::string(target.triple()),
+                "-Wno-override-module",
+            };
+            if (opt_pic)
+                cmd.emplace_back("-fPIC");
+            cmd.emplace_back(mode == driver_mode_t::compile_asm ? "-S" : "-c");
+            cmd.push_back(ll_path);
+            cmd.emplace_back("-o");
+            cmd.push_back(out_file);
+
+            int rc = run_subprocess(cmd);
+            pt.stop(back_wall_ns, back_user_ns, RUSAGE_CHILDREN);
+            if (rc != 0) {
+                tu_diag.error(xf::span_t{}, "Stage 1 LLVM backend invocation failed with exit code "
+                                                + std::to_string(rc));
+                finish(rc);
                 return;
             }
             dump_phases();
@@ -948,10 +1042,20 @@ int main(int argc, char** argv) {
             return;
         }
 
+        // Stage 2 native parallel SSA + linear-scan + direct ELF backend.
         ran_backend = true;
-        pt.start(RUSAGE_CHILDREN);
-        std::string ll_path = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".ll")).string();
-        if (!write_text_file(ll_path, llvm_ir, tu_diag)) {
+        pt.start(self_rusage_who);
+        xf::backend::native_options_t nopts;
+        nopts.opt_level  = opt_num;
+        nopts.pic        = opt_pic;
+        nopts.debug_info = emit_debug_info;
+        nopts.threads    = (effective_jobs > 1u) ? 1u : 0u;
+        nopts.emit_asm   = (mode == driver_mode_t::compile_asm);
+
+        xf::backend::native_result_t nres = xf::backend::compile_native(mod, nopts);
+        pt.stop(back_wall_ns, back_user_ns, self_rusage_who);
+        if (!nres.ok) {
+            tu_diag.error(xf::span_t{}, "Stage 2 native backend failed: " + nres.error);
             finish(1);
             return;
         }
@@ -959,36 +1063,23 @@ int main(int argc, char** argv) {
         std::string out_file;
         if (mode == driver_mode_t::compile_asm) {
             out_file = output_path.empty() ? default_output_in(input_path, ".s", out_dir) : output_path;
-        } else if (mode == driver_mode_t::compile_obj) {
-            out_file = output_path.empty() ? default_output_in(input_path, ".o", out_dir) : output_path;
+            ll_bytes = nres.asm_text.size();
+            if (!write_text_file(out_file, nres.asm_text, tu_diag)) {
+                finish(1);
+                return;
+            }
         } else {
-            out_file         = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".o")).string();
-            out_res.link_obj = out_file;
-        }
-
-        std::vector<std::string> cmd = {
-            "clang",
-            "-x",
-            "ir",
-            opt_level,
-            "-target",
-            std::string(target.triple()),
-            "-Wno-override-module",
-        };
-        if (opt_pic)
-            cmd.emplace_back("-fPIC");
-        cmd.emplace_back(mode == driver_mode_t::compile_asm ? "-S" : "-c");
-        cmd.push_back(ll_path);
-        cmd.emplace_back("-o");
-        cmd.push_back(out_file);
-
-        int rc = run_subprocess(cmd);
-        pt.stop(back_wall_ns, back_user_ns, RUSAGE_CHILDREN);
-        if (rc != 0) {
-            tu_diag.error(xf::span_t{}, "Stage 1 LLVM backend invocation failed with exit code "
-                                            + std::to_string(rc));
-            finish(rc);
-            return;
+            if (mode == driver_mode_t::compile_obj) {
+                out_file = output_path.empty() ? default_output_in(input_path, ".o", out_dir) : output_path;
+            } else {
+                out_file         = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".o")).string();
+                out_res.link_obj = out_file;
+            }
+            ll_bytes = nres.elf_bytes.size();
+            if (!write_binary_file(out_file, nres.elf_bytes, tu_diag)) {
+                finish(1);
+                return;
+            }
         }
         dump_phases();
         finish(0);
