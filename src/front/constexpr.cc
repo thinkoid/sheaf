@@ -385,6 +385,32 @@ private:
             }
             if (target_ty != nullptr && target_ty->is_record() && target_ty->record != nullptr) {
                 const record_decl_t* rec = target_ty->record;
+                // Special-case `std::initializer_list<E>`: allocate backing array and populate `{ __begin_, __size_ }`.
+                if (rec->name != sym_invalid && m_in.view(rec->name) == "initializer_list"
+                    && rec->field_count == 2u && rec->fields[0].type != nullptr
+                    && rec->fields[0].type->is_pointer() && rec->fields[0].type->pointee != nullptr) {
+                    const type_t* elem_ty = rec->fields[0].type->pointee->unq;
+                    i32           arr_id  = -1;
+                    if (init->aux > 0u) {
+                        ce_val_t arr;
+                        arr.kind = ce_val_t::kind_t::agg_v;
+                        arr.ty   = nullptr;
+                        arr.elems.reserve(init->aux);
+                        for (u32 i = 0; i < init->aux; ++i)
+                            arr.elems.push_back(eval_init(elem_ty, init->init_list.items[i]));
+                        arr_id = alloc_obj(std::move(arr));
+                    }
+                    if (ce_val_t* f0 = resolve_field_slot(agg, rec->fields[0].byte_offset)) {
+                        f0->kind      = ce_val_t::kind_t::ptr_v;
+                        f0->ptr_obj   = arr_id;
+                        f0->ptr_index = 0;
+                        f0->ptr_off   = 0;
+                        f0->ty        = rec->fields[0].type;
+                    }
+                    if (ce_val_t* f1 = resolve_field_slot(agg, rec->fields[1].byte_offset))
+                        *f1 = make_int(static_cast<i64>(init->aux), rec->fields[1].type);
+                    return agg;
+                }
                 u32                  idx = 0u;
                 for (u32 i = 0; i < init->aux; ++i) {
                     const expr_t* item = init->init_list.items[i];
@@ -481,10 +507,15 @@ private:
             const decl_t* pd = ctor->fn.params != nullptr ? ctor->fn.params[i] : nullptr;
             if (pd != nullptr) {
                 if (pd->type != nullptr && pd->type->is_reference()) {
-                    ce_val_t rv;
-                    rv.kind    = ce_val_t::kind_t::ptr_v;
-                    rv.ptr_obj = alloc_obj(args[i]);
-                    fr.locals[pd] = alloc_obj(std::move(rv));
+                    if (pd->type->pointee != nullptr && pd->type->pointee->is_array()
+                        && args[i].kind == ce_val_t::kind_t::ptr_v && args[i].ptr_obj >= 0) {
+                        fr.locals[pd] = alloc_obj(args[i]);
+                    } else {
+                        ce_val_t rv;
+                        rv.kind       = ce_val_t::kind_t::ptr_v;
+                        rv.ptr_obj    = alloc_obj(args[i]);
+                        fr.locals[pd] = alloc_obj(std::move(rv));
+                    }
                 } else {
                     fr.locals[pd] = alloc_obj(args[i]);
                 }
@@ -570,10 +601,15 @@ private:
             const decl_t* pd = fn->fn.params != nullptr ? fn->fn.params[i] : nullptr;
             if (pd != nullptr) {
                 if (pd->type != nullptr && pd->type->is_reference()) {
-                    ce_val_t rv;
-                    rv.kind    = ce_val_t::kind_t::ptr_v;
-                    rv.ptr_obj = alloc_obj(args[i]);
-                    fr.locals[pd] = alloc_obj(std::move(rv));
+                    if (pd->type->pointee != nullptr && pd->type->pointee->is_array()
+                        && args[i].kind == ce_val_t::kind_t::ptr_v && args[i].ptr_obj >= 0) {
+                        fr.locals[pd] = alloc_obj(args[i]);
+                    } else {
+                        ce_val_t rv;
+                        rv.kind       = ce_val_t::kind_t::ptr_v;
+                        rv.ptr_obj    = alloc_obj(args[i]);
+                        fr.locals[pd] = alloc_obj(std::move(rv));
+                    }
                 } else {
                     fr.locals[pd] = alloc_obj(args[i]);
                 }
@@ -1096,6 +1132,54 @@ private:
                 std::string_view fnm = m_in.view(fn->name);
                 if (fnm == "__builtin_is_constant_evaluated")
                     return make_int(1, m_tu.types.bool_ty());
+                if (fnm == "__builtin_constant_p" && e->aux >= 1u) {
+                    std::string saved_err = m_err;
+                    m_err.clear();
+                    eval_rval(e->call.args[0]);
+                    bool ok = m_err.empty();
+                    m_err   = std::move(saved_err);
+                    return make_int(ok ? 1 : 0, m_tu.types.int_ty());
+                }
+                if (e->aux >= 3u && (fnm == "__builtin_add_overflow" || fnm == "__builtin_sub_overflow"
+                                     || fnm == "__builtin_mul_overflow")) {
+                    ce_val_t av = eval_rval(e->call.args[0]);
+                    ce_val_t bv = eval_rval(e->call.args[1]);
+                    ce_val_t pv = eval_rval(e->call.args[2]);
+                    if (!m_err.empty()) return {};
+                    type_t* dst_ty = e->call.args[2]->type->non_ref()->is_pointer()
+                                         ? e->call.args[2]->type->non_ref()->pointee->unq
+                                         : m_tu.types.llong_ty();
+                    bool dst_u = !dst_ty->is_signed();
+                    u64  au    = static_cast<u64>(av.ival);
+                    u64  bu    = static_cast<u64>(bv.ival);
+                    u64  ru    = fnm == "__builtin_add_overflow" ? (au + bu)
+                                 : (fnm == "__builtin_sub_overflow" ? (au - bu) : (au * bu));
+                    bool ovf   = false;
+                    if (dst_u) {
+                        if (fnm == "__builtin_add_overflow")      ovf = (ru < au);
+                        else if (fnm == "__builtin_sub_overflow") ovf = (au < bu);
+                        else                                      ovf = (au != 0u && (ru / au) != bu);
+                        if (dst_ty->size < 8u && (ru >> (dst_ty->size * 8u)) != 0u)
+                            ovf = true;
+                    } else {
+                        i64 ai = av.ival;
+                        i64 bi = bv.ival;
+                        i64 ri = static_cast<i64>(ru);
+                        if (fnm == "__builtin_add_overflow")
+                            ovf = ((ai > 0 && bi > 0 && ri < 0) || (ai < 0 && bi < 0 && ri >= 0));
+                        else if (fnm == "__builtin_sub_overflow")
+                            ovf = ((ai >= 0 && bi < 0 && ri < 0) || (ai < 0 && bi > 0 && ri >= 0));
+                        else
+                            ovf = (ai != 0 && ((bi == (-9223372036854775807LL - 1LL) && ai == -1)
+                                               || (ri / ai) != bi));
+                    }
+                    ce_val_t rv = make_int(static_cast<i64>(ru), dst_ty);
+                    if (pv.kind == ce_val_t::kind_t::ptr_v && pv.ptr_obj >= 0
+                        && static_cast<std::size_t>(pv.ptr_obj) < m_store.size()) {
+                        m_store[static_cast<std::size_t>(pv.ptr_obj)] = rv;
+                    }
+                    return make_int(ovf ? 1 : 0, m_tu.types.bool_ty());
+                }
                 if (e->aux >= 1u && (fnm == "__builtin_popcount" || fnm == "__builtin_popcountl"
                                      || fnm == "__builtin_popcountll" || fnm == "__builtin_popcountg")) {
                     ce_val_t av = eval_rval(e->call.args[0]);
@@ -1239,7 +1323,18 @@ private:
         case binary_op_t::spaceship: {
             bool less = uns ? (lu < ru) : (l.ival < r.ival);
             bool eq   = (lu == ru);
-            return make_int(less ? -1 : (eq ? 0 : 1), res_ty);
+            i64  ord  = less ? -1 : (eq ? 0 : 1);
+            if (res_ty != nullptr && res_ty->is_record() && res_ty->record != nullptr
+                && res_ty->record->field_count == 1u) {
+                ce_val_t agg;
+                agg.kind = ce_val_t::kind_t::agg_v;
+                agg.ty   = res_ty;
+                const field_t& f0 = res_ty->record->fields[0];
+                agg.elems.push_back(make_int(ord, f0.type));
+                agg.field_by_off[f0.byte_offset] = 0u;
+                return agg;
+            }
+            return make_int(ord, res_ty);
         }
         case binary_op_t::eq:        return make_int((lu == ru) ? 1 : 0, res_ty);
         case binary_op_t::ne:      return make_int((lu != ru) ? 1 : 0, res_ty);

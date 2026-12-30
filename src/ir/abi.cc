@@ -252,6 +252,8 @@ val_ty_t lower_scalar_type(const type_t* ty) noexcept {
     case type_kind_t::ulong_ty:
     case type_kind_t::llong_ty:
     case type_kind_t::ullong_ty:  return val_ty_t::i64;
+    case type_kind_t::int128_ty:
+    case type_kind_t::uint128_ty: return val_ty_t::i128;
     case type_kind_t::float_ty:   return val_ty_t::f32;
     case type_kind_t::double_ty:
     case type_kind_t::ldouble_ty:

@@ -96,8 +96,8 @@ private:
     bool eval_const_scalar(const expr_t* e, u64& out_u64, double& out_f64, bool& is_fp);
     bool eval_const_reloc(const expr_t* e, bool& is_func, u32& target_id, i64& addend);
     bool is_const_init_expr(const type_t* ty, const expr_t* init);
-    void write_const_at(global_t& g, u64 off, type_t* ty, const expr_t* init);
-    void fill_global_init(global_t& g, type_t* ty, const expr_t* init);
+    void write_const_at(u32 gid, u64 off, type_t* ty, const expr_t* init);
+    void fill_global_init(u32 gid, type_t* ty, const expr_t* init);
 
     // Per-function IR builder helpers.
     func_t& cur_fn() noexcept { return m_mod.funcs[m_cur_fn]; }
@@ -167,6 +167,7 @@ private:
     std::unordered_map<decl_t*, u32>     m_func_map;
     std::unordered_map<std::string, u32> m_func_by_name;
     std::unordered_set<u32>              m_lowered_funcs;
+    std::vector<decl_t*>                 m_pending_funcs;
     std::unordered_map<decl_t*, u32>     m_global_map;
     std::unordered_map<std::string, u32> m_global_by_name;
     std::unordered_set<u32>              m_inited_globals;

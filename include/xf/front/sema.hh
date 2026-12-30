@@ -3,6 +3,7 @@
 #include <deque>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "xf/front/ast.hh"
@@ -55,12 +56,51 @@ public:
     ns_decl_t*     lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept;
     decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
     template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
+    void             collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
+                                                    std::vector<template_decl_t*>& out) const;
     decl_t*        lookup_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
     template_decl_t* lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
 
     void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
+    void           add_live_nested(record_decl_t* rec, decl_t* d) { m_live_nested[rec].push_back(d); }
+    void           clear_live_nested(record_decl_t* rec) { m_live_nested.erase(rec); }
+    void           add_live_member_tmpl(record_decl_t* rec, template_decl_t* mt) {
+        auto& vec = m_live_member_tmpls[rec];
+        if (mt->kind == tmpl_kind_t::func_tmpl) {
+            for (template_decl_t* h : vec) {
+                if (h->kind == tmpl_kind_t::func_tmpl && h->name == mt->name) {
+                    template_decl_t* tail = h;
+                    while (tail->next_overload != nullptr) {
+                        if (tail == mt)
+                            return;
+                        tail = tail->next_overload;
+                    }
+                    if (tail != mt)
+                        tail->next_overload = mt;
+                    return;
+                }
+            }
+        }
+        vec.push_back(mt);
+    }
+    void           clear_live_member_tmpls(record_decl_t* rec) { m_live_member_tmpls.erase(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
     record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
+    std::vector<record_decl_t*> swap_class_stack(record_decl_t* rec) {
+        std::vector<record_decl_t*> saved;
+        saved.swap(m_class_stack);
+        if (rec != nullptr) {
+            std::vector<record_decl_t*> chain;
+            for (record_decl_t* r = rec; r != nullptr; r = r->parent_rec)
+                chain.push_back(r);
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+                m_class_stack.push_back(*it);
+        }
+        return saved;
+    }
+    void restore_class_stack(std::vector<record_decl_t*>&& saved) noexcept {
+        m_class_stack.swap(saved);
+    }
 
     void set_extern_c(bool on) noexcept { m_extern_c = on; }
     bool in_extern_c() const noexcept { return m_extern_c; }
@@ -76,6 +116,7 @@ public:
     decl_t*          lookup_tag_current(sym_id_t name) const noexcept;
     decl_t*          lookup_type(sym_id_t name) const noexcept;
     template_decl_t* lookup_template(sym_id_t name) const noexcept;
+    bool             has_local_template(sym_id_t name) const noexcept;
     bool             is_typedef(sym_id_t name) const noexcept;
     bool             is_type_name(sym_id_t name) const noexcept;
     bool             is_namespace_name(sym_id_t name) const noexcept;
@@ -84,12 +125,14 @@ public:
 
     // Phase-1 lookup timestamp guard (for two-phase template lookup) & ADL.
     u32  current_decl_seq() const noexcept { return m_decl_seq; }
+    u32  phase1_max_seq() const noexcept { return m_phase1_max_seq; }
+    u32  phase1_inst_start() const noexcept { return m_phase1_inst_start; }
     void set_phase1_seq_guard(u32 max_seq, u32 inst_start_seq) noexcept {
         m_phase1_max_seq    = max_seq;
         m_phase1_inst_start = inst_start_seq;
     }
     bool visible_in_phase1(const decl_t* d) const noexcept {
-        if (d == nullptr || m_phase1_max_seq == 0u)
+        if (d == nullptr || m_phase1_max_seq == 0u || d->kind == decl_kind_t::param_decl)
             return true;
         return d->decl_seq <= m_phase1_max_seq || d->decl_seq >= m_phase1_inst_start;
     }
@@ -118,6 +161,8 @@ public:
     // Template instantiation callbacks (wired by active parser_t).
     void set_active_parser(parser_t* p) noexcept { m_active_parser = p; }
     parser_t* active_parser() const noexcept { return m_active_parser; }
+    void ensure_lazy_defined(decl_t* d);
+    void ensure_record_complete(record_decl_t* rec, span_t sp = {}) const;
 
     // Synthesize defaulted C++20 `operator==` and `operator<=>`.
     void synthesize_defaulted_comparisons(record_decl_t* rec);
@@ -126,7 +171,12 @@ public:
         m_current_func     = fn;
         m_func_scope_depth = m_depth;
     }
+    void    restore_current_func(decl_t* fn, u32 depth) noexcept {
+        m_current_func     = fn;
+        m_func_scope_depth = depth;
+    }
     decl_t* current_func() const noexcept { return m_current_func; }
+    u32     func_scope_depth() const noexcept { return m_func_scope_depth; }
 
     void set_speculating(bool on) noexcept {
         m_speculating = on;
@@ -139,6 +189,7 @@ public:
     void set_in_unevaluated(bool on) noexcept { m_in_unevaluated = on; }
     bool in_unevaluated() const noexcept { return m_in_unevaluated; }
     void set_in_tmpl_bind_scope(bool on) noexcept { m_in_tmpl_bind_scope = on; }
+    bool in_tmpl_bind_scope() const noexcept { return m_in_tmpl_bind_scope; }
 
     u32  inst_depth() const noexcept { return m_inst_depth; }
     void push_inst_depth() noexcept { ++m_inst_depth; }
@@ -221,6 +272,7 @@ public:
 
     type_t* deduce_auto_type(type_t* pattern, const expr_t* init, span_t sp);
     expr_t* implicit_convert(expr_t* src, type_t* dst, span_t sp);
+    expr_t* contextual_to_bool(expr_t* src, span_t sp);
 
     expr_t* check_return(expr_t* value, span_t sp);
     bool check_assignable(type_t* dst, const expr_t* src, span_t sp, std::string_view context);
@@ -261,6 +313,8 @@ private:
     std::deque<binding_t*>            m_scope_head;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
     std::vector<record_decl_t*>       m_class_stack;
+    std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
+    std::unordered_map<record_decl_t*, std::vector<template_decl_t*>> m_live_member_tmpls;
     ns_decl_t*                        m_current_ns        = nullptr;
     u32                               m_depth             = 0;
     u32                               m_func_scope_depth  = 0;

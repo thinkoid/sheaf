@@ -423,6 +423,7 @@ enum decl_flag_t : u32 {
     df_explicit_obj     = 1u << 23, // C++23 deducing this (`this Self&& self`)
     df_is_template_inst = 1u << 24,
     df_consteval_if_neg = 1u << 25,
+    df_lazy_active      = 1u << 26,
 };
 
 enum class cxx_op_t : u8 {
@@ -492,16 +493,26 @@ struct ns_member_t {
     ns_member_t*     next   = nullptr;
 };
 
+struct ns_hash_slot_t {
+    sym_id_t         name   = sym_invalid;
+    decl_t*          decl   = nullptr;
+    ns_decl_t*       sub_ns = nullptr;
+    template_decl_t* tmpl   = nullptr;
+};
+
 struct ns_decl_t {
-    sym_id_t     name           = sym_invalid;
-    ns_decl_t*   parent         = nullptr;
-    bool         is_inline      = false;
-    bool         is_anonymous   = false;
-    span_t       span{};
-    ns_member_t* members        = nullptr;
-    ns_decl_t**  using_ns       = nullptr;
-    u32          using_ns_count = 0;
-    u32          using_ns_cap   = 0;
+    sym_id_t        name           = sym_invalid;
+    ns_decl_t*      parent         = nullptr;
+    bool            is_inline      = false;
+    bool            is_anonymous   = false;
+    span_t          span{};
+    ns_member_t*    members        = nullptr;
+    ns_hash_slot_t* hash_slots     = nullptr;
+    u32             hash_cap       = 0;
+    u32             hash_count     = 0;
+    ns_decl_t**     using_ns       = nullptr;
+    u32             using_ns_count = 0;
+    u32             using_ns_cap   = 0;
 };
 
 struct structured_binding_data_t {
@@ -534,16 +545,17 @@ struct decl_t {
     template_inst_info_t* tmpl_info     = nullptr;
 
     struct fn_decl_data_t {
-        decl_t**     params;
-        u32          param_count;
-        stmt_t*      body;
-        expr_t**     default_args;
-        ctor_init_t* ctor_inits;
-        u32          ctor_init_count;
-        u32          body_tok_start;
-        u32          body_tok_end;
-        u32          init_tok_start;
-        u32          init_tok_end;
+        decl_t**           params;
+        u32                param_count;
+        stmt_t*            body;
+        expr_t**           default_args;
+        ctor_init_t*       ctor_inits;
+        u32                ctor_init_count;
+        u32                body_tok_start;
+        u32                body_tok_end;
+        u32                init_tok_start;
+        u32                init_tok_end;
+        lazy_method_env_t* lazy_env;
     };
 
     union {

@@ -146,6 +146,8 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
+    if (d->fn.body != nullptr || d->is_defaulted())
+        m_pending_funcs.push_back(d);
 
     return fid;
 }
@@ -178,6 +180,8 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
+    if (d->fn.body != nullptr || d->is_defaulted())
+        m_pending_funcs.push_back(d);
 
     return fid;
 }
@@ -831,7 +835,7 @@ void lowerer_t::emit_all_record_abi() {
             decl_t* m = rec->methods[i];
             if (m == nullptr || m->is_deleted() || m->is_pure())
                 continue;
-            if (m->fn.body != nullptr || m->is_defaulted())
+            if (m->fn.body != nullptr || (m->is_defaulted() && m->is_virtual() && should_emit_record_metadata(rec)))
                 lower_func_body(m);
         }
 
@@ -1143,14 +1147,36 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         }
     }
 
-    // Implicit/defaulted copy constructor?
-    bool is_default_copy = ctor->is_defaulted() && ctor->fn.body == nullptr && ctor->fn.param_count == 1u
+    // Implicit/defaulted copy or move constructor?
+    bool is_default_copy = ctor->is_defaulted() && ctor->fn.body == nullptr
+                        && ctor->type != nullptr && ctor->type->is_func() && ctor->type->fn.param_count == 1u
                         && ctor->type->fn.params[0]->is_lvalue_ref()
+                        && ctor->type->fn.params[0]->pointee->unq == rec->self_type;
+    bool is_default_move = ctor->is_defaulted() && ctor->fn.body == nullptr
+                        && ctor->type != nullptr && ctor->type->is_func() && ctor->type->fn.param_count == 1u
+                        && ctor->type->fn.params[0]->is_rvalue_ref()
                         && ctor->type->fn.params[0]->pointee->unq == rec->self_type;
 
     u32 copy_src_ptr = invalid_id;
-    if (is_default_copy && ctor->fn.params != nullptr && ctor->fn.params[0] != nullptr)
-        copy_src_ptr = emit_load(val_ty_t::ptr, m_local_slots[ctor->fn.params[0]], 8u);
+    if (is_default_copy || is_default_move) {
+        if (ctor->fn.param_count >= 1u && ctor->fn.params != nullptr && ctor->fn.params[0] != nullptr) {
+            copy_src_ptr = emit_load(val_ty_t::ptr, m_local_slots[ctor->fn.params[0]], 8u);
+        } else {
+            // Synthesized implicit copy/move ctor has no param_decl; bind the ABI param directly!
+            inst_t p;
+            p.op        = op_t::param;
+            p.ty        = val_ty_t::ptr;
+            p.target_id = pidx++;
+            copy_src_ptr = emit(std::move(p));
+        }
+    }
+
+    // Defaulted copy/move ctor on a union (e.g. `std::__variant_detail::__union`) copies the raw object bytes!
+    if ((is_default_copy || is_default_move) && rec->is_union && copy_src_ptr != invalid_id) {
+        emit_memcpy(m_this_val, copy_src_ptr, emit_const_int(val_ty_t::i64, std::max<u64>(1u, rec->size)), rec->align);
+        finish_fn_blocks();
+        return;
+    }
 
     auto find_base_init = [&](record_decl_t* bcls) -> const ctor_init_t* {
         for (u32 i = 0; i < ctor->fn.ctor_init_count; ++i) {
@@ -1223,19 +1249,26 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                                    std::span<expr_t* const>(bi->init_expr->ctor.args, bi->init_expr->ctor.arg_count),
                                    true, sub_vtt);
             }
-        } else if (is_default_copy && b->copy_ctor != nullptr) {
-            u32    sb  = bs.offset == 0u ? copy_src_ptr
-                                         : emit_gep_bytes(copy_src_ptr, emit_const_int(val_ty_t::i64, bs.offset));
-            u32    cid = ensure_ctor(b->copy_ctor, ctor_kind_t::base);
-            inst_t ci;
-            ci.op        = op_t::call;
-            ci.ty        = val_ty_t::void_ty;
-            ci.target_id = cid;
-            ci.ops.push_back(bptr);
-            if (sub_vtt != invalid_id)
-                ci.ops.push_back(sub_vtt);
-            ci.ops.push_back(sb);
-            emit_call_or_invoke(std::move(ci));
+        } else if ((is_default_copy || is_default_move) && copy_src_ptr != invalid_id) {
+            u32     sb    = bs.offset == 0u ? copy_src_ptr
+                                            : emit_gep_bytes(copy_src_ptr, emit_const_int(val_ty_t::i64, bs.offset));
+            decl_t* bctor = (is_default_move && b->move_ctor != nullptr && !b->move_ctor->is_deleted())
+                                ? b->move_ctor
+                                : b->copy_ctor;
+            if (bctor != nullptr && !bctor->is_deleted()) {
+                u32    cid = ensure_ctor(bctor, ctor_kind_t::base);
+                inst_t ci;
+                ci.op        = op_t::call;
+                ci.ty        = val_ty_t::void_ty;
+                ci.target_id = cid;
+                ci.ops.push_back(bptr);
+                if (sub_vtt != invalid_id)
+                    ci.ops.push_back(sub_vtt);
+                ci.ops.push_back(sb);
+                emit_call_or_invoke(std::move(ci));
+            } else if (!b->is_empty && b->size > 0u) {
+                emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, b->size), b->align);
+            }
         } else if (b->default_ctor != nullptr) {
             lower_construct_at(bptr, b->default_ctor, {}, true, sub_vtt);
         }
@@ -1271,28 +1304,66 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
     }
 
     // Step D: Initialize non-static data members in declaration order.
-    for (u32 fi = 0; fi < rec->field_count; ++fi) {
-        const field_t& f    = rec->fields[fi];
-        u32            fptr = f.byte_offset == 0u ? m_this_val
-                                                  : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
-
-        const ctor_init_t* mi = nullptr;
+    auto find_ctor_init = [&](const field_t* fld) -> const ctor_init_t* {
         for (u32 ci = 0; ci < ctor->fn.ctor_init_count; ++ci) {
-            if (ctor->fn.ctor_inits[ci].field == &f) {
-                mi = &ctor->fn.ctor_inits[ci];
-                break;
+            if (ctor->fn.ctor_inits[ci].field == fld)
+                return &ctor->fn.ctor_inits[ci];
+        }
+        return nullptr;
+    };
+    auto lower_field_init = [&](u32 fptr, const field_t& f, const expr_t* init_ex) {
+        if (f.is_bitfield) {
+            u32 v = lower_expr(init_ex);
+            store_lval(lval_t{fptr, f.type, &f, false}, v, init_ex->type);
+        } else {
+            lower_local_init(fptr, f.type, init_ex);
+        }
+        emit_temp_cleanups();
+    };
+    auto lower_anon_sub_inits = [&](auto&& self, u32 base_ptr, record_decl_t* anon_rec) -> bool {
+        bool any = false;
+        for (u32 si = 0; si < anon_rec->field_count; ++si) {
+            const field_t& sf   = anon_rec->fields[si];
+            u32            sfpt = sf.byte_offset == 0u
+                                      ? base_ptr
+                                      : emit_gep_bytes(base_ptr, emit_const_int(val_ty_t::i64, sf.byte_offset));
+            if (const ctor_init_t* smi = find_ctor_init(&sf); smi != nullptr && smi->init_expr != nullptr) {
+                lower_field_init(sfpt, sf, smi->init_expr);
+                any = true;
+            } else if (sf.name == sym_invalid && sf.type->is_record() && sf.type->record != nullptr) {
+                if (self(self, sfpt, sf.type->record))
+                    any = true;
+            } else if (sf.default_init != nullptr) {
+                lower_field_init(sfpt, sf, sf.default_init);
+                any = true;
             }
         }
+        return any;
+    };
+
+    for (u32 fi = 0; fi < rec->field_count; ++fi) {
+        const field_t&     f    = rec->fields[fi];
+        u32                fptr = f.byte_offset == 0u ? m_this_val
+                                                      : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
+        const ctor_init_t* mi   = find_ctor_init(&f);
 
         if (mi != nullptr && mi->init_expr != nullptr) {
-            lower_local_init(fptr, f.type, mi->init_expr);
-            emit_temp_cleanups();
-        } else if (is_default_copy && copy_src_ptr != invalid_id) {
+            lower_field_init(fptr, f, mi->init_expr);
+        } else if (f.name == sym_invalid && f.type->is_record() && f.type->record != nullptr
+                   && !(is_default_copy || is_default_move)
+                   && lower_anon_sub_inits(lower_anon_sub_inits, fptr, f.type->record)) {
+            // Anonymous struct/union sub-fields initialized via member-initializer list (e.g. `basic_string::__long`).
+        } else if ((is_default_copy || is_default_move) && copy_src_ptr != invalid_id) {
             u32 sf = f.byte_offset == 0u ? copy_src_ptr
                                          : emit_gep_bytes(copy_src_ptr, emit_const_int(val_ty_t::i64, f.byte_offset));
-            if (f.type->is_record() && f.type->record != nullptr && !f.type->record->is_trivially_copyable
-                && f.type->record->copy_ctor != nullptr) {
-                u32    cid = ensure_ctor(f.type->record->copy_ctor, ctor_kind_t::complete);
+            decl_t* sub_ctor = nullptr;
+            if (f.type->is_record() && f.type->record != nullptr && !f.type->record->is_trivially_copyable) {
+                sub_ctor = (is_default_move && f.type->record->move_ctor != nullptr && !f.type->record->move_ctor->is_deleted())
+                               ? f.type->record->move_ctor
+                               : f.type->record->copy_ctor;
+            }
+            if (sub_ctor != nullptr && !sub_ctor->is_deleted()) {
+                u32    cid = ensure_ctor(sub_ctor, ctor_kind_t::complete);
                 inst_t cc;
                 cc.op        = op_t::call;
                 cc.ty        = val_ty_t::void_ty;
@@ -1300,14 +1371,13 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 cc.ops.push_back(fptr);
                 cc.ops.push_back(sf);
                 emit_call_or_invoke(std::move(cc));
-            } else {
+            } else if (!(f.type->is_record() && f.type->record != nullptr && f.type->record->is_empty)) {
                 emit_memcpy(fptr, sf, emit_const_int(val_ty_t::i64, std::max<u64>(1u, f.type->size)), f.type->align);
             }
         } else if (f.default_init != nullptr) {
-            lower_local_init(fptr, f.type, f.default_init);
-            emit_temp_cleanups();
-        } else if (f.type->is_record() && f.type->record != nullptr && f.type->record->default_ctor != nullptr
-                   && !f.type->record->is_trivially_copyable) {
+            lower_field_init(fptr, f, f.default_init);
+        } else if (!rec->is_union && f.type->is_record() && f.type->record != nullptr
+                   && f.type->record->default_ctor != nullptr && !f.type->record->is_trivial) {
             lower_construct_at(fptr, f.type->record->default_ctor, {});
         }
 
@@ -1443,20 +1513,22 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
     if (dtor->fn.body != nullptr)
         lower_stmt(dtor->fn.body);
 
-    // 3. Destroy non-static data members in reverse declaration order.
-    for (u32 fi = rec->field_count; fi > 0u; --fi) {
-        const field_t& f = rec->fields[fi - 1u];
-        if (f.type->is_record() && f.type->record != nullptr
-            && !f.type->record->is_trivially_destructible && f.type->record->dtor != nullptr) {
-            u32    fp  = f.byte_offset == 0u ? m_this_val
-                                             : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
-            u32    df  = ensure_dtor(f.type->record->dtor, dtor_kind_t::complete);
-            inst_t ci;
-            ci.op        = op_t::call;
-            ci.ty        = val_ty_t::void_ty;
-            ci.target_id = df;
-            ci.ops.push_back(fp);
-            emit(std::move(ci));
+    // 3. Destroy non-static data members in reverse declaration order (ISO C++ [class.dtor]/13: never for unions).
+    if (!rec->is_union) {
+        for (u32 fi = rec->field_count; fi > 0u; --fi) {
+            const field_t& f = rec->fields[fi - 1u];
+            if (f.type->is_record() && f.type->record != nullptr
+                && !f.type->record->is_trivially_destructible && f.type->record->dtor != nullptr) {
+                u32    fp  = f.byte_offset == 0u ? m_this_val
+                                                 : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
+                u32    df  = ensure_dtor(f.type->record->dtor, dtor_kind_t::complete);
+                inst_t ci;
+                ci.op        = op_t::call;
+                ci.ty        = val_ty_t::void_ty;
+                ci.target_id = df;
+                ci.ops.push_back(fp);
+                emit(std::move(ci));
+            }
         }
     }
 
@@ -1496,6 +1568,15 @@ u32 lowerer_t::lower_construct_at(u32                      dst_ptr,
                                   u32                      vtt_ptr) {
     if (ctor == nullptr)
         return dst_ptr;
+
+    // ISO C++ [dcl.init]/8: value-initialization `T()` of a class/union with a defaulted (non-user-provided)
+    // default constructor zero-initializes the object first (e.g. `libc++` `basic_string() : __rep_() {}`!).
+    if (args.empty() && !is_base && ctor->is_defaulted() && ctor->fn.body == nullptr
+        && ctor->parent_rec != nullptr && !ctor->parent_rec->is_empty) {
+        emit_memset(dst_ptr, emit_const_int(val_ty_t::i8, 0u),
+                    emit_const_int(val_ty_t::i64, std::max<u64>(1u, ctor->parent_rec->size)),
+                    ctor->parent_rec->align);
+    }
 
     ctor_kind_t ck      = is_base ? ctor_kind_t::base : ctor_kind_t::complete;
     bool        has_vtt = is_base && ctor->parent_rec != nullptr && ctor->parent_rec->has_virtual_bases;
@@ -2311,7 +2392,7 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
 
     bool needs_dtor = d->type->is_record() && d->type->record != nullptr && !d->type->record->is_trivially_destructible;
     if (d->init != nullptr && is_const_init_expr(d->type, d->init) && !needs_dtor) {
-        fill_global_init(m_mod.globals[gid], d->type, d->init);
+        fill_global_init(gid, d->type, d->init);
         return;
     }
 

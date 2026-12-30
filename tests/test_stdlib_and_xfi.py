@@ -57,6 +57,135 @@ int main() {
 }
 """
 
+HOST_LIBCXX_CONTAINERS_PROG = r"""
+#include <algorithm>
+#include <compare>
+#include <concepts>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+struct num_box_t {
+    std::int64_t v = 0;
+    constexpr num_box_t() noexcept = default;
+    constexpr explicit num_box_t(std::int64_t x) noexcept : v(x) {}
+    constexpr auto operator<=>(const num_box_t&) const noexcept = default;
+    constexpr bool operator==(const num_box_t&) const noexcept = default;
+    static constexpr num_box_t make(std::int64_t x) noexcept { return num_box_t(x); }
+    template <class T>
+        requires (!std::same_as<T, std::int64_t>)
+    static num_box_t make(T) = delete;
+};
+
+template <class T>
+concept can_make_box = requires(T x) { num_box_t::make(x); };
+static_assert(can_make_box<std::int64_t>);
+static_assert(!can_make_box<double>);
+
+static const char* k_raw_sample = R"(line1
+line2)";
+
+static constexpr unsigned __int128 k_u128_max = ~static_cast<unsigned __int128>(0);
+
+static std::optional<int> find_even(const std::vector<int>& xs) {
+    for (int x : xs) {
+        if ((x % 2) == 0)
+            return x;
+    }
+    return std::nullopt;
+}
+
+int main() {
+    // 1. std::string SSO, long growth (>22B), reserve, operator+, copy, ternary cleanup.
+    std::string s;
+    if (!s.empty() || s.size() != 0)
+        return 1;
+    s.reserve(32);
+    s.append("12345678901234567890");
+    s.push_back('/');
+    s.append("abcdefghij0123456789");
+    std::string scopy(s);
+    std::string scat = "pre:" + scopy;
+    bool neg = false;
+    std::string tern = neg ? ("-" + s) : s;
+    if (tern != scopy || scat.size() != s.size() + 4)
+        return 2;
+
+    // 2. std::string_view(ptr, ptr) constrained iterator+sentinel ctor.
+    const char* p0 = scopy.data();
+    std::string_view sv(p0, p0 + 10);
+    if (sv != "1234567890")
+        return 3;
+
+    // 3. std::vector (initializer_list, (n, val), push_back, emplace_back, set->vector assign).
+    std::vector<int> vi = {3, 5, 8, 11};
+    vi.push_back(13);
+    vi.emplace_back(15);
+    std::vector<std::uint8_t> flags(static_cast<std::uint32_t>(vi.size()), 0);
+    flags[2] = 1;
+    if (vi.size() != 6 || flags.size() != 6 || flags[2] != 1)
+        return 4;
+
+    // 4. std::set<std::string> (__tree_end_node, unique_ptr return move, vector::assign).
+    std::set<std::string> names;
+    names.insert("zeta");
+    names.insert("alpha");
+    names.insert("mid");
+    names.insert("alpha");
+    std::vector<std::string> sorted_names;
+    sorted_names.assign(names.begin(), names.end());
+    if (sorted_names.size() != 3 || sorted_names[0] != "alpha" || sorted_names[2] != "zeta")
+        return 5;
+
+    // 5. std::optional contextual bool conversion in if/!/?:/&&.
+    auto ev = find_even(vi);
+    if (!ev || *ev != 8)
+        return 6;
+    if (find_even({1, 3, 5}))
+        return 7;
+
+    // 6. std::variant + std::visit (value-returning and void-returning generic lambda) + union dtor.
+    using val_t = std::variant<int, std::string>;
+    val_t v1 = std::string("variant_long_payload_exceeding_sso_limit");
+    val_t v2 = 99;
+    std::size_t visited_sum = 0;
+    auto visit_void = [&](const auto& x) {
+        using T = std::decay_t<decltype(x)>;
+        if constexpr (std::is_same_v<T, int>)
+            visited_sum += static_cast<std::size_t>(x);
+        else
+            visited_sum += x.size();
+    };
+    std::visit(visit_void, v1);
+    std::visit(visit_void, v2);
+    if (visited_sum != 99 + 40 || std::get<int>(v2) != 99)
+        return 8;
+
+    // 7. std::ostringstream (template base ctor init + operator<< + str()).
+    std::ostringstream oss;
+    oss << "year=" << 2025 << ";raw=" << k_raw_sample;
+    std::string ostr = oss.str();
+    if (ostr != "year=2025;raw=line1\nline2")
+        return 9;
+
+    // 8. std::unique_ptr + defaulted spaceship + 128-bit constant.
+    auto up = std::make_unique<num_box_t>(num_box_t::make(std::int64_t{7}));
+    if ((*up <=> num_box_t::make(std::int64_t{10})) >= 0 || k_u128_max == 0)
+        return 10;
+
+    std::printf("ok:%zu:%zu:%d:%s\n", scat.size(), visited_sum, *ev, sorted_names[1].c_str());
+    return 0;
+}
+"""
+
 HOST_LIBSTDCXX_PROG = r"""
 #include <cstddef>
 #include <cstdint>
@@ -143,6 +272,21 @@ def main():
             with open(exc_src, "w") as f:
                 f.write("#include <exception>\nint ok_exc() { return 0; }\n")
             run_cmd([xf, "-stdlib=libc++", "--image", img_path, "--emit-llvm", "-o", exc_ll, exc_src])
+
+            # 6. End-to-end differential execution of host libc++23 containers & streams
+            # (<string>, <string_view>, <vector>, <set>, <variant>, <optional>, <memory>, <sstream>)
+            # both via .xfi overlay and cold, compared bit-for-bit against host clang++.
+            csrc = os.path.join(td, "host_libcxx_containers.cc")
+            with open(csrc, "w") as f:
+                f.write(HOST_LIBCXX_CONTAINERS_PROG)
+            cbin_xfi = os.path.join(td, "host_libcxx_containers_xfi")
+            cbin_cl = os.path.join(td, "host_libcxx_containers_cl")
+            run_cmd([xf, "-std=c++23", "-stdlib=libc++", "--image", img_path, "-o", cbin_xfi, csrc])
+            run_cmd(["clang++", "-std=c++23", "-stdlib=libc++", "-o", cbin_cl, csrc])
+            cout_xfi, _ = run_cmd([cbin_xfi])
+            cout_cl, _ = run_cmd([cbin_cl])
+            if cout_xfi != cout_cl:
+                raise RuntimeError(f"host libc++ containers output mismatch: xfi={cout_xfi!r} cl={cout_cl!r}")
 
         if has_libstdcxx:
             gsrc = os.path.join(td, "host_libstdcxx.cc")

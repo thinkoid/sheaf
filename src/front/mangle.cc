@@ -203,8 +203,13 @@ public:
         else if (rec->parent_ns != nullptr)
             collect_ns_chain(rec->parent_ns, out);
         scope_item_t si;
-        si.name      = record_leaf_name(rec);
-        si.tmpl_info = rec->tmpl_info;
+        si.name = record_leaf_name(rec);
+        // Out-of-line nested non-template class inside a class template (e.g. `basic_ostream<C,T>::sentry`)
+        // carries `tmpl_info` only to drive on-demand completion, NOT its own template argument list!
+        bool is_ool_nested_nontmpl = (rec->tmpl_info != nullptr && rec->tmpl_info->primary != nullptr
+                                      && rec->parent_rec != nullptr && rec->parent_rec->tmpl_info != nullptr
+                                      && rec->tmpl_info->primary->parent_rec == rec->parent_rec);
+        si.tmpl_info               = is_ool_nested_nontmpl ? nullptr : rec->tmpl_info;
         out.push_back(std::move(si));
     }
 
@@ -312,7 +317,8 @@ public:
 
         m_out.append(leaf_encoded.data(), leaf_encoded.size());
         if (leaf_ti != nullptr) {
-            add_sub(prefix_leaf_key);
+            if (record_leaf_sub)
+                add_sub(prefix_leaf_key);
             encode_template_args_inplace(leaf_ti);
         }
         m_out.push_back('E');
@@ -559,6 +565,21 @@ public:
                 arity -= 1u;
             std::string_view code = operator_code(d->op_kind, arity);
             leaf_enc.assign(code.data(), code.size());
+        } else if (std::string_view nm = m_in.view(d->name); nm.starts_with("operator\"\"")) {
+            // Itanium ABI §5.1.6: literal operator `operator""_suf` -> `li <source-name>`.
+            std::string_view suf = nm.substr(10u);
+            while (!suf.empty() && suf.front() == ' ')
+                suf.remove_prefix(1u);
+            leaf_enc = "li";
+            append_source_name(leaf_enc, suf);
+        } else if (std::string_view nm = m_in.view(d->name); nm == "operator new") {
+            leaf_enc = "nw";
+        } else if (std::string_view nm = m_in.view(d->name); nm == "operator new[]") {
+            leaf_enc = "na";
+        } else if (std::string_view nm = m_in.view(d->name); nm == "operator delete") {
+            leaf_enc = "dl";
+        } else if (std::string_view nm = m_in.view(d->name); nm == "operator delete[]") {
+            leaf_enc = "da";
         } else {
             append_source_name(leaf_enc, m_in.view(d->name));
         }

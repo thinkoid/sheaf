@@ -283,7 +283,30 @@ bool check_constructible_types(std::span<type_t* const> args,
     }
 
     overload_res_t r = sema.resolve_overload(ctors, dummy_args);
-    if (r.best == nullptr || r.best->is_deleted())
+    if (r.best == nullptr) {
+        // Implicitly-declared default constructor when no user constructor is declared.
+        if (args.size() == 1u && !rec->has_user_ctor && rec->default_ctor == nullptr) {
+            if (require_trivial && !rec->is_trivial)
+                return false;
+            if (require_nothrow && !rec->is_trivially_copyable)
+                return false;
+            return true;
+        }
+        // Implicitly-declared copy/move constructor for trivially-copyable or un-synthesized records.
+        if (args.size() == 2u && rec->copy_ctor == nullptr && rec->move_ctor == nullptr) {
+            type_t* src_nr = args[1]->non_ref();
+            if (src_nr->is_record() && src_nr->record != nullptr
+                && (src_nr->record == rec || sema.types().is_derived_from(src_nr->record, rec))) {
+                if (require_trivial && !rec->is_trivially_copyable)
+                    return false;
+                if (require_nothrow && !rec->is_trivially_copyable)
+                    return false;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (r.best->is_deleted())
         return false;
     if (require_trivial) {
         if ((r.best->cxx_flags & df_defaulted) == 0 && (r.best->cxx_flags & df_implicit) == 0)

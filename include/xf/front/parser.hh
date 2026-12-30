@@ -20,9 +20,15 @@ public:
     type_t* parse_type_name();
 
     // Demand-driven template instantiation & concept evaluation entry points (src/front/template.cc).
-    type_t* instantiate_class_or_alias(template_decl_t* tmpl, std::span<const template_arg_t> args, span_t sp);
+    type_t* instantiate_class_or_alias(template_decl_t*                tmpl,
+                                       std::span<const template_arg_t> args,
+                                       span_t                          sp,
+                                       bool                            defer_body = false);
     decl_t* instantiate_var_template(template_decl_t* tmpl, std::span<const template_arg_t> args, span_t sp);
-    decl_t* instantiate_func_template(template_decl_t* tmpl, std::span<const template_arg_t> args, span_t sp);
+    decl_t* instantiate_func_template(template_decl_t*                tmpl,
+                                      std::span<const template_arg_t> args,
+                                      span_t                          sp,
+                                      bool                            signature_only = false);
     bool    evaluate_concept(template_decl_t* concept_d, std::span<const template_arg_t> args, span_t sp);
     bool    evaluate_requires_clause(const token_t* base, u32 tok_len, u32 start, u32 end);
     decl_t* resolve_func_template_call(template_decl_t*                tmpl_head,
@@ -39,7 +45,12 @@ public:
     bool    deduce_template_args_from_call(template_decl_t*                tmpl,
                                            std::span<const template_arg_t> explicit_args,
                                            std::span<expr_t* const>        call_args,
-                                           std::vector<template_arg_t>&    out_args);
+                                           std::vector<template_arg_t>&    out_args,
+                                           u32*                            out_spec_score = nullptr);
+
+    void    instantiate_lazy_method(decl_t* method);
+    void    instantiate_ool_method(decl_t* method);
+    void    finalize_lazy_special_members();
 
 private:
     struct parse_tx_t {
@@ -71,7 +82,8 @@ private:
         u16     storage        = sc_none;
         u32     cxx_flags      = df_none;
         u32     align_override = 0;
-        bool    is_packed      = false;
+        bool    is_packed            = false;
+        bool    is_no_unique_address = false;
         bool    has_type_spec  = false;
     };
 
@@ -141,7 +153,7 @@ private:
 
     decl_spec_t      parse_decl_specs(bool allow_ctor_no_type = false);
     type_t*          parse_record_spec(bool is_union, bool is_class = false);
-    type_t*          parse_cxx_class_spec(bool is_union, bool is_class);
+    type_t*          parse_cxx_class_spec(bool is_union, bool is_class, lazy_method_env_t* lazy_env = nullptr);
     type_t*          parse_enum_spec();
     declarator_res_t parse_declarator(type_t* base_type, bool allow_abstract,
                                       bool require_abstract = false,
@@ -158,9 +170,15 @@ private:
                                 std::vector<template_decl_t*>* out_member_tmpls = nullptr);
     bool    parse_template_param_list(std::vector<template_param_t>& out_params);
     bool    parse_template_arg_list(std::vector<template_arg_t>& out_args);
+    bool    check_param_constraints(const token_t*                    tok_base,
+                                    std::span<const template_param_t> params,
+                                    std::span<const template_arg_t>   args,
+                                    span_t                            sp);
     expr_t* parse_requires_expr();
     void    parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline = false);
-    void    parse_using_decl(std::vector<decl_t*>& out);
+    void    parse_using_decl(std::vector<decl_t*>& out,
+                             std::vector<template_decl_t*>* out_member_tmpls = nullptr,
+                             std::vector<decl_t*>*          out_methods      = nullptr);
     void    parse_extern_c(std::vector<decl_t*>& out);
     void    parse_structured_binding(const decl_spec_t& ds, std::vector<decl_t*>& out);
     void    parse_ctor_init_list(decl_t* ctor, record_decl_t* rec);
@@ -210,6 +228,7 @@ private:
     parser_t*                m_prev_active_parser = nullptr;
     std::size_t              m_pos                = 0;
     u32                      m_pending_gt         = 0; // split `>>` into two `>` in template arg lists
+    lazy_method_env_t*       m_cur_lazy_env       = nullptr;
     bool                     m_stop_at_gt         = false; // stop relational parsing at `>` inside `<...>`
     static constexpr u32     max_inst_depth       = 128u;
 

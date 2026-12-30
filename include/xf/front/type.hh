@@ -19,6 +19,7 @@ struct decl_t;
 struct expr_t;
 struct template_decl_t;
 struct template_inst_info_t;
+struct lazy_method_env_t;
 
 enum class access_t : u8 {
     pub  = 0,
@@ -93,9 +94,10 @@ struct field_t {
     u64      byte_offset    = 0;
     u16      bit_offset     = 0;
     u16      bit_width      = 0;
-    bool     is_bitfield    = false;
-    bool     is_anon_record = false;
-    bool     is_mutable     = false;
+    bool     is_bitfield          = false;
+    bool     is_anon_record       = false;
+    bool     is_mutable           = false;
+    bool     is_no_unique_address = false;
     access_t access         = access_t::pub;
     expr_t*  default_init   = nullptr;
     span_t   span{};
@@ -227,10 +229,12 @@ struct record_decl_t {
     u32             static_member_count = 0;
     decl_t**        nested_decls        = nullptr;
     u32             nested_decl_count   = 0;
-    record_decl_t** friend_classes      = nullptr;
-    u32             friend_class_count  = 0;
-    decl_t**        friend_funcs        = nullptr;
-    u32             friend_func_count   = 0;
+    record_decl_t** friend_classes          = nullptr;
+    u32             friend_class_count      = 0;
+    sym_id_t*       friend_class_tmpls      = nullptr;
+    u32             friend_class_tmpl_count = 0;
+    decl_t**        friend_funcs            = nullptr;
+    u32             friend_func_count       = 0;
 
     decl_t*          dtor         = nullptr;
     decl_t*          default_ctor = nullptr;

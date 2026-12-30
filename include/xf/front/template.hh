@@ -70,6 +70,25 @@ struct template_inst_info_t {
     i32              ret_tidx   = -1;
 };
 
+struct lazy_method_env_t {
+    const token_t*          tok_base         = nullptr;
+    u32                     tok_len          = 0;
+    u32                     decl_seq         = 0;
+    record_decl_t*          rec              = nullptr;
+    ns_decl_t*              ns               = nullptr;
+    const template_param_t* params           = nullptr;
+    u32                     param_count      = 0;
+    const template_arg_t*   args             = nullptr;
+    u32                     arg_count        = 0;
+    const sym_id_t*         synth_syms       = nullptr;
+    const template_arg_t*   synth_args       = nullptr;
+    u32                     synth_count      = 0;
+    const template_param_t* enclosing_params = nullptr;
+    u32                     enclosing_pc     = 0;
+    const template_arg_t*   enclosing_args   = nullptr;
+    u32                     enclosing_argc   = 0;
+};
+
 struct template_spec_t {
     bool              is_explicit     = false;
     template_param_t* params          = nullptr;
@@ -122,9 +141,17 @@ struct template_decl_t {
     u32                    tok_len          = 0;
 
     template_decl_t*       next_overload    = nullptr;
+    template_decl_t*       alias_target     = nullptr;
     template_spec_t*       specs            = nullptr;
     template_decl_t*       guides           = nullptr;
     template_inst_entry_t* insts            = nullptr;
+    template_decl_t*       ool_nested       = nullptr;
+    template_decl_t*       ool_methods      = nullptr;
+    sym_id_t               ool_nested_rec   = sym_invalid;
+    u32                    ool_lparen       = 0;
+    u32                    ool_spec_start   = 0;
+    u32                    ool_spec_end     = 0;
+    bool                   ool_is_dtor      = false;
 
     // Captured enclosing template bindings for member templates inside class templates.
     template_param_t*      enclosing_params = nullptr;

@@ -47,6 +47,7 @@ enum class val_ty_t : u8 {
     i16,
     i32,
     i64,
+    i128,
     ptr,
     f32,
     f64,
@@ -56,7 +57,7 @@ enum class val_ty_t : u8 {
 
 inline constexpr bool is_int_ty(val_ty_t t) noexcept {
     return t == val_ty_t::i1 || t == val_ty_t::i8 || t == val_ty_t::i16
-        || t == val_ty_t::i32 || t == val_ty_t::i64;
+        || t == val_ty_t::i32 || t == val_ty_t::i64 || t == val_ty_t::i128;
 }
 
 inline constexpr bool is_float_ty(val_ty_t t) noexcept {
@@ -73,6 +74,7 @@ inline constexpr u32 val_ty_bytes(val_ty_t t) noexcept {
     case val_ty_t::i64:
     case val_ty_t::ptr:
     case val_ty_t::f64:  return 8u;
+    case val_ty_t::i128:
     case val_ty_t::v128: return 16u;
     case val_ty_t::v256: return 32u;
     default:             return 0u;

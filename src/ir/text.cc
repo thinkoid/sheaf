@@ -18,6 +18,7 @@ std::string_view ty_name(val_ty_t t) noexcept {
     case val_ty_t::i16:     return "i16";
     case val_ty_t::i32:     return "i32";
     case val_ty_t::i64:     return "i64";
+    case val_ty_t::i128:    return "i128";
     case val_ty_t::ptr:     return "ptr";
     case val_ty_t::f32:     return "f32";
     case val_ty_t::f64:     return "f64";
@@ -35,6 +36,7 @@ bool parse_ty_name(std::string_view s, val_ty_t& out) noexcept {
     if (s == "i16")  { out = val_ty_t::i16;     return true; }
     if (s == "i32")  { out = val_ty_t::i32;     return true; }
     if (s == "i64")  { out = val_ty_t::i64;     return true; }
+    if (s == "i128") { out = val_ty_t::i128;    return true; }
     if (s == "ptr")  { out = val_ty_t::ptr;     return true; }
     if (s == "f32")  { out = val_ty_t::f32;     return true; }
     if (s == "f64")  { out = val_ty_t::f64;     return true; }

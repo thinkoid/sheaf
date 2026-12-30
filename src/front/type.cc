@@ -932,6 +932,12 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
             f.byte_offset    = storage_byte;
             f.bit_offset     = static_cast<u16>(bit_cursor - storage_byte * 8u);
             bit_cursor      += f.bit_width;
+        } else if (f.is_no_unique_address && f.type != nullptr && f.type->is_record()
+                   && f.type->record != nullptr && f.type->record->is_empty) {
+            u64 off       = align_up((bit_cursor + 7u) / 8u, f_aln);
+            f.byte_offset = off;
+            f.bit_offset  = 0u;
+            rec_align     = std::max(rec_align, f_aln);
         } else {
             has_non_empty_field = true;
             u64 off             = align_up((bit_cursor + 7u) / 8u, f_aln);
@@ -1031,18 +1037,6 @@ void type_system_t::build_vtable_layout(record_decl_t* rec) {
         return;
 
     auto* vt = m_arena.make<vtable_layout_t>();
-
-    // Determine key function (Itanium ABI §5.2.3): first non-pure, non-inline virtual function declared in rec.
-    for (u32 i = 0; i < rec->method_count; ++i) {
-        decl_t* m = rec->methods[i];
-        if (m->is_virtual() && !m->is_pure()
-            && (m->storage & sc_inline) == 0
-            && (m->cxx_flags & df_in_class_defined) == 0
-            && !m->is_defaulted() && !m->is_deleted()) {
-            vt->key_func = m;
-            break;
-        }
-    }
 
     // Helper: find final overrider of `orig` in `cls` (searching cls, then non-virtual bases, then virtual bases).
     auto find_overrider = [&](auto&& self, record_decl_t* cls, const decl_t* orig) -> decl_t* {
@@ -1178,6 +1172,19 @@ void type_system_t::build_vtable_layout(record_decl_t* rec) {
             vs.slot_index = idx;
             vs.is_pure    = m->is_pure();
             primary_slots.push_back(vs);
+        }
+    }
+
+    // Determine key function (Itanium ABI §5.2.3): first non-pure, non-inline virtual function declared in rec
+    // (evaluated AFTER `find_overrider` / `check_base_virt` propagate `df_virtual` to `override` methods!).
+    for (u32 i = 0; i < rec->method_count; ++i) {
+        decl_t* m = rec->methods[i];
+        if (m->is_virtual() && !m->is_pure()
+            && (m->storage & sc_inline) == 0
+            && (m->cxx_flags & df_in_class_defined) == 0
+            && !m->is_defaulted() && !m->is_deleted()) {
+            vt->key_func = m;
+            break;
         }
     }
 

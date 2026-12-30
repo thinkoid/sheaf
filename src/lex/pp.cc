@@ -675,6 +675,7 @@ void preprocessor_t::seed_predefined_macros() {
         define_object("__SIZEOF_INT128__", "16");
         define_object("__WCHAR_MAX__", "4294967295U");
         define_object("__WCHAR_MIN__", "0U");
+        define_object("_GNU_SOURCE", "1");
     } else {
         define_object("__STDC_VERSION__", "202311L");
     }
@@ -684,6 +685,19 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__ELF__", "1");
     define_object("__LP64__", "1");
     define_object("_LP64", "1");
+    define_object("__ATOMIC_RELAXED", "0");
+    define_object("__ATOMIC_CONSUME", "1");
+    define_object("__ATOMIC_ACQUIRE", "2");
+    define_object("__ATOMIC_RELEASE", "3");
+    define_object("__ATOMIC_ACQ_REL", "4");
+    define_object("__ATOMIC_SEQ_CST", "5");
+    define_object("__GCC_ATOMIC_BOOL_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_CHAR_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_SHORT_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_INT_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_LONG_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_LLONG_LOCK_FREE", "2");
+    define_object("__GCC_ATOMIC_POINTER_LOCK_FREE", "2");
 
 #if defined(__aarch64__)
     define_object("__aarch64__", "1");

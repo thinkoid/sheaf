@@ -24,6 +24,7 @@ std::string llvm_val_ty(val_ty_t t) {
     case val_ty_t::i16:     return "i16";
     case val_ty_t::i32:     return "i32";
     case val_ty_t::i64:     return "i64";
+    case val_ty_t::i128:    return "i128";
     case val_ty_t::ptr:     return "ptr";
     case val_ty_t::f32:     return "float";
     case val_ty_t::f64:     return "double";
@@ -628,6 +629,30 @@ private:
                     os << "  store atomic " << op_ty(0) << " " << op_ref(0) << ", ptr " << op_ref(1)
                        << " " << llvm_order(ins.order) << ", align " << std::max<u32>(1u, ins.align) << "\n";
                     break;
+
+                case op_t::atomic_rmw: {
+                    const char* rop = "add";
+                    switch (ins.rmw) {
+                    case rmw_op_t::xchg:   rop = "xchg"; break;
+                    case rmw_op_t::add:    rop = "add";  break;
+                    case rmw_op_t::sub:    rop = "sub";  break;
+                    case rmw_op_t::and_op: rop = "and";  break;
+                    case rmw_op_t::or_op:  rop = "or";   break;
+                    case rmw_op_t::xor_op: rop = "xor";  break;
+                    }
+                    os << "  " << dst << " = atomicrmw " << rop << " ptr " << op_ref(0)
+                       << ", " << op_ty(1) << " " << op_ref(1) << " " << llvm_order(ins.order)
+                       << ", align " << std::max<u32>(1u, ins.align) << "\n";
+                    break;
+                }
+
+                case op_t::atomic_cas: {
+                    std::string cmpx = "%cmpx" + std::to_string(iid);
+                    os << "  " << cmpx << " = cmpxchg ptr " << op_ref(0) << ", " << op_ty(1) << " " << op_ref(1)
+                       << ", " << op_ty(2) << " " << op_ref(2) << " " << llvm_order(ins.order) << " monotonic\n";
+                    os << "  " << dst << " = extractvalue { " << op_ty(1) << ", i1 } " << cmpx << ", 1\n";
+                    break;
+                }
 
                 case op_t::fence:
                     os << "  fence " << llvm_order(ins.order) << "\n";
