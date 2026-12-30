@@ -288,6 +288,81 @@ def main():
             if cout_xfi != cout_cl:
                 raise RuntimeError(f"host libc++ containers output mismatch: xfi={cout_xfi!r} cl={cout_cl!r}")
 
+            # 7. Stage 4 multi-TU batch mode (sequential -j1 and parallel -j4) with cross-TU ODR cache.
+            tu_a = os.path.join(td, "batch_a.cc")
+            tu_b = os.path.join(td, "batch_b.cc")
+            tu_c = os.path.join(td, "batch_c.cc")
+            with open(tu_a, "w") as f:
+                f.write(
+                    "#include <string>\n#include <vector>\n#include <optional>\n"
+                    "int sum_a(const std::vector<int>& v, const std::string& s) {\n"
+                    "    std::vector<int> copy = v;\n"
+                    "    copy.push_back(static_cast<int>(s.size()));\n"
+                    "    std::optional<int> acc = 0;\n"
+                    "    for (int x : copy) acc = *acc + x;\n"
+                    "    return *acc;\n"
+                    "}\n"
+                )
+            with open(tu_b, "w") as f:
+                f.write(
+                    "#include <string>\n#include <vector>\n#include <optional>\n"
+                    "int sum_b(const std::vector<int>& v, const std::string& s) {\n"
+                    "    std::vector<int> copy = v;\n"
+                    "    copy.push_back(static_cast<int>(s.size()) * 2);\n"
+                    "    std::optional<int> acc = 0;\n"
+                    "    for (int x : copy) acc = *acc + x;\n"
+                    "    return *acc;\n"
+                    "}\n"
+                )
+            with open(tu_c, "w") as f:
+                f.write(
+                    "#include <cstdio>\n#include <string>\n#include <vector>\n"
+                    "int sum_a(const std::vector<int>&, const std::string&);\n"
+                    "int sum_b(const std::vector<int>&, const std::string&);\n"
+                    "int main() {\n"
+                    "    std::vector<int> v = {1, 2, 3, 4};\n"
+                    "    std::string s = \"sheaf_batch_odr_long_string_test\";\n"
+                    "    int ra = sum_a(v, s);\n"
+                    "    int rb = sum_b(v, s);\n"
+                    "    std::printf(\"%d:%d\\n\", ra, rb);\n"
+                    "    return (ra == 10 + 32 && rb == 10 + 64) ? 0 : 1;\n"
+                    "}\n"
+                )
+
+            out_j1 = os.path.join(td, "batch_j1")
+            out_s_j1, _ = run_cmd([
+                xf, "-std=c++23", "-stdlib=libc++", "--image", img_path,
+                "-j1", "--odr-stats", "--out-dir", out_j1, "-c", tu_a, tu_b, tu_c
+            ])
+            m_odr = re.search(r"odr_entries=(\d+)\s+odr_sema_skips=(\d+)\s+odr_ir_hits=(\d+)", out_s_j1)
+            if not m_odr or int(m_odr.group(1)) == 0 or int(m_odr.group(3)) == 0:
+                raise RuntimeError(f"expected cross-TU ODR cache hits in -j1 batch: {out_s_j1!r}")
+
+            bin_j1 = os.path.join(td, "batch_bin_j1")
+            run_cmd([
+                xf, "-std=c++23", "-stdlib=libc++", "-o", bin_j1,
+                os.path.join(out_j1, "batch_a.o"),
+                os.path.join(out_j1, "batch_b.o"),
+                os.path.join(out_j1, "batch_c.o"),
+            ])
+            bout_j1, _ = run_cmd([bin_j1])
+
+            out_j4 = os.path.join(td, "batch_j4")
+            run_cmd([
+                xf, "-std=c++23", "-stdlib=libc++", "--image", img_path,
+                "-j4", "--odr-stats", "--out-dir", out_j4, "-c", tu_a, tu_b, tu_c
+            ])
+            bin_j4 = os.path.join(td, "batch_bin_j4")
+            run_cmd([
+                xf, "-std=c++23", "-stdlib=libc++", "-o", bin_j4,
+                os.path.join(out_j4, "batch_a.o"),
+                os.path.join(out_j4, "batch_b.o"),
+                os.path.join(out_j4, "batch_c.o"),
+            ])
+            bout_j4, _ = run_cmd([bin_j4])
+            if bout_j1 != "42:74\n" or bout_j4 != "42:74\n":
+                raise RuntimeError(f"multi-TU batch output mismatch: j1={bout_j1!r} j4={bout_j4!r}")
+
         if has_libstdcxx:
             gsrc = os.path.join(td, "host_libstdcxx.cc")
             with open(gsrc, "w") as f:

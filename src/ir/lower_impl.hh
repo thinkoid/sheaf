@@ -8,9 +8,11 @@
 
 #include "xf/front/ast.hh"
 #include "xf/front/mangle.hh"
+#include "xf/front/odr_hash.hh"
 #include "xf/ir/abi.hh"
 #include "xf/ir/ir.hh"
 #include "xf/ir/lower.hh"
+#include "xf/ir/odr_cache.hh"
 
 namespace xf::ir::detail {
 
@@ -20,9 +22,15 @@ u32             int_bits(val_ty_t t) noexcept;
 
 class lowerer_t {
 public:
-    lowerer_t(tu_t& tu, interner_t& interner, target_spec_t target);
+    lowerer_t(tu_t& tu, interner_t& interner, target_spec_t target,
+              odr_cache_t* odr_cache = nullptr,
+              u64 odr_lookup_digest = 0u,
+              u64 odr_dialect_flags = 0u);
 
     module_t run();
+
+    const std::unordered_map<u32, odr_key_t>& odr_cand_keys() const noexcept { return m_odr_cand_keys; }
+    void verify_odr_cache_hits(const module_t& mod) const;
 
 private:
     struct lval_t {
@@ -177,12 +185,19 @@ private:
     void lower_func_body(decl_t* d);
     void lower_ctor_variant(decl_t* ctor, ctor_kind_t kind);
     void lower_dtor_variant(decl_t* dtor, dtor_kind_t kind);
+    bool try_use_odr_cache(u32 fid, const decl_t* d);
+    void install_odr_entry(u32 fid, const odr_entry_t& ent);
     void reset_fn_state(u32 fid, type_t* ret_ty);
     void finish_fn_blocks();
 
     tu_t&                                m_tu;
     interner_t&                          m_interner;
     module_t                             m_mod;
+    odr_cache_t*                         m_odr_cache         = nullptr;
+    u64                                  m_odr_lookup_digest = 0u;
+    u64                                  m_odr_dialect_flags = 0u;
+    std::unordered_map<u32, odr_key_t>   m_odr_cand_keys;
+    std::unordered_map<u32, std::shared_ptr<const odr_entry_t>> m_odr_verify_targets;
     std::unordered_map<decl_t*, u32>                 m_func_map;
     std::unordered_map<std::string, u32>             m_func_by_name;
     std::unordered_set<u32>                          m_lowered_funcs;

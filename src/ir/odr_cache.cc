@@ -1,0 +1,541 @@
+#include "xf/ir/odr_cache.hh"
+
+#include <charconv>
+#include <mutex>
+#include <sstream>
+#include <unordered_set>
+
+#include "xf/support/hash.hh"
+
+namespace xf::ir {
+
+namespace {
+
+void append_hex(std::string& out, u64 v) {
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, 16);
+    if (ec == std::errc())
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+}
+
+void dump_abi_arg(std::ostringstream& os, const abi_arg_t& a) {
+    os << static_cast<u32>(a.kind) << ':' << static_cast<u32>(a.direct_ty) << ":[";
+    for (std::size_t i = 0u; i < a.coerce_tys.size(); ++i) {
+        if (i > 0u)
+            os << ',';
+        os << static_cast<u32>(a.coerce_tys[i]);
+    }
+    os << "]:" << a.size << ':' << a.align << ':'
+       << (a.zext ? 1 : 0) << (a.sext ? 1 : 0);
+}
+
+void dump_abi_arg(std::ostringstream& os, const odr_abi_arg_t& a) {
+    os << static_cast<u32>(a.kind) << ':' << static_cast<u32>(a.direct_ty) << ":[";
+    for (std::size_t i = 0u; i < a.coerce_tys.size(); ++i) {
+        if (i > 0u)
+            os << ',';
+        os << static_cast<u32>(a.coerce_tys[i]);
+    }
+    os << "]:" << a.size << ':' << a.align << ':'
+       << (a.zext ? 1 : 0) << (a.sext ? 1 : 0);
+}
+
+template <typename SigT>
+void dump_abi_sig(std::ostringstream& os, const SigT& s) {
+    dump_abi_arg(os, s.ret);
+    os << '(';
+    for (std::size_t i = 0u; i < s.params.size(); ++i) {
+        if (i > 0u)
+            os << ',';
+        dump_abi_arg(os, s.params[i]);
+    }
+    os << ")v=" << (s.is_variadic ? 1 : 0) << "f=" << s.fixed_params;
+}
+
+odr_abi_arg_t to_odr_abi_arg(const abi_arg_t& a) {
+    odr_abi_arg_t r;
+    r.kind      = a.kind;
+    r.direct_ty = a.direct_ty;
+    r.coerce_tys.assign(a.coerce_tys.begin(), a.coerce_tys.end());
+    r.size      = a.size;
+    r.align     = a.align;
+    r.zext      = a.zext;
+    r.sext      = a.sext;
+    return r;
+}
+
+odr_abi_sig_t to_odr_abi_sig(const abi_sig_t& s) {
+    odr_abi_sig_t r;
+    r.ret          = to_odr_abi_arg(s.ret);
+    r.is_variadic  = s.is_variadic;
+    r.fixed_params = s.fixed_params;
+    r.params.reserve(s.params.size());
+    for (const abi_arg_t& p : s.params)
+        r.params.push_back(to_odr_abi_arg(p));
+    return r;
+}
+
+odr_func_t to_odr_func(const func_t& f) {
+    odr_func_t r;
+    r.name           = f.name;
+    r.linkage        = f.linkage;
+    r.visibility     = f.visibility;
+    r.comdat         = f.comdat;
+    r.section        = f.section;
+    r.is_declaration = f.is_declaration;
+    r.dso_local      = f.dso_local;
+    r.personality_fn = f.personality_fn;
+    r.sig            = to_odr_abi_sig(f.sig);
+    r.blocks         = f.blocks;
+    r.insts.reserve(f.insts.size());
+    for (const inst_t& ins : f.insts) {
+        odr_inst_t oi;
+        oi.id            = ins.id;
+        oi.op            = ins.op;
+        oi.ty            = ins.ty;
+        oi.flags         = ins.flags;
+        oi.align         = ins.align;
+        oi.block_id      = ins.block_id;
+        oi.order         = ins.order;
+        oi.rmw           = ins.rmw;
+        oi.ops.assign(ins.ops.begin(), ins.ops.end());
+        oi.imm_u64       = ins.imm_u64;
+        oi.imm_f64       = ins.imm_f64;
+        oi.target_id     = ins.target_id;
+        oi.bb_true       = ins.bb_true;
+        oi.bb_false      = ins.bb_false;
+        oi.sig_id        = ins.sig_id;
+        oi.phi_in        = ins.phi_in;
+        oi.cases         = ins.cases;
+        oi.catch_globals = ins.catch_globals;
+        oi.lp_cleanup    = ins.lp_cleanup;
+        r.insts.push_back(std::move(oi));
+    }
+    return r;
+}
+
+template <typename FuncT, typename ResolveFunc, typename ResolveGlobal, typename ResolveSig>
+std::string dump_func_impl(const FuncT&    fn,
+                           ResolveFunc&&   resolve_fn,
+                           ResolveGlobal&& resolve_gl,
+                           ResolveSig&&    resolve_sig) {
+    std::ostringstream os;
+    os << fn.name << "|L" << static_cast<u32>(fn.linkage)
+       << "|V" << static_cast<u32>(fn.visibility)
+       << "|C" << fn.comdat
+       << "|P" << (fn.personality_fn != invalid_id ? resolve_fn(fn.personality_fn) : std::string_view{})
+       << "|S";
+    dump_abi_sig(os, fn.sig);
+    os << "\n";
+
+    for (const block_t& bb : fn.blocks) {
+        os << "bb" << bb.id << ":\n";
+        for (u32 iid : bb.insts) {
+            const auto& ins = fn.insts[iid];
+            os << "  %" << ins.id << "=" << static_cast<u32>(ins.op)
+               << ":" << static_cast<u32>(ins.ty)
+               << " f=" << ins.flags << " a=" << ins.align
+               << " o=" << static_cast<u32>(ins.order) << " r=" << static_cast<u32>(ins.rmw);
+            for (u32 opv : ins.ops)
+                os << " %" << opv;
+            if (ins.op == op_t::const_int || ins.op == op_t::alloca_op)
+                os << " i=" << ins.imm_u64;
+            if (ins.op == op_t::const_float)
+                os << " fp=" << ins.imm_f64;
+            if (ins.op == op_t::param)
+                os << " p=" << ins.target_id;
+            else if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                     && ins.target_id != invalid_id) {
+                os << " fn@" << resolve_fn(ins.target_id);
+            } else if ((ins.op == op_t::global_addr || ins.op == op_t::eh_typeid)
+                       && ins.target_id != invalid_id) {
+                os << " gl@" << resolve_gl(ins.target_id);
+            }
+            if (ins.sig_id != invalid_id) {
+                os << " sig=";
+                dump_abi_sig(os, resolve_sig(ins.sig_id));
+            }
+            if (ins.bb_true != invalid_id)
+                os << " t=" << ins.bb_true;
+            if (ins.bb_false != invalid_id)
+                os << " f=" << ins.bb_false;
+            for (const phi_incoming_t& pi : ins.phi_in)
+                os << " [%" << pi.val_id << ",bb" << pi.block_id << "]";
+            for (const switch_case_t& sc : ins.cases)
+                os << " (" << sc.value << "->bb" << sc.block_id << ")";
+            if (ins.op == op_t::landingpad) {
+                os << " lp=" << (ins.lp_cleanup ? 1 : 0);
+                for (u32 cg : ins.catch_globals)
+                    os << " c@" << resolve_gl(cg);
+            }
+            os << "\n";
+        }
+    }
+
+    return os.str();
+}
+
+} // namespace
+
+std::size_t odr_key_hash_t::operator()(const odr_key_t& k) const noexcept {
+    u64 h = hash_u64(k.template_def_hash);
+    h     = hash_u64(h ^ hash_str(k.canonical_sym));
+    h     = hash_u64(h ^ k.visible_lookup_digest);
+    h     = hash_u64(h ^ k.dialect_flags);
+
+    return static_cast<std::size_t>(h);
+}
+
+std::string odr_cache_t::make_sym_key(std::string_view sym, u64 lookup_digest, u64 dialect_flags) {
+    std::string out;
+    out.reserve(sym.size() + 36u);
+    out.append(sym);
+    out.push_back('|');
+    append_hex(out, lookup_digest);
+    out.push_back('|');
+    append_hex(out, dialect_flags);
+
+    return out;
+}
+
+bool odr_cache_t::contains(u64 def_hash, std::string_view canonical_sym,
+                           u64 lookup_digest, u64 dialect_flags) const {
+    if (def_hash == 0u || canonical_sym.empty())
+        return false;
+
+    odr_key_t key{def_hash, std::string(canonical_sym), lookup_digest, dialect_flags};
+    std::shared_lock lk(m_mu);
+
+    return m_entries.find(key) != m_entries.end();
+}
+
+std::shared_ptr<const odr_entry_t> odr_cache_t::lookup(const odr_key_t& key) const {
+    if (key.template_def_hash == 0u || key.canonical_sym.empty())
+        return nullptr;
+
+    std::shared_lock lk(m_mu);
+    auto             it = m_entries.find(key);
+    if (it == m_entries.end())
+        return nullptr;
+
+    return it->second;
+}
+
+std::shared_ptr<const odr_entry_t> odr_cache_t::lookup_by_sym(std::string_view canonical_sym,
+                                                              u64              lookup_digest,
+                                                              u64              dialect_flags) const {
+    if (canonical_sym.empty())
+        return nullptr;
+
+    std::string      skey = make_sym_key(canonical_sym, lookup_digest, dialect_flags);
+    std::shared_lock lk(m_mu);
+    auto             it = m_by_sym.find(skey);
+    if (it == m_by_sym.end())
+        return nullptr;
+
+    return it->second;
+}
+
+void odr_cache_t::publish_from_module(const module_t&                           mod,
+                                      const std::unordered_map<u32, odr_key_t>& cand_keys) {
+    if (cand_keys.empty())
+        return;
+
+    // Step 1: initial eligibility filter (no internal or non-declaration globals, no internal/non-ODR defined funcs).
+    std::unordered_set<u32> eligible;
+    eligible.reserve(cand_keys.size());
+
+    for (const auto& [fid, key] : cand_keys) {
+        if (fid >= mod.funcs.size() || key.template_def_hash == 0u || key.canonical_sym.empty())
+            continue;
+        const func_t& fn = mod.funcs[fid];
+        if (fn.is_declaration)
+            continue;
+        if (fn.linkage != linkage_t::linkonce_odr && fn.linkage != linkage_t::weak_odr)
+            continue;
+
+        bool ok = true;
+        if (fn.personality_fn != invalid_id) {
+            if (fn.personality_fn >= mod.funcs.size()
+                || !mod.funcs[fn.personality_fn].is_declaration
+                || mod.funcs[fn.personality_fn].linkage == linkage_t::internal) {
+                ok = false;
+            }
+        }
+        for (const inst_t& ins : fn.insts) {
+            if (!ok)
+                break;
+            if (ins.op == op_t::global_addr || ins.op == op_t::eh_typeid) {
+                if (ins.target_id >= mod.globals.size()
+                    || !mod.globals[ins.target_id].is_declaration
+                    || mod.globals[ins.target_id].linkage == linkage_t::internal) {
+                    ok = false;
+                }
+            } else if (ins.op == op_t::landingpad) {
+                for (u32 cg : ins.catch_globals) {
+                    if (cg >= mod.globals.size()
+                        || !mod.globals[cg].is_declaration
+                        || mod.globals[cg].linkage == linkage_t::internal) {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                       && ins.target_id != invalid_id) {
+                if (ins.target_id >= mod.funcs.size()
+                    || mod.funcs[ins.target_id].linkage == linkage_t::internal) {
+                    ok = false;
+                }
+            }
+        }
+
+        if (ok)
+            eligible.insert(fid);
+    }
+
+    if (eligible.empty())
+        return;
+
+    // Step 2: fixpoint prune — every defined callee referenced by an eligible function must itself
+    // be in `eligible` (or already published in the cache) so cached closures are 100% self-contained!
+    std::unordered_set<std::string> already_cached_syms;
+    {
+        std::shared_lock lk(m_mu);
+        for (u32 fid : eligible) {
+            const odr_key_t& k = cand_keys.at(fid);
+            for (const inst_t& ins : mod.funcs[fid].insts) {
+                if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                    && ins.target_id != invalid_id && ins.target_id < mod.funcs.size()) {
+                    const func_t& callee = mod.funcs[ins.target_id];
+                    if (!callee.is_declaration && !eligible.contains(ins.target_id)) {
+                        std::string sk = make_sym_key(callee.name, k.visible_lookup_digest, k.dialect_flags);
+                        if (m_by_sym.contains(sk))
+                            already_cached_syms.insert(std::move(sk));
+                    }
+                }
+            }
+        }
+    }
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto it = eligible.begin(); it != eligible.end();) {
+            u32              fid  = *it;
+            const func_t&    fn   = mod.funcs[fid];
+            const odr_key_t& k    = cand_keys.at(fid);
+            bool             keep = true;
+            for (const inst_t& ins : fn.insts) {
+                if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                    && ins.target_id != invalid_id) {
+                    const func_t& callee = mod.funcs[ins.target_id];
+                    if (!callee.is_declaration && !eligible.contains(ins.target_id)) {
+                        std::string sk = make_sym_key(callee.name, k.visible_lookup_digest, k.dialect_flags);
+                        if (!already_cached_syms.contains(sk)) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!keep) {
+                it      = eligible.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    if (eligible.empty())
+        return;
+
+    // Step 3: build module-independent entries outside the write lock!
+    std::vector<std::shared_ptr<odr_entry_t>> built;
+    built.reserve(eligible.size());
+
+    for (u32 fid : eligible) {
+        auto ent  = std::make_shared<odr_entry_t>();
+        ent->key  = cand_keys.at(fid);
+        ent->func = to_odr_func(mod.funcs[fid]);
+
+        std::unordered_map<u32, u32> fn_remap;
+        std::unordered_map<u32, u32> gl_remap;
+        std::unordered_map<u32, u32> sig_remap;
+
+        auto map_fn = [&](u32 old_fid) -> u32 {
+            if (old_fid == invalid_id)
+                return invalid_id;
+            auto it = fn_remap.find(old_fid);
+            if (it != fn_remap.end())
+                return it->second;
+            u32           nid = static_cast<u32>(ent->ref_funcs.size());
+            const func_t& cf  = mod.funcs[old_fid];
+            ent->ref_funcs.push_back(odr_func_ref_t{cf.name, to_odr_abi_sig(cf.sig), !cf.is_declaration});
+            fn_remap[old_fid] = nid;
+            return nid;
+        };
+
+        auto map_gl = [&](u32 old_gid) -> u32 {
+            if (old_gid == invalid_id)
+                return invalid_id;
+            auto it = gl_remap.find(old_gid);
+            if (it != gl_remap.end())
+                return it->second;
+            u32             nid = static_cast<u32>(ent->ref_globals.size());
+            const global_t& cg  = mod.globals[old_gid];
+            ent->ref_globals.push_back(odr_global_ref_t{cg.name, cg.is_const, cg.byte_size, cg.align, cg.visibility});
+            gl_remap[old_gid] = nid;
+            return nid;
+        };
+
+        auto map_sig = [&](u32 old_sid) -> u32 {
+            if (old_sid == invalid_id)
+                return invalid_id;
+            auto it = sig_remap.find(old_sid);
+            if (it != sig_remap.end())
+                return it->second;
+            u32 nid = static_cast<u32>(ent->ref_sigs.size());
+            ent->ref_sigs.push_back(to_odr_abi_sig(mod.sigs[old_sid]));
+            sig_remap[old_sid] = nid;
+            return nid;
+        };
+
+        if (ent->func.personality_fn != invalid_id)
+            ent->func.personality_fn = map_fn(ent->func.personality_fn);
+
+        for (odr_inst_t& ins : ent->func.insts) {
+            if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                && ins.target_id != invalid_id) {
+                ins.target_id = map_fn(ins.target_id);
+            } else if ((ins.op == op_t::global_addr || ins.op == op_t::eh_typeid)
+                       && ins.target_id != invalid_id) {
+                ins.target_id = map_gl(ins.target_id);
+            } else if (ins.op == op_t::landingpad) {
+                for (u32& cg : ins.catch_globals)
+                    cg = map_gl(cg);
+            }
+            if (ins.sig_id != invalid_id)
+                ins.sig_id = map_sig(ins.sig_id);
+        }
+
+        built.push_back(std::move(ent));
+    }
+
+    // Step 4: commit under a single brief unique lock.
+    u64 added = 0u;
+    {
+        std::unique_lock lk(m_mu);
+        for (auto& ent : built) {
+            std::string skey = make_sym_key(ent->key.canonical_sym,
+                                            ent->key.visible_lookup_digest,
+                                            ent->key.dialect_flags);
+            auto [it, inserted] = m_entries.emplace(ent->key, ent);
+            if (inserted) {
+                m_by_sym.emplace(std::move(skey), it->second);
+                ++added;
+            }
+        }
+    }
+    if (added > 0u)
+        m_published.fetch_add(added, std::memory_order_relaxed);
+}
+
+odr_stats_t odr_cache_t::stats() const noexcept {
+    odr_stats_t st;
+    {
+        std::shared_lock lk(m_mu);
+        st.entries = static_cast<u64>(m_entries.size());
+    }
+    st.sema_skips = m_sema_skips.load(std::memory_order_relaxed);
+    st.ir_hits    = m_ir_hits.load(std::memory_order_relaxed);
+    st.ir_misses  = m_ir_misses.load(std::memory_order_relaxed);
+    st.published  = m_published.load(std::memory_order_relaxed);
+
+    return st;
+}
+
+std::string canonical_func_dump(const func_t& fn, const module_t& mod) {
+    return dump_func_impl(
+        fn,
+        [&](u32 fid) -> std::string_view { return mod.funcs[fid].name; },
+        [&](u32 gid) -> std::string_view { return mod.globals[gid].name; },
+        [&](u32 sid) -> const abi_sig_t& { return mod.sigs[sid]; });
+}
+
+std::string canonical_entry_dump(const odr_entry_t& ent) {
+    return dump_func_impl(
+        ent.func,
+        [&](u32 fid) -> std::string_view { return ent.ref_funcs[fid].name; },
+        [&](u32 gid) -> std::string_view { return ent.ref_globals[gid].name; },
+        [&](u32 sid) -> const odr_abi_sig_t& { return ent.ref_sigs[sid]; });
+}
+
+abi_sig_t odr_to_abi_sig(const odr_abi_sig_t& s) {
+    auto conv = [](const odr_abi_arg_t& a) -> abi_arg_t {
+        abi_arg_t r;
+        r.kind      = a.kind;
+        r.direct_ty = a.direct_ty;
+        for (val_ty_t vt : a.coerce_tys)
+            r.coerce_tys.push_back(vt);
+        r.size      = a.size;
+        r.align     = a.align;
+        r.zext      = a.zext;
+        r.sext      = a.sext;
+        return r;
+    };
+
+    abi_sig_t r;
+    r.ret          = conv(s.ret);
+    r.is_variadic  = s.is_variadic;
+    r.fixed_params = s.fixed_params;
+    r.params.reserve(s.params.size());
+    for (const odr_abi_arg_t& p : s.params)
+        r.params.push_back(conv(p));
+
+    return r;
+}
+
+func_t odr_to_func(const odr_func_t& f, u32 fid) {
+    func_t r;
+    r.id             = fid;
+    r.name           = f.name;
+    r.linkage        = f.linkage;
+    r.visibility     = f.visibility;
+    r.comdat         = f.comdat;
+    r.section        = f.section;
+    r.is_declaration = f.is_declaration;
+    r.dso_local      = f.dso_local;
+    r.personality_fn = f.personality_fn;
+    r.sig            = odr_to_abi_sig(f.sig);
+    r.blocks         = f.blocks;
+    r.insts.reserve(f.insts.size());
+    for (const odr_inst_t& oi : f.insts) {
+        inst_t ins;
+        ins.id            = oi.id;
+        ins.op            = oi.op;
+        ins.ty            = oi.ty;
+        ins.flags         = oi.flags;
+        ins.align         = oi.align;
+        ins.block_id      = oi.block_id;
+        ins.order         = oi.order;
+        ins.rmw           = oi.rmw;
+        for (u32 opv : oi.ops)
+            ins.ops.push_back(opv);
+        ins.imm_u64       = oi.imm_u64;
+        ins.imm_f64       = oi.imm_f64;
+        ins.target_id     = oi.target_id;
+        ins.bb_true       = oi.bb_true;
+        ins.bb_false      = oi.bb_false;
+        ins.sig_id        = oi.sig_id;
+        ins.phi_in        = oi.phi_in;
+        ins.cases         = oi.cases;
+        ins.catch_globals = oi.catch_globals;
+        ins.lp_cleanup    = oi.lp_cleanup;
+        r.insts.push_back(std::move(ins));
+    }
+
+    return r;
+}
+
+} // namespace xf::ir

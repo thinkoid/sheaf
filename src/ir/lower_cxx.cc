@@ -1142,6 +1142,9 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
     if (!m_lowered_funcs.insert(fid).second)
         return;
 
+    if (try_use_odr_cache(fid, ctor))
+        return;
+
     m_mod.funcs[fid].is_declaration = false;
     reset_fn_state(fid, m_tu.types.void_ty());
 
@@ -1458,6 +1461,9 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
 
     u32 fid = ensure_dtor(dtor, kind);
     if (!m_lowered_funcs.insert(fid).second)
+        return;
+
+    if (try_use_odr_cache(fid, dtor))
         return;
 
     m_mod.funcs[fid].is_declaration = false;

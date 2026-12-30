@@ -77,9 +77,103 @@ sema_t::sema_t(tu_t&          tu,
     m_parser_syms.s_override           = m_interner.intern("override");
     m_parser_syms.s_final              = m_interner.intern("final");
     m_parser_syms.s_std                = m_interner.intern("std");
+    m_parser_syms.s_type               = m_interner.intern("type");
 
-    if (m_tu.cpp_mode)
+    if (m_tu.cpp_mode) {
         init_builtin_sym_tables(m_interner, m_builtin_trait, m_builtin_xform);
+
+        auto add_std_fast = [this](std::string_view name, std_fast_kind_t k) {
+            sym_id_t s = m_interner.intern(name);
+            if (s >= m_std_fast_kinds.size())
+                m_std_fast_kinds.resize(static_cast<std::size_t>(s) + 1u, 0u);
+            m_std_fast_kinds[s] = static_cast<u8>(k);
+        };
+
+        add_std_fast("enable_if_t", std_fast_kind_t::alias_enable_if_t);
+        add_std_fast("__enable_if_t", std_fast_kind_t::alias_enable_if_t);
+        add_std_fast("conditional_t", std_fast_kind_t::alias_conditional_t);
+        add_std_fast("__conditional_t", std_fast_kind_t::alias_conditional_t);
+        add_std_fast("_If", std_fast_kind_t::alias_conditional_t);
+        add_std_fast("remove_cv_t", std_fast_kind_t::alias_remove_cv_t);
+        add_std_fast("__remove_cv_t", std_fast_kind_t::alias_remove_cv_t);
+        add_std_fast("remove_const_t", std_fast_kind_t::alias_remove_const_t);
+        add_std_fast("__remove_const_t", std_fast_kind_t::alias_remove_const_t);
+        add_std_fast("remove_volatile_t", std_fast_kind_t::alias_remove_volatile_t);
+        add_std_fast("__remove_volatile_t", std_fast_kind_t::alias_remove_volatile_t);
+        add_std_fast("remove_reference_t", std_fast_kind_t::alias_remove_reference_t);
+        add_std_fast("__libcpp_remove_reference_t", std_fast_kind_t::alias_remove_reference_t);
+        add_std_fast("remove_cvref_t", std_fast_kind_t::alias_remove_cvref_t);
+        add_std_fast("__remove_cvref_t", std_fast_kind_t::alias_remove_cvref_t);
+        add_std_fast("decay_t", std_fast_kind_t::alias_decay_t);
+        add_std_fast("__decay_t", std_fast_kind_t::alias_decay_t);
+        add_std_fast("add_lvalue_reference_t", std_fast_kind_t::alias_add_lvalue_ref_t);
+        add_std_fast("__add_lvalue_reference_t", std_fast_kind_t::alias_add_lvalue_ref_t);
+        add_std_fast("add_rvalue_reference_t", std_fast_kind_t::alias_add_rvalue_ref_t);
+        add_std_fast("__add_rvalue_reference_t", std_fast_kind_t::alias_add_rvalue_ref_t);
+        add_std_fast("add_pointer_t", std_fast_kind_t::alias_add_pointer_t);
+        add_std_fast("__add_pointer_t", std_fast_kind_t::alias_add_pointer_t);
+        add_std_fast("add_const_t", std_fast_kind_t::alias_add_const_t);
+        add_std_fast("add_volatile_t", std_fast_kind_t::alias_add_volatile_t);
+        add_std_fast("add_cv_t", std_fast_kind_t::alias_add_cv_t);
+        add_std_fast("remove_pointer_t", std_fast_kind_t::alias_remove_pointer_t);
+        add_std_fast("remove_extent_t", std_fast_kind_t::alias_remove_extent_t);
+        add_std_fast("remove_all_extents_t", std_fast_kind_t::alias_remove_all_extents_t);
+        add_std_fast("type_identity_t", std_fast_kind_t::alias_type_identity_t);
+        add_std_fast("__type_identity_t", std_fast_kind_t::alias_type_identity_t);
+        add_std_fast("void_t", std_fast_kind_t::alias_void_t);
+        add_std_fast("__void_t", std_fast_kind_t::alias_void_t);
+
+        add_std_fast("enable_if", std_fast_kind_t::cls_enable_if);
+        add_std_fast("conditional", std_fast_kind_t::cls_conditional);
+        add_std_fast("remove_cv", std_fast_kind_t::cls_remove_cv);
+        add_std_fast("remove_const", std_fast_kind_t::cls_remove_const);
+        add_std_fast("remove_volatile", std_fast_kind_t::cls_remove_volatile);
+        add_std_fast("remove_reference", std_fast_kind_t::cls_remove_reference);
+        add_std_fast("remove_cvref", std_fast_kind_t::cls_remove_cvref);
+        add_std_fast("decay", std_fast_kind_t::cls_decay);
+        add_std_fast("add_lvalue_reference", std_fast_kind_t::cls_add_lvalue_ref);
+        add_std_fast("add_rvalue_reference", std_fast_kind_t::cls_add_rvalue_ref);
+        add_std_fast("add_pointer", std_fast_kind_t::cls_add_pointer);
+        add_std_fast("type_identity", std_fast_kind_t::cls_type_identity);
+        add_std_fast("__type_identity", std_fast_kind_t::cls_type_identity);
+
+        add_std_fast("is_same_v", std_fast_kind_t::var_is_same_v);
+        add_std_fast("is_const_v", std_fast_kind_t::var_is_const_v);
+        add_std_fast("is_volatile_v", std_fast_kind_t::var_is_volatile_v);
+        add_std_fast("is_reference_v", std_fast_kind_t::var_is_reference_v);
+        add_std_fast("is_lvalue_reference_v", std_fast_kind_t::var_is_lvalue_ref_v);
+        add_std_fast("is_rvalue_reference_v", std_fast_kind_t::var_is_rvalue_ref_v);
+        add_std_fast("is_pointer_v", std_fast_kind_t::var_is_pointer_v);
+        add_std_fast("is_void_v", std_fast_kind_t::var_is_void_v);
+        add_std_fast("is_integral_v", std_fast_kind_t::var_is_integral_v);
+        add_std_fast("is_floating_point_v", std_fast_kind_t::var_is_floating_point_v);
+        add_std_fast("is_arithmetic_v", std_fast_kind_t::var_is_arithmetic_v);
+        add_std_fast("is_array_v", std_fast_kind_t::var_is_array_v);
+        add_std_fast("is_function_v", std_fast_kind_t::var_is_function_v);
+        add_std_fast("is_class_v", std_fast_kind_t::var_is_class_v);
+        add_std_fast("is_enum_v", std_fast_kind_t::var_is_enum_v);
+        add_std_fast("is_union_v", std_fast_kind_t::var_is_union_v);
+        add_std_fast("is_scalar_v", std_fast_kind_t::var_is_scalar_v);
+        add_std_fast("is_object_v", std_fast_kind_t::var_is_object_v);
+        add_std_fast("is_fundamental_v", std_fast_kind_t::var_is_fundamental_v);
+        add_std_fast("is_signed_v", std_fast_kind_t::var_is_signed_v);
+        add_std_fast("is_unsigned_v", std_fast_kind_t::var_is_unsigned_v);
+        add_std_fast("is_empty_v", std_fast_kind_t::var_is_empty_v);
+        add_std_fast("is_final_v", std_fast_kind_t::var_is_final_v);
+        add_std_fast("is_abstract_v", std_fast_kind_t::var_is_abstract_v);
+        add_std_fast("is_polymorphic_v", std_fast_kind_t::var_is_polymorphic_v);
+        add_std_fast("is_trivially_copyable_v", std_fast_kind_t::var_is_trivially_copyable_v);
+        add_std_fast("is_trivially_destructible_v", std_fast_kind_t::var_is_trivially_destructible_v);
+        add_std_fast("is_base_of_v", std_fast_kind_t::var_is_base_of_v);
+        add_std_fast("is_convertible_v", std_fast_kind_t::var_is_convertible_v);
+
+        add_std_fast("same_as", std_fast_kind_t::concept_same_as);
+        add_std_fast("__same_as_impl", std_fast_kind_t::concept_same_as);
+        add_std_fast("integral", std_fast_kind_t::concept_integral);
+        add_std_fast("signed_integral", std_fast_kind_t::concept_signed_integral);
+        add_std_fast("unsigned_integral", std_fast_kind_t::concept_unsigned_integral);
+        add_std_fast("floating_point", std_fast_kind_t::concept_floating_point);
+    }
 
     // Predeclare core compiler builtins used by <stdarg.h>, <type_traits>, and host stdlib headers.
     auto add_builtin_fn = [this](std::string_view name, type_t* ret, bool is_ce = false) {

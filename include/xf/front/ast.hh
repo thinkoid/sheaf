@@ -424,6 +424,7 @@ enum decl_flag_t : u32 {
     df_is_template_inst = 1u << 24,
     df_consteval_if_neg = 1u << 25,
     df_lazy_active      = 1u << 26,
+    df_odr_cached       = 1u << 27,
 };
 
 enum class cxx_op_t : u8 {

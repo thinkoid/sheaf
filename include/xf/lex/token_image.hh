@@ -12,8 +12,8 @@
 
 namespace xf {
 
-inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '2'};
-inline constexpr u32  xfi_version  = 2u;
+inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '3'};
+inline constexpr u32  xfi_version  = 3u;
 
 enum xfi_dialect_flag_t : u32 {
     xfi_df_cpp     = 1u << 0,
@@ -50,9 +50,11 @@ struct xfi_header_entry_t {
     u32      flags; // bit 0: has_directives
     u32      token_begin;
     u32      token_count;
+    sym_id_t guard_sym; // canonical #ifndef/#define/#endif guard symbol, or sym_invalid
+    u32      reserved;
 };
 
-static_assert(sizeof(xfi_header_entry_t) == 16);
+static_assert(sizeof(xfi_header_entry_t) == 24);
 
 class token_image_builder_t {
 public:
@@ -98,6 +100,8 @@ public:
 
     struct header_slice_t {
         std::span<const token_t> tokens;
+        sym_id_t                 name_sym       = sym_invalid;
+        sym_id_t                 guard_sym      = sym_invalid;
         bool                     has_directives = false;
         bool                     found          = false;
     };

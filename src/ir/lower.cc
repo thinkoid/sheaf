@@ -108,9 +108,13 @@ u32 int_bits(val_ty_t t) noexcept {
     }
 }
 
-lowerer_t::lowerer_t(tu_t& tu, interner_t& interner, target_spec_t target)
+lowerer_t::lowerer_t(tu_t& tu, interner_t& interner, target_spec_t target,
+                     odr_cache_t* odr_cache, u64 odr_lookup_digest, u64 odr_dialect_flags)
     : m_tu(tu),
-      m_interner(interner) {
+      m_interner(interner),
+      m_odr_cache(odr_cache),
+      m_odr_lookup_digest(odr_lookup_digest),
+      m_odr_dialect_flags(odr_dialect_flags) {
     m_mod.target = target;
 }
 
@@ -325,8 +329,9 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     std::string name   = decl_symbol_name(d);
     auto        nit    = m_func_by_name.find(name);
     if (nit != m_func_by_name.end()) {
-        u32 fid = nit->second;
-        if (d->fn.body != nullptr || d->is_defaulted()) {
+        u32  fid     = nit->second;
+        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
+        if (has_def) {
             m_mod.funcs[fid].is_declaration = false;
             m_mod.funcs[fid].sig            = classify_decl_sig(d);
             if ((d->storage & sc_static) != 0 && !d->is_method())
@@ -339,7 +344,8 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     }
 
     // Resolve unmerged forward declaration against a same-TU definition if one exists.
-    if (d->fn.body == nullptr && !d->is_defaulted() && d->name != sym_invalid) {
+    if (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0
+        && d->name != sym_invalid) {
         auto dit = m_defined_funcs_by_sym.find(d->name);
         if (dit != m_defined_funcs_by_sym.end()) {
             for (decl_t* cand : dit->second) {
@@ -351,9 +357,10 @@ u32 lowerer_t::ensure_func(decl_t* d) {
         }
     }
 
+    bool   has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
     func_t fn;
     fn.name           = name;
-    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted());
+    fn.is_declaration = !has_def;
     fn.sig            = classify_decl_sig(d);
 
     bool in_anon_ns = is_in_anon_ns(d->parent_ns)
@@ -377,7 +384,7 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     m_func_map[orig_d]   = fid;
     m_func_map[d]        = fid;
     m_func_by_name[name] = fid;
-    if ((d->fn.body != nullptr || d->is_defaulted()) && !m_lowered_funcs.contains(fid))
+    if (has_def && !m_lowered_funcs.contains(fid))
         m_pending_funcs.push_back(pending_func_t{d, pending_func_t::kind_t::normal});
 
     return fid;
@@ -3216,6 +3223,117 @@ void lowerer_t::finish_fn_blocks() {
     }
 }
 
+void lowerer_t::install_odr_entry(u32 fid, const odr_entry_t& ent) {
+    func_t fn = odr_to_func(ent.func, fid);
+
+    std::vector<u32> local_fns(ent.ref_funcs.size(), invalid_id);
+    for (std::size_t i = 0u; i < ent.ref_funcs.size(); ++i) {
+        const odr_func_ref_t& rf = ent.ref_funcs[i];
+        auto                  it = m_func_by_name.find(rf.name);
+        u32                   cfid;
+        if (it != m_func_by_name.end()) {
+            cfid = it->second;
+            if (rf.was_odr_def && !m_lowered_funcs.contains(cfid)) {
+                if (auto sub = m_odr_cache->lookup_by_sym(rf.name, m_odr_lookup_digest, m_odr_dialect_flags)) {
+                    m_lowered_funcs.insert(cfid);
+                    m_odr_cache->record_ir_hit();
+                    install_odr_entry(cfid, *sub);
+                }
+            }
+        } else {
+            func_t stub;
+            stub.name           = rf.name;
+            stub.sig            = odr_to_abi_sig(rf.sig);
+            stub.is_declaration = true;
+            stub.linkage        = linkage_t::external;
+            cfid                = m_mod.add_func(std::move(stub));
+            m_func_by_name[rf.name] = cfid;
+            if (rf.was_odr_def) {
+                if (auto sub = m_odr_cache->lookup_by_sym(rf.name, m_odr_lookup_digest, m_odr_dialect_flags)) {
+                    m_lowered_funcs.insert(cfid);
+                    m_odr_cache->record_ir_hit();
+                    install_odr_entry(cfid, *sub);
+                }
+            }
+        }
+        local_fns[i] = cfid;
+    }
+
+    std::vector<u32> local_gls(ent.ref_globals.size(), invalid_id);
+    for (std::size_t i = 0u; i < ent.ref_globals.size(); ++i) {
+        const odr_global_ref_t& rg = ent.ref_globals[i];
+        local_gls[i] = ensure_rt_global(rg.name, rg.is_const, rg.byte_size, rg.align, rg.visibility);
+    }
+
+    std::vector<u32> local_sigs(ent.ref_sigs.size(), invalid_id);
+    for (std::size_t i = 0u; i < ent.ref_sigs.size(); ++i)
+        local_sigs[i] = m_mod.add_sig(odr_to_abi_sig(ent.ref_sigs[i]));
+
+    if (fn.personality_fn != invalid_id)
+        fn.personality_fn = local_fns[fn.personality_fn];
+
+    for (inst_t& ins : fn.insts) {
+        if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+            && ins.target_id != invalid_id) {
+            ins.target_id = local_fns[ins.target_id];
+        } else if ((ins.op == op_t::global_addr || ins.op == op_t::eh_typeid)
+                   && ins.target_id != invalid_id) {
+            ins.target_id = local_gls[ins.target_id];
+        } else if (ins.op == op_t::landingpad) {
+            for (u32& cg : ins.catch_globals)
+                cg = local_gls[cg];
+        }
+        if (ins.sig_id != invalid_id)
+            ins.sig_id = local_sigs[ins.sig_id];
+    }
+
+    m_mod.funcs[fid] = std::move(fn);
+}
+
+bool lowerer_t::try_use_odr_cache(u32 fid, const decl_t* d) {
+    if (m_odr_cache == nullptr || d == nullptr || fid >= m_mod.funcs.size())
+        return false;
+
+    const func_t& cur = m_mod.funcs[fid];
+    if (cur.linkage != linkage_t::linkonce_odr && cur.linkage != linkage_t::weak_odr)
+        return false;
+
+    u64 def_hash = hash_odr_decl_def(d, m_interner);
+    if (def_hash == 0u)
+        return false;
+
+    odr_key_t key{def_hash, cur.name, m_odr_lookup_digest, m_odr_dialect_flags};
+    auto      ent = m_odr_cache->lookup(key);
+    if (ent == nullptr) {
+        m_odr_cache->record_ir_miss();
+        m_odr_cand_keys.emplace(fid, std::move(key));
+        return false;
+    }
+
+    m_odr_cache->record_ir_hit();
+#ifdef XF_VERIFY_MEMO
+    m_odr_verify_targets.emplace(fid, std::move(ent));
+    return false;
+#else
+    install_odr_entry(fid, *ent);
+    return true;
+#endif
+}
+
+void lowerer_t::verify_odr_cache_hits(const module_t& mod) const {
+#ifdef XF_VERIFY_MEMO
+    for (const auto& [fid, ent] : m_odr_verify_targets) {
+        if (fid >= mod.funcs.size() || ent == nullptr)
+            continue;
+        std::string fresh_dump  = canonical_func_dump(mod.funcs[fid], mod);
+        std::string cached_dump = canonical_entry_dump(*ent);
+        assert(fresh_dump == cached_dump && "XF_VERIFY_MEMO: cross-TU ODR IR cache mismatch");
+    }
+#else
+    (void)mod;
+#endif
+}
+
 void lowerer_t::lower_func_body(decl_t* d) {
     if (d->is_ctor()) {
         lower_ctor_variant(d, ctor_kind_t::complete);
@@ -3232,6 +3350,9 @@ void lowerer_t::lower_func_body(decl_t* d) {
 
     u32 fid = ensure_func(d);
     if (!m_lowered_funcs.insert(fid).second)
+        return;
+
+    if (try_use_odr_cache(fid, d))
         return;
 
     m_mod.funcs[fid].is_declaration = false;
@@ -3456,8 +3577,8 @@ module_t lowerer_t::run() {
         if (d->kind == decl_kind_t::func_decl) {
             if (is_root_func(d)) {
                 enqueue_root_func(d);
-            } else if ((d->fn.body != nullptr || d->is_defaulted()) && !d->is_deleted()
-                       && !d->is_pure() && d->name != sym_invalid) {
+            } else if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
+                       && !d->is_deleted() && !d->is_pure() && d->name != sym_invalid) {
                 m_defined_funcs_by_sym[d->name].push_back(d);
             }
         } else if (d->kind == decl_kind_t::var_decl) {
@@ -3491,8 +3612,11 @@ module_t lowerer_t::run() {
             while (!m_pending_funcs.empty()) {
                 pending_func_t pf = m_pending_funcs.back();
                 m_pending_funcs.pop_back();
-                if (pf.decl == nullptr || (pf.decl->fn.body == nullptr && !pf.decl->is_defaulted()))
+                if (pf.decl == nullptr
+                    || (pf.decl->fn.body == nullptr && !pf.decl->is_defaulted()
+                        && (pf.decl->cxx_flags & df_odr_cached) == 0)) {
                     continue;
+                }
                 switch (pf.kind) {
                 case pending_func_t::kind_t::normal:
                     lower_func_body(pf.decl);
@@ -3558,8 +3682,10 @@ module_t lower_tu(tu_t&           tu,
         u0 = self_user_ns();
     }
 
-    detail::lowerer_t lowerer(tu, interner, opts.target);
+    detail::lowerer_t lowerer(tu, interner, opts.target,
+                              opts.odr_cache, opts.odr_lookup_digest, opts.odr_dialect_flags);
     module_t          mod = lowerer.run();
+    lowerer.verify_odr_cache_hits(mod);
 
     if (opts.release_ast_after)
         tu.release_ast();
@@ -3582,8 +3708,11 @@ module_t lower_tu(tu_t&           tu,
             std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
         opts.timing->verify_user_ns = u2 >= u1 ? (u2 - u1) : 0u;
     }
-    if (!vr.ok)
+    if (!vr.ok) {
         diag.fatal(span_t{}, "IR verification failed: " + vr.error);
+    } else if (opts.odr_cache != nullptr) {
+        opts.odr_cache->publish_from_module(mod, lowerer.odr_cand_keys());
+    }
 
     return mod;
 }

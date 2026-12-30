@@ -67,6 +67,80 @@ struct parser_syms_t {
     sym_id_t s_override           = sym_invalid;
     sym_id_t s_final              = sym_invalid;
     sym_id_t s_std                = sym_invalid;
+    sym_id_t s_type               = sym_invalid;
+};
+
+enum class std_fast_kind_t : u8 {
+    none = 0,
+    // Alias templates (namespace std / std::__1)
+    alias_enable_if_t,
+    alias_conditional_t,
+    alias_remove_cv_t,
+    alias_remove_const_t,
+    alias_remove_volatile_t,
+    alias_remove_reference_t,
+    alias_remove_cvref_t,
+    alias_decay_t,
+    alias_add_lvalue_ref_t,
+    alias_add_rvalue_ref_t,
+    alias_add_pointer_t,
+    alias_add_const_t,
+    alias_add_volatile_t,
+    alias_add_cv_t,
+    alias_remove_pointer_t,
+    alias_remove_extent_t,
+    alias_remove_all_extents_t,
+    alias_type_identity_t,
+    alias_void_t,
+    // Simple empty { using type = ...; } class templates
+    cls_enable_if,
+    cls_conditional,
+    cls_remove_cv,
+    cls_remove_const,
+    cls_remove_volatile,
+    cls_remove_reference,
+    cls_remove_cvref,
+    cls_decay,
+    cls_add_lvalue_ref,
+    cls_add_rvalue_ref,
+    cls_add_pointer,
+    cls_type_identity,
+    // Variable templates (inline constexpr bool)
+    var_is_same_v,
+    var_is_const_v,
+    var_is_volatile_v,
+    var_is_reference_v,
+    var_is_lvalue_ref_v,
+    var_is_rvalue_ref_v,
+    var_is_pointer_v,
+    var_is_void_v,
+    var_is_integral_v,
+    var_is_floating_point_v,
+    var_is_arithmetic_v,
+    var_is_array_v,
+    var_is_function_v,
+    var_is_class_v,
+    var_is_enum_v,
+    var_is_union_v,
+    var_is_scalar_v,
+    var_is_object_v,
+    var_is_fundamental_v,
+    var_is_signed_v,
+    var_is_unsigned_v,
+    var_is_empty_v,
+    var_is_final_v,
+    var_is_abstract_v,
+    var_is_polymorphic_v,
+    var_is_trivially_copyable_v,
+    var_is_trivially_destructible_v,
+    var_is_base_of_v,
+    var_is_convertible_v,
+    // Concepts
+    concept_same_as,
+    concept_integral,
+    concept_signed_integral,
+    concept_unsigned_integral,
+    concept_floating_point,
 };
 
 struct const_val_t {
@@ -79,6 +153,15 @@ struct overload_res_t {
     decl_t* best      = nullptr;
     bool    ambiguous = false;
     bool    no_viable = false;
+};
+
+struct odr_probe_t {
+    void* ctx = nullptr;
+    bool (*contains)(void* ctx, u64 def_hash, std::string_view canonical_sym,
+                     u64 lookup_digest, u64 dialect_flags) = nullptr;
+    void (*on_skip)(void* ctx)                             = nullptr;
+    u64 lookup_digest = 0u;
+    u64 dialect_flags = 0u;
 };
 
 class sema_t {
@@ -107,6 +190,16 @@ public:
                    ? static_cast<builtin_type_xform_t>(m_builtin_xform[s])
                    : builtin_type_xform_t::none;
     }
+
+    std_fast_kind_t std_fast_kind(sym_id_t s) const noexcept {
+        return s < m_std_fast_kinds.size()
+                   ? static_cast<std_fast_kind_t>(m_std_fast_kinds[s])
+                   : std_fast_kind_t::none;
+    }
+
+    bool in_std_fast_verify() const noexcept { return m_in_std_fast_verify; }
+    void set_in_std_fast_verify(bool on) noexcept { m_in_std_fast_verify = on; }
+    void set_odr_probe(odr_probe_t probe) noexcept { m_odr_probe = probe; }
 
     void mark_template_name(sym_id_t s) {
         if (s == sym_invalid)
@@ -313,6 +406,7 @@ public:
     bool speculating() const noexcept { return m_speculating; }
     bool spec_had_error() const noexcept { return m_spec_had_error; }
     void clear_spec_error() noexcept { m_spec_had_error = false; }
+    void set_spec_error(bool on) noexcept { m_spec_had_error = on; }
     void set_in_unevaluated(bool on) noexcept { m_in_unevaluated = on; }
     bool in_unevaluated() const noexcept { return m_in_unevaluated; }
     void set_in_tmpl_bind_scope(bool on) noexcept { m_in_tmpl_bind_scope = on; }
@@ -469,6 +563,9 @@ private:
     parser_syms_t                     m_parser_syms;
     std::vector<u8>                   m_builtin_trait;
     std::vector<u8>                   m_builtin_xform;
+    std::vector<u8>                   m_std_fast_kinds;
+    bool                              m_in_std_fast_verify = false;
+    odr_probe_t                       m_odr_probe{};
     std::vector<u64>                  m_known_tmpl_bits;
     std::vector<u64>                  m_known_ns_decl_bits;
     std::vector<u64>                  m_known_type_bits;

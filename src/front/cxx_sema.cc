@@ -6,6 +6,8 @@
 #include <string>
 #include <unordered_set>
 
+#include "xf/front/mangle.hh"
+#include "xf/front/odr_hash.hh"
 #include "xf/front/parser.hh"
 #include "xf/support/hash.hh"
 #include "xf/support/small_vec.hh"
@@ -1008,7 +1010,7 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
                               type_t*                         res_ty,
                               decl_t*                         res_decl,
                               const template_inst_entry_t*    inst_ent) {
-    if (tmpl == nullptr || m_inst_cache.empty())
+    if (tmpl == nullptr || m_inst_cache.empty() || m_in_std_fast_verify)
         return;
 
     u64                 key   = hash_template_args(tmpl, args);
@@ -2079,11 +2081,31 @@ expr_t* sema_t::make_this_expr(span_t sp) {
 
 void sema_t::ensure_lazy_defined(decl_t* d) {
     if (d != nullptr && d->kind == decl_kind_t::func_decl && d->fn.body == nullptr
-        && !d->is_deleted() && !d->is_defaulted() && m_active_parser != nullptr) {
+        && !d->is_deleted() && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0
+        && m_active_parser != nullptr) {
         bool need_ret_deduce = (d->type != nullptr && d->type->is_func()
                                 && d->type->fn.ret->non_ref()->unq->is_auto());
         bool is_ce           = (d->cxx_flags & (df_constexpr | df_consteval)) != 0;
         if ((!m_in_unevaluated || need_ret_deduce) && (!m_speculating || is_ce || need_ret_deduce)) {
+#ifndef XF_VERIFY_MEMO
+            // Cross-TU ODR cache fast-path: skip parsing non-constexpr, non-auto lazy body
+            // when a verified IR entry for this exact (def_hash, mangled_name, lookup, dialect) exists.
+            if (m_odr_probe.contains != nullptr && !is_ce && !need_ret_deduce
+                && !d->is_ctor() && !d->is_dtor() && !d->is_virtual()
+                && d->fn.lazy_env != nullptr && ((d->storage & sc_static) == 0 || d->is_method())) {
+                u64 def_hash = hash_odr_decl_def(d, m_interner);
+                if (def_hash != 0u) {
+                    std::string sym = mangle_decl(d, m_interner);
+                    if (m_odr_probe.contains(m_odr_probe.ctx, def_hash, sym,
+                                             m_odr_probe.lookup_digest, m_odr_probe.dialect_flags)) {
+                        d->cxx_flags |= df_odr_cached;
+                        if (m_odr_probe.on_skip != nullptr)
+                            m_odr_probe.on_skip(m_odr_probe.ctx);
+                        return;
+                    }
+                }
+            }
+#endif
             bool prev_unev = m_in_unevaluated;
             if (need_ret_deduce)
                 m_in_unevaluated = false;

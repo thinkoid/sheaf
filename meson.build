@@ -96,6 +96,7 @@ xf_ir_sources = files(
     'src/ir/abi.cc',
     'src/ir/verify.cc',
     'src/ir/text.cc',
+    'src/ir/odr_cache.cc',
     'src/ir/lower.cc',
     'src/ir/lower_cxx.cc',
 )

@@ -32,6 +32,52 @@ void write_pad8(std::ofstream& out, u64& pos) {
     }
 }
 
+sym_id_t detect_canonical_guard(std::span<const token_t> toks) noexcept {
+    if (toks.size() < 7u)
+        return sym_invalid;
+    if (!toks[0].at_bol() || toks[0].kind != tok_kind_t::hash)
+        return sym_invalid;
+    if (toks[1].kind != tok_kind_t::ident || toks[1].sym != sym_pp_ifndef)
+        return sym_invalid;
+    if (toks[2].kind != tok_kind_t::ident)
+        return sym_invalid;
+
+    sym_id_t guard = toks[2].sym;
+    if (!toks[3].at_bol() || toks[3].kind != tok_kind_t::hash)
+        return sym_invalid;
+    if (toks[4].kind != tok_kind_t::ident || toks[4].sym != sym_pp_define)
+        return sym_invalid;
+    if (toks[5].kind != tok_kind_t::ident || toks[5].sym != guard)
+        return sym_invalid;
+
+    int         depth     = 1;
+    std::size_t endif_pos = 0;
+    for (std::size_t i = 6u; i < toks.size(); ++i) {
+        if (toks[i].at_bol() && toks[i].kind == tok_kind_t::hash && i + 1u < toks.size()
+            && toks[i + 1u].kind == tok_kind_t::ident) {
+            sym_id_t dir = toks[i + 1u].sym;
+            if (dir == sym_kw_if || dir == sym_pp_ifdef || dir == sym_pp_ifndef) {
+                ++depth;
+            } else if (dir == sym_pp_endif) {
+                --depth;
+                if (depth == 0) {
+                    endif_pos = i + 2u;
+                    break;
+                }
+            } else if ((dir == sym_kw_else || dir == sym_pp_elif || dir == sym_pp_elifdef
+                        || dir == sym_pp_elifndef)
+                       && depth == 1) {
+                return sym_invalid;
+            }
+        }
+    }
+
+    if (depth != 0 || endif_pos != toks.size())
+        return sym_invalid;
+
+    return guard;
+}
+
 } // namespace
 
 token_image_builder_t::token_image_builder_t(bool cpp_mode)
@@ -52,6 +98,7 @@ void token_image_builder_t::add_header(std::string_view logical_name, std::strin
     lex_result_t lex   = lex_buffer(source_text, 0u, m_interner, nullptr, opts);
     u32          begin = static_cast<u32>(m_tokens.size());
     u32          count = static_cast<u32>(lex.tokens.size());
+    sym_id_t     guard = lex.has_directives ? detect_canonical_guard(lex.tokens) : sym_invalid;
 
     m_tokens.insert(m_tokens.end(), lex.tokens.begin(), lex.tokens.end());
     m_headers.push_back(xfi_header_entry_t{
@@ -59,6 +106,8 @@ void token_image_builder_t::add_header(std::string_view logical_name, std::strin
         lex.has_directives ? 1u : 0u,
         begin,
         count,
+        guard,
+        0u,
     });
 }
 
@@ -355,6 +404,8 @@ token_image_file_t::header_slice_t token_image_file_t::find_header(sym_id_t name
         if (static_cast<u64>(e.token_begin) + e.token_count <= m_total_tokens) {
             return header_slice_t{
                 std::span<const token_t>(m_tokens + e.token_begin, e.token_count),
+                e.name_sym,
+                e.guard_sym,
                 (e.flags & 1u) != 0,
                 true,
             };

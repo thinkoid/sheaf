@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -10,8 +11,10 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "xf/backend/llvm_emit.hh"
@@ -19,9 +22,11 @@
 #include "xf/front/sema.hh"
 #include "xf/ir/ir.hh"
 #include "xf/ir/lower.hh"
+#include "xf/ir/odr_cache.hh"
 #include "xf/lex/pp.hh"
 #include "xf/lex/token_image.hh"
 #include "xf/support/diag.hh"
+#include "xf/support/hash.hh"
 #include "xf/support/interner.hh"
 #include "xf/support/source_map.hh"
 #include "xf/support/undo_log.hh"
@@ -53,7 +58,11 @@ void print_usage(std::ostream& out) {
         << "  --target=<arch>       target architecture (aarch64, x86_64)\n"
         << "  --ast-stats           print AST/Sema arena memory stats\n"
         << "  --pp-stats            print preprocessor / .xfi image stats\n"
+        << "  --odr-stats           print cross-TU ODR cache stats\n"
+        << "  --no-odr-cache        disable cross-TU ODR instantiation cache\n"
         << "  --time-phases         print per-phase wall and user CPU timings\n"
+        << "  -j <N>                worker threads for multi-TU batch mode (0=auto)\n"
+        << "  --out-dir <dir>       output directory for multi-TU non-link mode\n"
         << "  -stdlib=<lib>         select C++ stdlib (libc++, libstdc++)\n"
         << "  -I<dir>               add include search directory\n"
         << "  -isystem <dir>        add system include search directory\n"
@@ -179,13 +188,6 @@ bool write_text_file(const std::string& path, std::string_view text, xf::diag_en
     return true;
 }
 
-std::string default_output_for(std::string_view input, std::string_view ext) {
-    fs::path p(input);
-    p.replace_extension(ext);
-
-    return p.filename().string();
-}
-
 struct temp_dir_t {
     fs::path path;
 
@@ -259,11 +261,32 @@ struct phase_timer_t {
     }
 };
 
-void print_phase_line(const char* name, xf::u64 wall_ns, xf::u64 user_ns) {
-    std::fprintf(stderr, "  %-10s: %8.2f ms wall %8.2f ms user\n",
-                 name,
-                 static_cast<double>(wall_ns) / 1e6,
-                 static_cast<double>(user_ns) / 1e6);
+void print_phase_line(std::ostream& out, const char* name, xf::u64 wall_ns, xf::u64 user_ns) {
+    char buf[128];
+    int  n = std::snprintf(buf, sizeof(buf), "  %-10s: %8.2f ms wall %8.2f ms user\n",
+                           name,
+                           static_cast<double>(wall_ns) / 1e6,
+                           static_cast<double>(user_ns) / 1e6);
+    if (n > 0)
+        out.write(buf, n);
+}
+
+std::string default_output_in(std::string_view input, std::string_view ext, const std::string& out_dir) {
+    fs::path p(input);
+    p.replace_extension(ext);
+    if (!out_dir.empty())
+        return (fs::path(out_dir) / p.filename()).string();
+
+    return p.filename().string();
+}
+
+bool odr_probe_contains(void* ctx, xf::u64 def_hash, std::string_view canonical_sym,
+                        xf::u64 lookup_digest, xf::u64 dialect_flags) {
+    return static_cast<xf::ir::odr_cache_t*>(ctx)->contains(def_hash, canonical_sym, lookup_digest, dialect_flags);
+}
+
+void odr_probe_on_skip(void* ctx) {
+    static_cast<xf::ir::odr_cache_t*>(ctx)->record_sema_skip();
 }
 
 } // namespace
@@ -275,11 +298,14 @@ int main(int argc, char** argv) {
     driver_mode_t            mode             = driver_mode_t::link;
     bool                     print_ast_stats  = false;
     bool                     print_pp_stats   = false;
+    bool                     print_odr_stats  = false;
+    bool                     no_odr_cache     = false;
     bool                     time_phases      = false;
     bool                     no_stdinc        = false;
     bool                     std_explicit     = false;
     bool                     explicit_cpp     = false;
     xf::u32                  cpp_std_ver      = 202302u;
+    xf::u32                  jobs             = 0u;
     std::string              stdlib_choice    = "libc++";
     bool                     char_explicit    = false;
     bool                     char_is_signed   = false;
@@ -288,6 +314,7 @@ int main(int argc, char** argv) {
     std::string              linker_choice;
     xf::ir::target_spec_t    target;
     std::string              output_path;
+    std::string              out_dir;
     std::string              image_path;
     std::vector<std::string> raw_defines;
     std::vector<std::string> inputs;
@@ -337,8 +364,32 @@ int main(int argc, char** argv) {
             print_pp_stats = true;
             continue;
         }
+        if (arg == "--odr-stats") {
+            print_odr_stats = true;
+            continue;
+        }
+        if (arg == "--no-odr-cache") {
+            no_odr_cache = true;
+            continue;
+        }
         if (arg == "--time-phases") {
             time_phases = true;
+            continue;
+        }
+        if (arg == "-j" && i + 1 < argc) {
+            jobs = static_cast<xf::u32>(std::strtoul(argv[++i], nullptr, 10));
+            continue;
+        }
+        if (arg.starts_with("-j") && arg.size() > 2u) {
+            jobs = static_cast<xf::u32>(std::strtoul(std::string(arg.substr(2u)).c_str(), nullptr, 10));
+            continue;
+        }
+        if (arg == "--out-dir" && i + 1 < argc) {
+            out_dir = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--out-dir=")) {
+            out_dir = std::string(arg.substr(10u));
             continue;
         }
         if (arg.starts_with("-stdlib=")) {
@@ -524,23 +575,108 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    temp_dir_t               tmp;
-    std::vector<std::string> link_objects;
-    std::size_t              obj_idx = 0u;
-    bool                     any_cpp = (std_explicit && explicit_cpp);
+    if (!out_dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+    }
 
-    auto ensure_tmp = [&]() -> bool {
-        if (!tmp.path.empty())
-            return true;
-        return tmp.create(diag);
+    struct src_job_t {
+        std::size_t input_idx = 0u;
+        std::size_t obj_idx   = 0u;
+        std::string path;
     };
 
-    for (const std::string& input_path : inputs) {
-        if (is_object_or_archive(input_path)) {
+    std::vector<src_job_t>   src_jobs;
+    std::vector<std::string> link_objects(inputs.size());
+    bool                     any_cpp = (std_explicit && explicit_cpp);
+
+    for (std::size_t idx = 0u; idx < inputs.size(); ++idx) {
+        if (is_object_or_archive(inputs[idx])) {
             if (mode == driver_mode_t::link)
-                link_objects.push_back(input_path);
+                link_objects[idx] = inputs[idx];
             continue;
         }
+        if (std_explicit ? explicit_cpp : is_cpp_source_ext(inputs[idx]))
+            any_cpp = true;
+        src_jobs.push_back(src_job_t{idx, src_jobs.size(), inputs[idx]});
+    }
+
+    temp_dir_t tmp;
+    bool       need_tmp = (mode == driver_mode_t::compile_asm || mode == driver_mode_t::compile_obj
+                           || mode == driver_mode_t::link);
+    if (need_tmp && !src_jobs.empty() && !tmp.create(diag))
+        return 1;
+
+    // Precompute batch-wide dialect & CLI preprocessor digest for content-addressed ODR sharing.
+    xf::u64 base_dialect_flags = xf::hash_u64(
+        static_cast<xf::u64>(target.arch)
+        ^ (static_cast<xf::u64>(char_is_signed ? 1u : 0u) << 8)
+        ^ (static_cast<xf::u64>(cpp_std_ver) << 16)
+        ^ xf::hash_str(stdlib_choice));
+    xf::u64 base_cli_digest = xf::hash_u64(has_image ? img_file.stdlib_hash() : 0x243f6a8885a308d3ULL);
+    for (const std::string& d : raw_defines)
+        base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(d));
+    for (const std::string& u : base_pp_cfg.undefs)
+        base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(u) ^ 0x101u);
+    for (const std::string& id : base_pp_cfg.include_dirs)
+        base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(id) ^ 0x202u);
+
+    xf::ir::odr_cache_t shared_odr_cache;
+    bool                use_odr_cache = (!no_odr_cache && src_jobs.size() > 1u
+                                         && mode != driver_mode_t::preprocess);
+
+    xf::u32 effective_jobs = 1u;
+    if (src_jobs.size() > 1u && mode != driver_mode_t::preprocess) {
+        if (jobs == 0u) {
+            unsigned hc    = std::thread::hardware_concurrency();
+            effective_jobs = std::min<xf::u32>(static_cast<xf::u32>(src_jobs.size()), hc > 0u ? hc : 1u);
+        } else {
+            effective_jobs = std::min<xf::u32>(static_cast<xf::u32>(src_jobs.size()), std::max<xf::u32>(1u, jobs));
+        }
+    }
+
+    struct tu_outcome_t {
+        int         rc = 0;
+        std::string stdout_text;
+        std::string stderr_text;
+        std::string link_obj;
+        xf::u64     lex_wall_ns    = 0u;
+        xf::u64     lex_user_ns    = 0u;
+        xf::u64     parse_wall_ns  = 0u;
+        xf::u64     parse_user_ns  = 0u;
+        xf::u64     lower_wall_ns  = 0u;
+        xf::u64     lower_user_ns  = 0u;
+        xf::u64     verify_wall_ns = 0u;
+        xf::u64     verify_user_ns = 0u;
+        xf::u64     emit_wall_ns   = 0u;
+        xf::u64     emit_user_ns   = 0u;
+        xf::u64     back_wall_ns   = 0u;
+        xf::u64     back_user_ns   = 0u;
+        std::size_t ir_funcs       = 0u;
+        std::size_t ir_func_defs   = 0u;
+        std::size_t ir_globals     = 0u;
+        std::size_t ir_global_defs = 0u;
+        std::size_t ll_bytes       = 0u;
+    };
+
+    std::vector<tu_outcome_t> outcomes(src_jobs.size());
+    const int                 self_rusage_who = (effective_jobs > 1u) ? RUSAGE_THREAD : RUSAGE_SELF;
+
+    auto batch_t0      = std::chrono::steady_clock::now();
+    xf::u64 batch_u0   = rusage_user_ns(RUSAGE_SELF);
+    xf::u64 batch_cu0  = rusage_user_ns(RUSAGE_CHILDREN);
+
+    auto compile_one = [&](std::size_t job_i) {
+        const src_job_t&   job        = src_jobs[job_i];
+        const std::string& input_path = job.path;
+        tu_outcome_t&      out_res    = outcomes[job_i];
+
+        std::ostringstream out_buf;
+        std::ostringstream err_buf;
+        std::ostream*      diag_stream = (effective_jobs > 1u) ? static_cast<std::ostream*>(&err_buf)
+                                                               : static_cast<std::ostream*>(&std::cerr);
+        std::ostream*      stat_stream = (effective_jobs > 1u) ? static_cast<std::ostream*>(&out_buf)
+                                                               : static_cast<std::ostream*>(&std::cout);
 
         phase_timer_t          pt{time_phases};
         xf::u64                lex_wall_ns    = 0u;
@@ -563,41 +699,67 @@ int main(int argc, char** argv) {
         bool                   ran_backend    = false;
 
         auto dump_phases = [&]() {
+            out_res.lex_wall_ns    = lex_wall_ns;
+            out_res.lex_user_ns    = lex_user_ns;
+            out_res.parse_wall_ns  = parse_wall_ns;
+            out_res.parse_user_ns  = parse_user_ns;
+            out_res.lower_wall_ns  = lower_timing.lower_wall_ns;
+            out_res.lower_user_ns  = lower_timing.lower_user_ns;
+            out_res.verify_wall_ns = lower_timing.verify_wall_ns;
+            out_res.verify_user_ns = lower_timing.verify_user_ns;
+            out_res.emit_wall_ns   = emit_wall_ns;
+            out_res.emit_user_ns   = emit_user_ns;
+            out_res.back_wall_ns   = back_wall_ns;
+            out_res.back_user_ns   = back_user_ns;
+            out_res.ir_funcs       = ir_funcs;
+            out_res.ir_func_defs   = ir_func_defs;
+            out_res.ir_globals     = ir_globals;
+            out_res.ir_global_defs = ir_global_defs;
+            out_res.ll_bytes       = ll_bytes;
+
             if (!time_phases)
                 return;
             xf::u64 tot_wall = lex_wall_ns + parse_wall_ns + lower_timing.lower_wall_ns
                              + lower_timing.verify_wall_ns + emit_wall_ns + back_wall_ns;
             xf::u64 tot_user = lex_user_ns + parse_user_ns + lower_timing.lower_user_ns
                              + lower_timing.verify_user_ns + emit_user_ns + back_user_ns;
-            std::fprintf(stderr, "[time-phases] %s\n", input_path.c_str());
-            print_phase_line("lex+pp", lex_wall_ns, lex_user_ns);
+            (*diag_stream) << "[time-phases] " << input_path << '\n';
+            print_phase_line(*diag_stream, "lex+pp", lex_wall_ns, lex_user_ns);
             if (ran_parse)
-                print_phase_line("parse+sema", parse_wall_ns, parse_user_ns);
+                print_phase_line(*diag_stream, "parse+sema", parse_wall_ns, parse_user_ns);
             if (ran_lower) {
-                print_phase_line("ir_lower", lower_timing.lower_wall_ns, lower_timing.lower_user_ns);
-                print_phase_line("ir_verify", lower_timing.verify_wall_ns, lower_timing.verify_user_ns);
+                print_phase_line(*diag_stream, "ir_lower", lower_timing.lower_wall_ns, lower_timing.lower_user_ns);
+                print_phase_line(*diag_stream, "ir_verify", lower_timing.verify_wall_ns, lower_timing.verify_user_ns);
             }
             if (ran_emit)
-                print_phase_line("ir_emit", emit_wall_ns, emit_user_ns);
+                print_phase_line(*diag_stream, "ir_emit", emit_wall_ns, emit_user_ns);
             if (ran_backend)
-                print_phase_line("backend", back_wall_ns, back_user_ns);
-            print_phase_line("total", tot_wall, tot_user);
+                print_phase_line(*diag_stream, "backend", back_wall_ns, back_user_ns);
+            print_phase_line(*diag_stream, "total", tot_wall, tot_user);
             if (ran_lower) {
-                std::fprintf(stderr,
-                             "  ir_stats  : funcs=%zu (defs=%zu) globals=%zu (defs=%zu) ll_bytes=%zu\n",
-                             ir_funcs, ir_func_defs, ir_globals, ir_global_defs, ll_bytes);
+                char buf[160];
+                int  n = std::snprintf(buf, sizeof(buf),
+                                       "  ir_stats  : funcs=%zu (defs=%zu) globals=%zu (defs=%zu) ll_bytes=%zu\n",
+                                       ir_funcs, ir_func_defs, ir_globals, ir_global_defs, ll_bytes);
+                if (n > 0)
+                    diag_stream->write(buf, n);
             }
         };
 
+        auto finish = [&](int rc) {
+            out_res.rc          = rc;
+            out_res.stdout_text = out_buf.str();
+            out_res.stderr_text = err_buf.str();
+        };
+
         xf::source_map_t  tu_sm;
-        xf::diag_engine_t tu_diag(tu_sm, &std::cerr);
+        xf::diag_engine_t tu_diag(tu_sm, diag_stream);
         xf::interner_t    interner;
         xf::pp_config_t   pp_cfg = base_pp_cfg;
 
         pp_cfg.cpp_mode    = std_explicit ? explicit_cpp : is_cpp_source_ext(input_path);
         pp_cfg.cpp_std_ver = cpp_std_ver;
         if (pp_cfg.cpp_mode) {
-            any_cpp = true;
             if (!no_stdinc) {
                 std::error_code          ec;
                 std::vector<std::string> cxx_sys;
@@ -633,17 +795,21 @@ int main(int argc, char** argv) {
             }
         }
         if (has_image) {
-            interner.attach_base(img_file.interner_base());
-            pp_cfg.header_image = &img_file;
-            if (pp_cfg.cpp_mode)
-                pp_cfg.expected_image_flags = xf::xfi_df_cpp;
+            bool img_is_cpp = (img_file.dialect_flags() & xf::xfi_df_cpp) != 0u;
+            if (img_is_cpp == pp_cfg.cpp_mode) {
+                interner.attach_base(img_file.interner_base());
+                pp_cfg.header_image = &img_file;
+                if (pp_cfg.cpp_mode)
+                    pp_cfg.expected_image_flags = xf::xfi_df_cpp;
+            }
         }
 
-        pt.start();
+        pt.start(self_rusage_who);
         auto loaded = tu_sm.load_file(input_path);
         if (!loaded.has_value()) {
             tu_diag.error(xf::span_t{}, loaded.error());
-            return 1;
+            finish(1);
+            return;
         }
 
         bool               tu_is_cpp = pp_cfg.cpp_mode;
@@ -652,51 +818,71 @@ int main(int argc, char** argv) {
             pp.define_from_cli(spec);
 
         std::vector<xf::token_t> toks = pp.preprocess_file(*loaded);
-        pt.stop(lex_wall_ns, lex_user_ns);
+        pt.stop(lex_wall_ns, lex_user_ns, self_rusage_who);
         if (print_pp_stats) {
-            std::cout << "image_hits=" << pp.image_overlay_hits()
-                      << " image_fallbacks=" << pp.image_fallback_count()
-                      << " guard_skips=" << pp.include_guard_skips()
-                      << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0) << '\n';
+            (*stat_stream) << "image_hits=" << pp.image_overlay_hits()
+                           << " image_fallbacks=" << pp.image_fallback_count()
+                           << " guard_skips=" << pp.include_guard_skips()
+                           << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0) << '\n';
         }
-        if (tu_diag.has_errors())
-            return 1;
+        if (tu_diag.has_errors()) {
+            finish(1);
+            return;
+        }
 
         if (mode == driver_mode_t::preprocess) {
             std::string text = xf::format_preprocessed(toks, interner);
-            if (!write_text_file(output_path, text, tu_diag))
-                return 1;
+            if (!write_text_file(output_path, text, tu_diag)) {
+                finish(1);
+                return;
+            }
             dump_phases();
-            continue;
+            finish(0);
+            return;
         }
 
+        bool    tu_odr_ok       = use_odr_cache && tu_is_cpp && pp.stdlib_state_clean();
+        xf::u64 tu_lookup_digest = xf::hash_u64(base_cli_digest ^ (pp.stdlib_state_clean() ? 0x111u : 0x222u));
+
         ran_parse = true;
-        pt.start();
+        pt.start(self_rusage_who);
         xf::tu_t       tu(char_is_signed, tu_is_cpp);
         xf::undo_log_t undo;
         xf::sema_t     sema(tu, interner, tu_diag, undo);
-        xf::parser_t   parser(toks, sema);
+        if (tu_odr_ok) {
+            sema.set_odr_probe(xf::odr_probe_t{
+                &shared_odr_cache,
+                &odr_probe_contains,
+                &odr_probe_on_skip,
+                tu_lookup_digest,
+                base_dialect_flags,
+            });
+        }
+        xf::parser_t parser(toks, sema);
 
         parser.parse_translation_unit();
-        pt.stop(parse_wall_ns, parse_user_ns);
-        if (tu_diag.has_errors())
-            return 1;
+        pt.stop(parse_wall_ns, parse_user_ns, self_rusage_who);
+        if (tu_diag.has_errors()) {
+            finish(1);
+            return;
+        }
 
         if (print_ast_stats) {
             std::size_t src_bytes = 0u;
             for (xf::file_id_t fid = 1u; fid <= tu_sm.file_count(); ++fid)
                 src_bytes += tu_sm.content(fid).size();
 
-            std::cout << "ast_bytes=" << tu.ast_bytes()
-                      << " sema_bytes=" << tu.sema_bytes()
-                      << " src_bytes=" << src_bytes
-                      << " decls=" << tu.decls.size()
-                      << " tokens=" << toks.size() << '\n';
+            (*stat_stream) << "ast_bytes=" << tu.ast_bytes()
+                           << " sema_bytes=" << tu.sema_bytes()
+                           << " src_bytes=" << src_bytes
+                           << " decls=" << tu.decls.size()
+                           << " tokens=" << toks.size() << '\n';
         }
 
         if (mode == driver_mode_t::syntax_only) {
             dump_phases();
-            continue;
+            finish(0);
+            return;
         }
 
         ran_lower = true;
@@ -705,9 +891,16 @@ int main(int argc, char** argv) {
         lopts.release_ast_after = true;
         if (time_phases)
             lopts.timing = &lower_timing;
+        if (tu_odr_ok) {
+            lopts.odr_cache         = &shared_odr_cache;
+            lopts.odr_lookup_digest = tu_lookup_digest;
+            lopts.odr_dialect_flags = base_dialect_flags;
+        }
         xf::ir::module_t mod = xf::ir::lower_tu(tu, interner, tu_diag, lopts);
-        if (tu_diag.has_errors())
-            return 1;
+        if (tu_diag.has_errors()) {
+            finish(1);
+            return;
+        }
 
         if (time_phases) {
             ir_funcs   = mod.funcs.size();
@@ -724,48 +917,54 @@ int main(int argc, char** argv) {
 
         if (mode == driver_mode_t::emit_xir) {
             ran_emit = true;
-            pt.start();
+            pt.start(self_rusage_who);
             std::string xir = xf::ir::print_module(mod);
-            pt.stop(emit_wall_ns, emit_user_ns);
+            pt.stop(emit_wall_ns, emit_user_ns, self_rusage_who);
             ll_bytes = xir.size();
-            if (!write_text_file(output_path, xir, tu_diag))
-                return 1;
+            std::string out_file = output_path.empty() ? default_output_in(input_path, ".xir", out_dir) : output_path;
+            if (!write_text_file(out_file, xir, tu_diag)) {
+                finish(1);
+                return;
+            }
             dump_phases();
-            continue;
+            finish(0);
+            return;
         }
 
         ran_emit = true;
-        pt.start();
+        pt.start(self_rusage_who);
         std::string llvm_ir = xf::backend::emit_llvm_ir(mod);
-        pt.stop(emit_wall_ns, emit_user_ns);
+        pt.stop(emit_wall_ns, emit_user_ns, self_rusage_who);
         ll_bytes = llvm_ir.size();
 
         if (mode == driver_mode_t::emit_llvm) {
-            if (!write_text_file(output_path, llvm_ir, tu_diag))
-                return 1;
+            std::string out_file = output_path.empty() ? default_output_in(input_path, ".ll", out_dir) : output_path;
+            if (!write_text_file(out_file, llvm_ir, tu_diag)) {
+                finish(1);
+                return;
+            }
             dump_phases();
-            continue;
+            finish(0);
+            return;
         }
-
-        if (!ensure_tmp())
-            return 1;
 
         ran_backend = true;
         pt.start(RUSAGE_CHILDREN);
-        std::string ll_path = (tmp.path / ("tu_" + std::to_string(obj_idx) + ".ll")).string();
-        if (!write_text_file(ll_path, llvm_ir, tu_diag))
-            return 1;
+        std::string ll_path = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".ll")).string();
+        if (!write_text_file(ll_path, llvm_ir, tu_diag)) {
+            finish(1);
+            return;
+        }
 
         std::string out_file;
         if (mode == driver_mode_t::compile_asm) {
-            out_file = output_path.empty() ? default_output_for(input_path, ".s") : output_path;
+            out_file = output_path.empty() ? default_output_in(input_path, ".s", out_dir) : output_path;
         } else if (mode == driver_mode_t::compile_obj) {
-            out_file = output_path.empty() ? default_output_for(input_path, ".o") : output_path;
+            out_file = output_path.empty() ? default_output_in(input_path, ".o", out_dir) : output_path;
         } else {
-            out_file = (tmp.path / ("tu_" + std::to_string(obj_idx) + ".o")).string();
-            link_objects.push_back(out_file);
+            out_file         = (tmp.path / ("tu_" + std::to_string(job.obj_idx) + ".o")).string();
+            out_res.link_obj = out_file;
         }
-        ++obj_idx;
 
         std::vector<std::string> cmd = {
             "clang",
@@ -788,13 +987,87 @@ int main(int argc, char** argv) {
         if (rc != 0) {
             tu_diag.error(xf::span_t{}, "Stage 1 LLVM backend invocation failed with exit code "
                                             + std::to_string(rc));
-            return rc;
+            finish(rc);
+            return;
         }
         dump_phases();
+        finish(0);
+    };
+
+    if (effective_jobs <= 1u) {
+        for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
+            compile_one(i);
+            if (outcomes[i].rc != 0)
+                return outcomes[i].rc;
+        }
+    } else {
+        std::atomic<std::size_t> next_job{0u};
+        std::vector<std::thread> workers;
+        workers.reserve(effective_jobs);
+        for (xf::u32 w = 0u; w < effective_jobs; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    std::size_t ji = next_job.fetch_add(1u, std::memory_order_relaxed);
+                    if (ji >= src_jobs.size())
+                        break;
+                    compile_one(ji);
+                }
+            });
+        }
+        for (std::thread& th : workers)
+            th.join();
+
+        int first_err = 0;
+        for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
+            if (!outcomes[i].stdout_text.empty())
+                std::cout << outcomes[i].stdout_text;
+            if (!outcomes[i].stderr_text.empty())
+                std::cerr << outcomes[i].stderr_text;
+            if (outcomes[i].rc != 0 && first_err == 0)
+                first_err = outcomes[i].rc;
+        }
+        if (first_err != 0)
+            return first_err;
+    }
+
+    for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
+        if (!outcomes[i].link_obj.empty())
+            link_objects[src_jobs[i].input_idx] = outcomes[i].link_obj;
+    }
+
+    if (time_phases && src_jobs.size() > 1u) {
+        auto    batch_t1  = std::chrono::steady_clock::now();
+        xf::u64 batch_w   = static_cast<xf::u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(batch_t1 - batch_t0).count());
+        xf::u64 batch_u   = rusage_user_ns(RUSAGE_SELF) - batch_u0;
+        xf::u64 batch_cu  = rusage_user_ns(RUSAGE_CHILDREN) - batch_cu0;
+        std::fprintf(stderr,
+                     "[batch-summary] tus=%zu jobs=%u wall=%.2f ms self_user=%.2f ms child_user=%.2f ms\n",
+                     src_jobs.size(), effective_jobs,
+                     static_cast<double>(batch_w) / 1e6,
+                     static_cast<double>(batch_u) / 1e6,
+                     static_cast<double>(batch_cu) / 1e6);
+    }
+
+    if (print_odr_stats) {
+        xf::ir::odr_stats_t ost = shared_odr_cache.stats();
+        std::cout << "odr_entries=" << ost.entries
+                  << " odr_sema_skips=" << ost.sema_skips
+                  << " odr_ir_hits=" << ost.ir_hits
+                  << " odr_ir_misses=" << ost.ir_misses
+                  << " odr_published=" << ost.published << '\n';
     }
 
     if (mode != driver_mode_t::link)
         return 0;
+
+    std::vector<std::string> final_link_objects;
+    final_link_objects.reserve(link_objects.size());
+    for (const std::string& obj : link_objects) {
+        if (!obj.empty())
+            final_link_objects.push_back(obj);
+    }
+    link_objects = std::move(final_link_objects);
 
     std::string final_out = output_path.empty() ? "a.out" : output_path;
     std::string chosen_ld = linker_choice;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deque>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -32,13 +33,16 @@ struct pp_config_t {
 };
 
 struct macro_def_t {
-    sym_id_t             name         = sym_invalid;
-    bool                 is_func_like = false;
-    bool                 is_variadic  = false;
-    bool                 is_builtin   = false;
-    sym_id_t             va_param     = sym_invalid;
+    sym_id_t              name               = sym_invalid;
+    bool                  is_func_like       = false;
+    bool                  is_variadic        = false;
+    bool                  is_builtin         = false;
+    bool                  has_hash_hash      = false;
+    bool                  has_pragma_op      = false;
+    bool                  body_all_non_ident = true;
+    sym_id_t              va_param           = sym_invalid;
     std::vector<sym_id_t> params;
-    std::vector<token_t> body;
+    std::vector<token_t>  body;
 };
 
 class preprocessor_t {
@@ -78,23 +82,33 @@ private:
     };
 
     struct active_file_t {
-        file_id_t   file_id    = file_invalid;
+        file_id_t   file_id        = file_invalid;
         std::string canonical_path;
         std::string dir;
         std::string image_header_name;
-        int         search_idx = -1; // index into search path for #include_next
-        u32         line_bias  = 0;  // adjusted by #line
+        sym_id_t    image_name_sym = sym_invalid;
+        int         search_idx     = -1; // index into search path for #include_next
+        u32         line_bias      = 0;  // adjusted by #line
         std::string line_file;
-        bool        from_image = false;
+        bool        from_image     = false;
     };
 
     struct resolved_header_t {
-        bool                     found        = false;
-        bool                     from_image   = false;
+        bool                     found           = false;
+        bool                     from_image      = false;
+        sym_id_t                 image_name_sym  = sym_invalid;
+        sym_id_t                 image_guard_sym = sym_invalid;
         std::string              path;
         std::string              dir;
-        int                      search_idx   = -1;
+        int                      search_idx      = -1;
         std::span<const token_t> image_tokens;
+    };
+
+    struct disk_resolve_entry_t {
+        bool        found      = false;
+        std::string path;
+        std::string dir;
+        int         search_idx = -1;
     };
 
     using hide_set_t = small_vec_t<sym_id_t, 4>;
@@ -103,8 +117,16 @@ private:
     void register_macro(macro_def_t def);
     void unregister_macro(sym_id_t name);
 
+    const macro_def_t* lookup_macro(sym_id_t sym) const noexcept {
+        return sym < m_macro_table.size() ? m_macro_table[sym] : nullptr;
+    }
+
     bool is_maybe_macro(sym_id_t sym) const noexcept {
-        return sym < m_maybe_macro.size() && m_maybe_macro[sym] != 0;
+        return lookup_macro(sym) != nullptr;
+    }
+
+    bool is_image_pragma_once(sym_id_t sym) const noexcept {
+        return sym < m_image_pragma_once.size() && m_image_pragma_once[sym] != 0u;
     }
 
     u32  intern_hide_set(const hide_set_t& hs);
@@ -115,12 +137,12 @@ private:
                               active_file_t&           ctx,
                               std::vector<token_t>&    out);
 
-    void handle_directive(std::span<const token_t> line,
-                          active_file_t&           ctx,
-                          std::vector<cond_frame_t>& conds,
-                          std::vector<token_t>&    out);
+    void handle_directive(std::span<const token_t>       line,
+                          active_file_t&                 ctx,
+                          small_vec_t<cond_frame_t, 16>& conds,
+                          std::vector<token_t>&          out);
 
-    bool cond_is_active(const std::vector<cond_frame_t>& conds) const noexcept;
+    bool cond_is_active(const small_vec_t<cond_frame_t, 16>& conds) const noexcept;
 
     void expand_stream(std::span<const token_t> input,
                        const active_file_t&     ctx,
@@ -129,7 +151,7 @@ private:
 
     bool expand_one_macro(const token_t&           inv_tok,
                           const macro_def_t&       def,
-                          std::vector<token_t>&    stream,
+                          small_vec_t<token_t, 16>& stream,
                           std::size_t&             pos,
                           const active_file_t&     ctx,
                           std::vector<token_t>&    produced);
@@ -165,26 +187,32 @@ private:
 
     static sym_id_t detect_include_guard(std::span<const token_t> toks) noexcept;
 
-    source_map_t&                               m_sm;
-    interner_t&                                 m_interner;
-    diag_engine_t&                              m_diag;
-    pp_config_t                                 m_cfg;
-    std::unordered_map<sym_id_t, macro_def_t>   m_macros;
-    std::vector<u8>                             m_maybe_macro;
-    std::vector<hide_set_t>                     m_hide_sets;
-    std::unordered_map<std::string, cached_file_t> m_file_cache;
-    std::unordered_map<std::string, sym_id_t>      m_image_guards;
-    std::unordered_set<std::string>                m_pragma_once;
-    std::string                                    m_base_file;
-    u32                                         m_include_depth      = 0;
-    u64                                         m_counter            = 0;
-    u64                                         m_guard_skips        = 0;
-    u64                                         m_cache_hits         = 0;
-    u64                                         m_image_hits         = 0;
-    u64                                         m_image_fallbacks    = 0;
-    bool                                        m_seeding_predefs    = false;
-    bool                                        m_stdlib_state_dirty = false;
-    bool                                        m_in_system_header   = false;
+    source_map_t&                                        m_sm;
+    interner_t&                                          m_interner;
+    diag_engine_t&                                       m_diag;
+    pp_config_t                                          m_cfg;
+    std::deque<macro_def_t>                              m_macro_pool;
+    std::vector<const macro_def_t*>                      m_macro_table;
+    std::vector<hide_set_t>                              m_hide_sets;
+    std::unordered_map<std::string, cached_file_t>       m_file_cache;
+    std::unordered_map<std::string, disk_resolve_entry_t> m_disk_resolve_cache;
+    std::vector<u8>                                      m_image_pragma_once;
+    std::unordered_set<std::string>                      m_pragma_once;
+    std::vector<token_t>                                 m_if_stage1;
+    std::vector<token_t>                                 m_if_expanded;
+    std::vector<token_t>                                 m_if_final;
+    sym_id_t                                             m_sym_zero           = sym_invalid;
+    sym_id_t                                             m_sym_one            = sym_invalid;
+    std::string                                          m_base_file;
+    u32                                                  m_include_depth      = 0;
+    u64                                                  m_counter            = 0;
+    u64                                                  m_guard_skips        = 0;
+    u64                                                  m_cache_hits         = 0;
+    u64                                                  m_image_hits         = 0;
+    u64                                                  m_image_fallbacks    = 0;
+    bool                                                 m_seeding_predefs    = false;
+    bool                                                 m_stdlib_state_dirty = false;
+    bool                                                 m_in_system_header   = false;
 
     void mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept;
 };
