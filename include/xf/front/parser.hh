@@ -164,7 +164,7 @@ private:
     void           skip_balanced() noexcept;
     void           skip_template_angle_bracket() noexcept;
     void           skip_attributes();
-    void           skip_asm_label();
+    sym_id_t       skip_asm_label();
     void           sync_to_stmt_or_semi() noexcept;
 
     bool is_decl_spec_start() const noexcept;
@@ -255,6 +255,12 @@ private:
     std::size_t              m_pos                = 0;
     u32                      m_pending_gt         = 0; // split `>>` into two `>` in template arg lists
     lazy_method_env_t*       m_cur_lazy_env       = nullptr;
+    struct pending_nested_method_t {
+        decl_t*            dm       = nullptr;
+        record_decl_t*     rec      = nullptr;
+        lazy_method_env_t* lazy_env = nullptr;
+    };
+    std::vector<pending_nested_method_t> m_pending_nested_methods;
     bool                     m_stop_at_gt         = false; // stop relational parsing at `>` inside `<...>`
     static constexpr u32     max_inst_depth       = 128u;
 };

@@ -1736,28 +1736,337 @@ u32 lowerer_t::lower_derived_to_base_ptr(u32            ptr_val,
     return emit_load(val_ty_t::ptr, slot, 8u);
 }
 
+u32 lowerer_t::try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::span<const u32> arg_vals) {
+    const decl_t* m = e->mcall.method;
+    if (!m_tu.cpp_mode || m == nullptr || m->parent_rec == nullptr || m->type == nullptr
+        || !m->type->is_func() || this_ptr == invalid_id) {
+        return invalid_id;
+    }
+
+    const record_decl_t* rec = m->parent_rec;
+    // Strictly require verified host libc++ inline ABI namespace `std::__1`.
+    if (rec->parent_rec != nullptr || rec->parent_ns == nullptr || rec->parent_ns->parent == nullptr
+        || rec->parent_ns->name == sym_invalid || rec->parent_ns->parent->name == sym_invalid) {
+        return invalid_id;
+    }
+    if (m_interner.view(rec->parent_ns->name) != "__1"
+        || m_interner.view(rec->parent_ns->parent->name) != "std") {
+        return invalid_id;
+    }
+    if (rec->name == sym_invalid || rec->tmpl_info == nullptr)
+        return invalid_id;
+
+    std::string_view rname = m_interner.view(rec->name);
+    std::string_view mname = m->name != sym_invalid ? m_interner.view(m->name) : std::string_view{};
+    const type_t*    ret_t = m->type->fn.ret;
+
+    auto div_by_elem = [&](u32 byte_diff, u64 elem_sz) -> u32 {
+        if (elem_sz <= 1u)
+            return byte_diff;
+        if ((elem_sz & (elem_sz - 1u)) == 0u) {
+            u64 sh = 0u;
+            u64 tmp = elem_sz;
+            while (tmp > 1u) { tmp >>= 1u; ++sh; }
+            return emit_binop(op_t::lshr, val_ty_t::i64, byte_diff, emit_const_int(val_ty_t::i64, sh));
+        }
+        return emit_binop(op_t::udiv, val_ty_t::i64, byte_diff, emit_const_int(val_ty_t::i64, elem_sz));
+    };
+
+    auto mul_by_elem = [&](u32 idx64, u64 elem_sz) -> u32 {
+        if (elem_sz <= 1u)
+            return idx64;
+        if ((elem_sz & (elem_sz - 1u)) == 0u) {
+            u64 sh = 0u;
+            u64 tmp = elem_sz;
+            while (tmp > 1u) { tmp >>= 1u; ++sh; }
+            return emit_binop(op_t::shl, val_ty_t::i64, idx64, emit_const_int(val_ty_t::i64, sh));
+        }
+        return emit_binop(op_t::mul, val_ty_t::i64, idx64, emit_const_int(val_ty_t::i64, elem_sz));
+    };
+
+    // 1. libc++ `std::__1::vector<T, std::__1::allocator<T>>` (24 B: __begin_@0, __end_@8, __cap_@16).
+    if (rname == "vector" && rec->size == 24u && rec->align == 8u && rec->tmpl_info->arg_count >= 1u
+        && rec->tmpl_info->args[0].kind == tmpl_arg_kind_t::type_arg
+        && rec->tmpl_info->args[0].type != nullptr) {
+        const type_t* elem_ty = rec->tmpl_info->args[0].type->unq;
+        if (elem_ty->is_bool() || elem_ty->size == 0u)
+            return invalid_id;
+        if (rec->tmpl_info->arg_count >= 2u) {
+            const auto& a1 = rec->tmpl_info->args[1];
+            if (a1.kind != tmpl_arg_kind_t::type_arg || a1.type == nullptr
+                || !a1.type->unq->is_record() || a1.type->unq->record == nullptr
+                || a1.type->unq->record->name == sym_invalid
+                || m_interner.view(a1.type->unq->record->name) != "allocator") {
+                return invalid_id;
+            }
+        }
+        u64 elem_sz = elem_ty->size;
+        if (arg_vals.empty()) {
+            if (mname == "data" && ret_t->is_pointer())
+                return emit_load(val_ty_t::ptr, this_ptr, 8u);
+            if (mname == "front" && ret_t->is_reference())
+                return emit_load(val_ty_t::ptr, this_ptr, 8u);
+            if (mname == "back" && ret_t->is_reference()) {
+                u32 end_p = emit_load(val_ty_t::ptr, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 8u)), 8u);
+                return emit_gep_bytes(end_p, emit_const_int(val_ty_t::i64, static_cast<u64>(-static_cast<i64>(elem_sz))));
+            }
+            if (mname == "size" && ret_t->is_integer() && ret_t->size == 8u) {
+                u32 beg_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+                u32 end_p = emit_load(val_ty_t::ptr, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 8u)), 8u);
+                u32 diff  = emit_binop(op_t::sub, val_ty_t::i64,
+                                       emit_unop(op_t::ptrtoint, val_ty_t::i64, end_p),
+                                       emit_unop(op_t::ptrtoint, val_ty_t::i64, beg_p));
+                return div_by_elem(diff, elem_sz);
+            }
+            if (mname == "capacity" && ret_t->is_integer() && ret_t->size == 8u) {
+                u32 beg_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+                u32 cap_p = emit_load(val_ty_t::ptr, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 16u)), 8u);
+                u32 diff  = emit_binop(op_t::sub, val_ty_t::i64,
+                                       emit_unop(op_t::ptrtoint, val_ty_t::i64, cap_p),
+                                       emit_unop(op_t::ptrtoint, val_ty_t::i64, beg_p));
+                return div_by_elem(diff, elem_sz);
+            }
+            if (mname == "empty" && ret_t->is_bool()) {
+                u32 beg_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+                u32 end_p = emit_load(val_ty_t::ptr, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 8u)), 8u);
+                u32 eq    = emit_binop(op_t::icmp_eq, val_ty_t::i1, beg_p, end_p);
+                return emit_unop(op_t::zext, val_ty_t::i8, eq);
+            }
+        } else if (arg_vals.size() == 1u && m->op_kind == cxx_op_t::subscript && ret_t->is_reference()) {
+            u32 beg_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+            u32 off   = mul_by_elem(arg_vals[0], elem_sz);
+            return emit_gep_bytes(beg_p, off);
+        }
+        return invalid_id;
+    }
+
+    // 2. libc++ `std::__1::span<T, Extent>` (dynamic: 16 B __data_@0, __size_@8; static: 8 B __data_@0).
+    if (rname == "span" && rec->tmpl_info->arg_count == 2u
+        && rec->tmpl_info->args[0].kind == tmpl_arg_kind_t::type_arg
+        && rec->tmpl_info->args[0].type != nullptr
+        && rec->tmpl_info->args[1].kind == tmpl_arg_kind_t::value_arg) {
+        const type_t* elem_ty = rec->tmpl_info->args[0].type->unq;
+        if (elem_ty->size == 0u)
+            return invalid_id;
+        u64  elem_sz    = elem_ty->size;
+        i64  extent     = rec->tmpl_info->args[1].ival;
+        bool is_dynamic = (extent == -1);
+        if (is_dynamic && !(rec->size == 16u && rec->align == 8u))
+            return invalid_id;
+        if (!is_dynamic && !(rec->size == 8u && rec->align == 8u))
+            return invalid_id;
+
+        auto load_span_sz = [&]() -> u32 {
+            return is_dynamic
+                       ? emit_load(val_ty_t::i64, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 8u)), 8u)
+                       : emit_const_int(val_ty_t::i64, static_cast<u64>(extent));
+        };
+
+        if (arg_vals.empty()) {
+            if (mname == "data" && ret_t->is_pointer())
+                return emit_load(val_ty_t::ptr, this_ptr, 8u);
+            if (mname == "front" && ret_t->is_reference())
+                return emit_load(val_ty_t::ptr, this_ptr, 8u);
+            if (mname == "back" && ret_t->is_reference()) {
+                u32 data_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+                u32 last_i = emit_binop(op_t::sub, val_ty_t::i64, load_span_sz(), emit_const_int(val_ty_t::i64, 1u));
+                return emit_gep_bytes(data_p, mul_by_elem(last_i, elem_sz));
+            }
+            if (mname == "size" && ret_t->is_integer() && ret_t->size == 8u)
+                return load_span_sz();
+            if (mname == "size_bytes" && ret_t->is_integer() && ret_t->size == 8u)
+                return mul_by_elem(load_span_sz(), elem_sz);
+            if (mname == "empty" && ret_t->is_bool()) {
+                u32 eq = emit_binop(op_t::icmp_eq, val_ty_t::i1, load_span_sz(), emit_const_int(val_ty_t::i64, 0u));
+                return emit_unop(op_t::zext, val_ty_t::i8, eq);
+            }
+        } else if (arg_vals.size() == 1u && m->op_kind == cxx_op_t::subscript && ret_t->is_reference()) {
+            u32 data_p = emit_load(val_ty_t::ptr, this_ptr, 8u);
+            return emit_gep_bytes(data_p, mul_by_elem(arg_vals[0], elem_sz));
+        }
+        return invalid_id;
+    }
+
+    // 3. libc++ `std::__1::basic_string<char, char_traits<char>, allocator<char>>` (24 B ABI v1 LE LP64).
+    if (rname == "basic_string" && rec->size == 24u && rec->align == 8u && rec->tmpl_info->arg_count >= 3u
+        && rec->tmpl_info->args[0].kind == tmpl_arg_kind_t::type_arg
+        && rec->tmpl_info->args[0].type != nullptr && rec->tmpl_info->args[0].type->unq->kind == type_kind_t::char_ty
+        && rec->tmpl_info->args[1].kind == tmpl_arg_kind_t::type_arg
+        && rec->tmpl_info->args[1].type != nullptr && rec->tmpl_info->args[1].type->unq->is_record()
+        && rec->tmpl_info->args[1].type->unq->record != nullptr
+        && rec->tmpl_info->args[1].type->unq->record->name != sym_invalid
+        && m_interner.view(rec->tmpl_info->args[1].type->unq->record->name) == "char_traits"
+        && rec->tmpl_info->args[2].kind == tmpl_arg_kind_t::type_arg
+        && rec->tmpl_info->args[2].type != nullptr && rec->tmpl_info->args[2].type->unq->is_record()
+        && rec->tmpl_info->args[2].type->unq->record != nullptr
+        && rec->tmpl_info->args[2].type->unq->record->name != sym_invalid
+        && m_interner.view(rec->tmpl_info->args[2].type->unq->record->name) == "allocator") {
+        auto emit_str_is_long = [&](u32& out_b0) -> u32 {
+            out_b0    = emit_load(val_ty_t::i8, this_ptr, 1u);
+            u32 low1  = emit_binop(op_t::and_op, val_ty_t::i8, out_b0, emit_const_int(val_ty_t::i8, 1u));
+            return emit_binop(op_t::icmp_ne, val_ty_t::i1, low1, emit_const_int(val_ty_t::i8, 0u));
+        };
+        auto emit_str_size = [&]() -> u32 {
+            u32 b0       = invalid_id;
+            u32 is_long  = emit_str_is_long(b0);
+            u32 short_b  = emit_binop(op_t::lshr, val_ty_t::i8, b0, emit_const_int(val_ty_t::i8, 1u));
+            u32 short_sz = emit_unop(op_t::zext, val_ty_t::i64, short_b);
+            u32 long_sz  = emit_load(val_ty_t::i64, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 8u)), 8u);
+            inst_t sel;
+            sel.op = op_t::select;
+            sel.ty = val_ty_t::i64;
+            sel.ops.push_back(is_long);
+            sel.ops.push_back(long_sz);
+            sel.ops.push_back(short_sz);
+            return emit(std::move(sel));
+        };
+        auto emit_str_data = [&]() -> u32 {
+            u32 b0      = invalid_id;
+            u32 is_long = emit_str_is_long(b0);
+            u32 short_p = emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 1u));
+            u32 long_p  = emit_load(val_ty_t::ptr, emit_gep_bytes(this_ptr, emit_const_int(val_ty_t::i64, 16u)), 8u);
+            inst_t sel;
+            sel.op = op_t::select;
+            sel.ty = val_ty_t::ptr;
+            sel.ops.push_back(is_long);
+            sel.ops.push_back(long_p);
+            sel.ops.push_back(short_p);
+            return emit(std::move(sel));
+        };
+
+        if (arg_vals.empty()) {
+            if ((mname == "size" || mname == "length") && ret_t->is_integer() && ret_t->size == 8u)
+                return emit_str_size();
+            if (mname == "empty" && ret_t->is_bool()) {
+                u32 eq = emit_binop(op_t::icmp_eq, val_ty_t::i1, emit_str_size(), emit_const_int(val_ty_t::i64, 0u));
+                return emit_unop(op_t::zext, val_ty_t::i8, eq);
+            }
+            if ((mname == "data" || mname == "c_str") && ret_t->is_pointer())
+                return emit_str_data();
+        } else if (arg_vals.size() == 1u && m->op_kind == cxx_op_t::subscript && ret_t->is_reference()) {
+            return emit_gep_bytes(emit_str_data(), arg_vals[0]);
+        }
+    }
+
+    return invalid_id;
+}
+
 u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
     decl_t* m = e->mcall.method;
     if (m == nullptr)
         return emit_const_int(val_ty_t::i32, 0u);
 
-    bool      is_static = (m->cxx_flags & df_static_member) != 0;
-    bool      is_arrow  = (e->flags & ef_arrow) != 0;
-    bool      is_qual   = (e->flags & ef_qualified) != 0;
-    u32       this_ptr  = invalid_id;
-
-    if (!is_static)
-        this_ptr = is_arrow ? lower_expr(e->mcall.base) : lower_lval(e->mcall.base).addr;
+    bool is_static = (m->cxx_flags & df_static_member) != 0;
+    bool is_arrow  = (e->flags & ef_arrow) != 0;
+    bool is_qual   = (e->flags & ef_qualified) != 0;
+    // ISO C++17 [expr.ass]/1: in `lhs op= rhs` (including overloaded `operator=`),
+    // the right-hand operand is sequenced before the left-hand object expression!
+    bool is_rhs_first = m_tu.cpp_mode && !is_static
+                     && (m->op_kind == cxx_op_t::assign || m->op_kind == cxx_op_t::plus_eq
+                         || m->op_kind == cxx_op_t::minus_eq || m->op_kind == cxx_op_t::mul_eq
+                         || m->op_kind == cxx_op_t::div_eq || m->op_kind == cxx_op_t::mod_eq
+                         || m->op_kind == cxx_op_t::bit_xor_eq || m->op_kind == cxx_op_t::bit_and_eq
+                         || m->op_kind == cxx_op_t::bit_or_eq || m->op_kind == cxx_op_t::shl_eq
+                         || m->op_kind == cxx_op_t::shr_eq);
+    u32 this_ptr = invalid_id;
 
     abi_sig_t sig = classify_decl_sig(m);
     u32       sid = m_mod.add_sig(sig);
 
-    inst_t call_ins;
-    call_ins.op     = op_t::call;
-    call_ins.sig_id = sid;
+    auto lower_args = [&]() -> std::vector<u32> {
+        std::vector<u32> arg_vals;
+        arg_vals.reserve(e->mcall.arg_count);
+        u32 sig_off = is_static ? 0u : 1u;
+        for (u32 i = 0; i < e->mcall.arg_count; ++i) {
+            const expr_t* arg = e->mcall.args[i];
+            if (i + sig_off < sig.params.size()) {
+                const abi_arg_t& pa  = sig.params[i + sig_off];
+                type_t*          pty = m->type->fn.params[i];
+                if (pty->is_reference()) {
+                    arg_vals.push_back(lower_ref_init_addr(arg, pty));
+                } else if (pa.kind == abi_kind_t::direct) {
+                    u32 v = lower_expr(arg);
+                    arg_vals.push_back(emit_cast(v, arg->type, pty));
+                } else if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
+                    u32 tmp = emit_entry_alloca(pa.size, pa.align);
+                    if (m_tu.cpp_mode && pty->is_record() && pty->record != nullptr
+                        && (!pty->record->is_trivially_copyable || !pty->record->is_trivially_destructible)) {
+                        lower_local_init(tmp, pty, arg);
+                        push_obj_cleanup(tmp, pty->record, false, true);
+                    } else {
+                        u32 src_p = lower_expr(arg);
+                        if (pty->is_member_func_ptr())
+                            src_p = emit_cast(src_p, arg->type, pty);
+                        emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
+                    }
+                    arg_vals.push_back(tmp);
+                } else {
+                    u32 src_p = lower_expr(arg);
+                    if (pty->is_member_func_ptr())
+                        src_p = emit_cast(src_p, arg->type, pty);
+                    arg_vals.push_back(src_p);
+                }
+            } else {
+                arg_vals.push_back(lower_expr(arg));
+            }
+        }
+        return arg_vals;
+    };
+
+    std::vector<u32> arg_vals;
+    if (is_rhs_first)
+        arg_vals = lower_args();
+
+    if (!is_static)
+        this_ptr = is_arrow ? lower_expr(e->mcall.base) : lower_lval(e->mcall.base).addr;
+
+    if (!is_rhs_first)
+        arg_vals = lower_args();
 
     bool do_virtual = !is_static && !is_qual && m->is_virtual() && m->vslot_index != ~u32{0}
                    && (is_arrow || e->mcall.base->is_glvalue());
+
+    if (!is_static && !do_virtual && ret_slot_override == invalid_id) {
+        u32 fast_v = try_lower_std_container_fast(e, this_ptr, arg_vals);
+        if (fast_v != invalid_id) {
+#ifdef XF_VERIFY_MEMO
+            // Differentially verify the fast-path result at runtime against the real host libc++ method!
+            inst_t vcall;
+            vcall.op        = op_t::call;
+            vcall.sig_id    = sid;
+            vcall.target_id = ensure_func(m);
+            vcall.ty        = sig.ret.kind == abi_kind_t::direct ? sig.ret.direct_ty : val_ty_t::void_ty;
+            vcall.ops.push_back(this_ptr);
+            for (u32 av : arg_vals)
+                vcall.ops.push_back(av);
+            u32 slow_v  = emit_call_or_invoke(std::move(vcall), (m->type->flags & tyf_noexcept) == 0);
+            u32 eq_cond = emit_binop(op_t::icmp_eq, val_ty_t::i1, fast_v, slow_v);
+            u32 ok_bb   = cur_fn().add_block("std_fast_ok");
+            u32 trap_bb = cur_fn().add_block("std_fast_trap");
+            emit_cond_br(eq_cond, ok_bb, trap_bb);
+            m_cur_bb = trap_bb;
+            abi_sig_t ab_sig;
+            ab_sig.ret.kind = abi_kind_t::ignore;
+            u32 ab_fid      = ensure_rt_func("abort", ab_sig);
+            inst_t ab_ci;
+            ab_ci.op        = op_t::call;
+            ab_ci.ty        = val_ty_t::void_ty;
+            ab_ci.target_id = ab_fid;
+            ab_ci.sig_id    = m_mod.add_sig(ab_sig);
+            emit(std::move(ab_ci));
+            inst_t unreach;
+            unreach.op = op_t::unreachable;
+            unreach.ty = val_ty_t::void_ty;
+            emit(std::move(unreach));
+            m_cur_bb = ok_bb;
+#endif
+            return fast_v;
+        }
+    }
+
+    inst_t call_ins;
+    call_ins.op     = op_t::call;
+    call_ins.sig_id = sid;
 
     if (do_virtual) {
         u32 vptr     = emit_load(val_ty_t::ptr, this_ptr, 8u);
@@ -1788,40 +2097,8 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
     if (!is_static)
         call_ins.ops.push_back(this_ptr);
 
-    u32 sig_off = is_static ? 0u : 1u;
-    for (u32 i = 0; i < e->mcall.arg_count; ++i) {
-        const expr_t* arg = e->mcall.args[i];
-        if (i + sig_off < sig.params.size()) {
-            const abi_arg_t& pa  = sig.params[i + sig_off];
-            type_t*          pty = m->type->fn.params[i];
-            if (pty->is_reference()) {
-                call_ins.ops.push_back(lower_ref_init_addr(arg, pty));
-            } else if (pa.kind == abi_kind_t::direct) {
-                u32 v = lower_expr(arg);
-                call_ins.ops.push_back(emit_cast(v, arg->type, pty));
-            } else if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
-                u32 tmp = emit_entry_alloca(pa.size, pa.align);
-                if (m_tu.cpp_mode && pty->is_record() && pty->record != nullptr
-                    && (!pty->record->is_trivially_copyable || !pty->record->is_trivially_destructible)) {
-                    lower_local_init(tmp, pty, arg);
-                    push_obj_cleanup(tmp, pty->record, false, true);
-                } else {
-                    u32 src_p = lower_expr(arg);
-                    if (pty->is_member_func_ptr())
-                        src_p = emit_cast(src_p, arg->type, pty);
-                    emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
-                }
-                call_ins.ops.push_back(tmp);
-            } else {
-                u32 src_p = lower_expr(arg);
-                if (pty->is_member_func_ptr())
-                    src_p = emit_cast(src_p, arg->type, pty);
-                call_ins.ops.push_back(src_p);
-            }
-        } else {
-            call_ins.ops.push_back(lower_expr(arg));
-        }
-    }
+    for (u32 av : arg_vals)
+        call_ins.ops.push_back(av);
 
     bool can_throw = (m->type->flags & tyf_noexcept) == 0;
     u32  res       = emit_call_or_invoke(std::move(call_ins), can_throw);
@@ -2651,10 +2928,19 @@ u32 lowerer_t::lower_cxx_expr(const expr_t* e) {
 
     case expr_kind_t::cxx_cast: {
         auto k = static_cast<cxx_cast_kind_t>(e->op);
-        if (k == cxx_cast_kind_t::dynamic_c)
-            return lower_dynamic_cast(e);
-        if (e->cast.target != nullptr && e->cast.target->is_reference())
-            return lower_ref_init_addr(e->cast.operand, e->cast.target);
+        if (k == cxx_cast_kind_t::dynamic_c) {
+            u32 addr = lower_dynamic_cast(e);
+            if (e->cast.target != nullptr && e->cast.target->is_reference()
+                && e->type != nullptr && !e->type->is_record() && !e->type->is_array() && !e->type->is_void())
+                return load_lval(lval_t{addr, e->type, nullptr, false});
+            return addr;
+        }
+        if (e->cast.target != nullptr && e->cast.target->is_reference()) {
+            u32 addr = lower_ref_init_addr(e->cast.operand, e->cast.target);
+            if (e->type != nullptr && !e->type->is_record() && !e->type->is_array() && !e->type->is_void())
+                return load_lval(lval_t{addr, e->type, nullptr, false});
+            return addr;
+        }
         u32 v = lower_expr(e->cast.operand);
         return emit_cast(v, e->cast.operand->type, e->type);
     }

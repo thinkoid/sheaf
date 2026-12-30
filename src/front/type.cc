@@ -123,6 +123,11 @@ void record_empty_subobjects(const record_decl_t*                              c
         if (!cls->bases[i].is_virtual && cls->bases[i].base != nullptr)
             record_empty_subobjects(cls->bases[i].base, base_off + cls->bases[i].offset, placed);
     }
+    for (u32 i = 0; i < cls->field_count; ++i) {
+        const field_t& f = cls->fields[i];
+        if (f.type != nullptr && f.type->is_record() && f.type->record != nullptr)
+            record_empty_subobjects(f.type->record, base_off + f.byte_offset, placed);
+    }
 }
 
 void collect_all_bases_for_vmi(const record_decl_t*                     rec,
@@ -700,12 +705,29 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     }
 
     // 1. Determine polymorphism, virtual bases, and triviality/standard-layout/aggregate traits.
+    // ISO C++ [class.prop]/1 & Itanium C++ ABI §3.1.1: `= default` special members are trivial
+    // (provided bases/fields are trivial), while user-provided ones are non-trivial.
+    auto is_nontrivial_special = [](const decl_t* m) noexcept -> bool {
+        return m != nullptr && !m->is_defaulted() && !m->is_deleted();
+    };
+    bool has_eligible_copy_or_move =
+        (rec->copy_ctor != nullptr && !rec->copy_ctor->is_deleted())
+        || (rec->move_ctor != nullptr && !rec->move_ctor->is_deleted())
+        || (rec->copy_assign != nullptr && !rec->copy_assign->is_deleted())
+        || (rec->move_assign != nullptr && !rec->move_assign->is_deleted())
+        || (!rec->has_user_copy_ctor && !rec->has_user_move_ctor
+            && !rec->has_user_copy_assign && !rec->has_user_move_assign);
+
     bool poly       = rec->is_polymorphic;
     bool has_vbases = false;
-    bool triv_copy  = !rec->has_user_copy_ctor && !rec->has_user_move_ctor
-                   && !rec->has_user_copy_assign && !rec->has_user_move_assign
-                   && !rec->has_user_dtor;
-    bool triv_dtor  = !rec->has_user_dtor;
+    bool triv_copy  = has_eligible_copy_or_move
+                   && !is_nontrivial_special(rec->copy_ctor)
+                   && !is_nontrivial_special(rec->move_ctor)
+                   && !is_nontrivial_special(rec->copy_assign)
+                   && !is_nontrivial_special(rec->move_assign)
+                   && !is_nontrivial_special(rec->dtor);
+    bool triv_dtor  = !is_nontrivial_special(rec->dtor)
+                   && (rec->dtor == nullptr || !rec->dtor->is_deleted());
     bool is_triv    = triv_copy && !rec->has_user_ctor;
     bool is_std_lay = true;
     bool is_agg     = !rec->has_user_ctor;
@@ -902,7 +924,8 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     }
 
     // Non-static data members (packed starting at dsize, allowing tail-padding reuse!).
-    u64 bit_cursor = dsize * 8u;
+    u64  bit_cursor          = dsize * 8u;
+    u64  max_empty_end       = 0u;
     bool has_non_empty_field = false;
 
     for (u32 i = 0; i < rec->field_count; ++i) {
@@ -937,10 +960,20 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
             bit_cursor      += f.bit_width;
         } else if (f.is_no_unique_address && f.type != nullptr && f.type->is_record()
                    && f.type->record != nullptr && f.type->record->is_empty) {
-            u64 off       = align_up((bit_cursor + 7u) / 8u, f_aln);
+            // Itanium C++ ABI §2.4.II: empty [[no_unique_address]] data members attempt
+            // offset 0 first; on same-type empty-subobject collision, try from dsize upward.
+            record_decl_t* fr  = f.type->record;
+            u64            off = 0u;
+            if (has_empty_at_offset(empty_placed, fr, 0u)) {
+                off = align_up((bit_cursor + 7u) / 8u, f_aln);
+                while (has_empty_at_offset(empty_placed, fr, off))
+                    off = align_up(off + 1u, f_aln);
+                max_empty_end = std::max(max_empty_end, off + std::max<u64>(1u, fr->size));
+            }
             f.byte_offset = off;
             f.bit_offset  = 0u;
             rec_align     = std::max(rec_align, f_aln);
+            record_empty_subobjects(fr, off, empty_placed);
         } else {
             has_non_empty_field = true;
             u64 off             = align_up((bit_cursor + 7u) / 8u, f_aln);
@@ -956,7 +989,7 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     // Record non-virtual subobject size & alignment before laying out virtual bases.
     rec->nvalign = rec_align;
     rec->dsize   = dsize;
-    rec->nvsize  = dsize;
+    rec->nvsize  = std::max(dsize, max_empty_end);
 
     // Check emptiness: no non-static data members (except zero-width bitfields), not polymorphic,
     // no virtual bases, and all non-virtual bases are empty.
@@ -1024,7 +1057,8 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     }
 
     rec->align       = rec_align;
-    rec->size        = dsize == 0u ? std::max<u64>(1u, rec_align) : align_up(dsize, rec_align);
+    u64 tot_end      = std::max(dsize, max_empty_end);
+    rec->size        = tot_end == 0u ? std::max<u64>(1u, rec_align) : align_up(tot_end, rec_align);
     rec->is_complete = true;
     sync_record_quals(rec);
 
@@ -1660,7 +1694,7 @@ base_path_t type_system_t::find_base_path(const record_decl_t* derived,
     }
 
     auto search = [&](auto&& self, const record_decl_t* cur, u64 static_off, bool acc,
-                      const record_decl_t* via_vb, u64 after_vb) -> void {
+                      const record_decl_t* via_vb, u64 after_vb, u32 dep) -> void {
         for (u32 i = 0; i < cur->base_count; ++i) {
             const base_spec_t& bs = cur->bases[i];
             if (bs.base == nullptr)
@@ -1704,6 +1738,7 @@ base_path_t type_system_t::find_base_path(const record_decl_t* derived,
                     res.found           = true;
                     res.is_virtual      = (next_vb != nullptr);
                     res.accessible      = step_acc;
+                    res.depth           = dep;
                     res.offset          = next_off;
                     res.vbase_slot      = vslot;
                     res.vbase_cls       = const_cast<record_decl_t*>(next_vb);
@@ -1713,16 +1748,20 @@ base_path_t type_system_t::find_base_path(const record_decl_t* derived,
                                         && res.after_vbase_off == next_after);
                     if (!same_subobj)
                         res.ambiguous = true;
-                    else if (step_acc)
-                        res.accessible = true;
+                    else {
+                        if (step_acc)
+                            res.accessible = true;
+                        if (dep < res.depth)
+                            res.depth = dep;
+                    }
                 }
             } else {
-                self(self, bs.base, next_off, step_acc, next_vb, next_after);
+                self(self, bs.base, next_off, step_acc, next_vb, next_after, dep + 1u);
             }
         }
     };
 
-    search(search, derived, 0u, true, nullptr, 0u);
+    search(search, derived, 0u, true, nullptr, 0u, 1u);
 
     return res;
 }

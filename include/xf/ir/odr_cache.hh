@@ -136,6 +136,10 @@ public:
     void record_ir_hit() noexcept { m_ir_hits.fetch_add(1u, std::memory_order_relaxed); }
     void record_ir_miss() noexcept { m_ir_misses.fetch_add(1u, std::memory_order_relaxed); }
 
+    // Persistent binary shard I/O for cross-invocation ODR sharing (`--odr-cache-dir`).
+    std::size_t load_file(const std::string& path);
+    bool        save_file(const std::string& path) const;
+
     odr_stats_t stats() const noexcept;
 
 private:

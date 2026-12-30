@@ -425,6 +425,7 @@ enum decl_flag_t : u32 {
     df_consteval_if_neg = 1u << 25,
     df_lazy_active      = 1u << 26,
     df_odr_cached       = 1u << 27,
+    df_constrained      = 1u << 28,
 };
 
 enum class cxx_op_t : u8 {
@@ -534,6 +535,7 @@ struct decl_t {
     u32            cxx_flags      = df_none;
     u32            decl_seq       = 0;
     sym_id_t       name           = sym_invalid;
+    sym_id_t       asm_name       = sym_invalid;
     u32            align_override = 0;
     u32            vslot_index    = ~u32{0};
     span_t         span{};

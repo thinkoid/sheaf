@@ -172,6 +172,7 @@ struct base_path_t {
     bool           ambiguous  = false;
     bool           is_virtual = false;
     bool           accessible = true;
+    u32            depth      = 0;
     u64            offset     = 0;     // static byte offset (or complete offset if virtual)
     i64            vbase_slot = 0;     // negative byte offset in vtable to vbase offset
     record_decl_t* vbase_cls  = nullptr;

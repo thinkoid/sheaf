@@ -124,8 +124,10 @@ struct template_decl_t {
     span_t                 span{};
     ns_decl_t*             parent_ns        = nullptr;
     record_decl_t*         parent_rec       = nullptr;
+    record_decl_t*         friend_of_rec    = nullptr;
     access_t               access           = access_t::pub;
     bool                   is_member        = false;
+    bool                   is_friend        = false;
     bool                   is_static_member = false;
     bool                   is_ctor          = false;
     bool                   is_conv_op       = false;
@@ -147,8 +149,10 @@ struct template_decl_t {
     template_inst_entry_t* insts            = nullptr;
     template_decl_t*       ool_nested       = nullptr;
     template_decl_t*       ool_methods      = nullptr;
+    template_decl_t*       ool_statics      = nullptr;
     sym_id_t               ool_nested_rec   = sym_invalid;
     u32                    ool_lparen       = 0;
+    u32                    ool_eq_pos       = 0;
     u32                    ool_spec_start   = 0;
     u32                    ool_spec_end     = 0;
     bool                   ool_is_dtor      = false;

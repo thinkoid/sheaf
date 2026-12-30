@@ -237,6 +237,13 @@ private:
             return res;
 
         switch (e->kind) {
+        case expr_kind_t::ternary: {
+            ce_val_t c = eval_rval(e->ternary.cond);
+            if (!m_err.empty())
+                return res;
+            return eval_lval(c.is_truthy() ? e->ternary.then_ex : e->ternary.else_ex);
+        }
+
         case expr_kind_t::decl_ref: {
             const decl_t* d = e->ref.decl;
             if (d == nullptr)
@@ -1216,6 +1223,12 @@ private:
                 }
                 if (e->aux >= 1u && fnm == "__builtin_expect")
                     return eval_rval(e->call.args[0]);
+                if (e->aux >= 1u && fnm == "__atomic_always_lock_free") {
+                    ce_val_t sz = eval_rval(e->call.args[0]);
+                    if (!m_err.empty()) return {};
+                    bool lf = (sz.ival == 1 || sz.ival == 2 || sz.ival == 4 || sz.ival == 8);
+                    return make_int(lf ? 1 : 0, m_tu.types.bool_ty());
+                }
             }
             std::vector<ce_val_t> args;
             args.reserve(e->aux);

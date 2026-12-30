@@ -244,6 +244,9 @@ public:
         // 3. Emit prologue + CFI + incoming parameter marshaling.
         emit_prologue();
 
+        // 3b. Pre-compute O(1) instruction use counts & foldable alloca+const GEPs.
+        build_use_info();
+
         // 4. Emit basic blocks in RPO layout order.
         m_block_offsets.assign(m_fn.blocks.size(), invalid_id);
         for (std::size_t idx = 0u; idx < m_ra.block_order.size(); ++idx) {
@@ -251,6 +254,9 @@ public:
             u32 next_b = (idx + 1u < m_ra.block_order.size()) ? m_ra.block_order[idx + 1u] : invalid_id;
             emit_block(b, next_b);
         }
+
+        // 4b. Emit function-end PC-relative jump tables for dense switches.
+        emit_jump_tables();
 
         // 5. Patch all internal PC-relative branches.
         patch_branches();
@@ -568,6 +574,83 @@ private:
 
     void e_fmov_fp_to_gp(u8 rd, u8 rn, bool is64) {
         emit32((is64 ? 0x9e660000u : 0x1e260000u) | (static_cast<u32>(rn) << 5) | rd);
+    }
+
+    static bool encode_a64_fmov_imm8(u64 bits, bool is_d, u8& out_imm8) noexcept {
+        if (is_d) {
+            if ((bits & ((1ull << 48) - 1ull)) != 0u)
+                return false;
+            u32 sign = static_cast<u32>((bits >> 63) & 1u);
+            u32 exp  = static_cast<u32>((bits >> 52) & 0x7ffu);
+            u32 frac = static_cast<u32>((bits >> 48) & 0xfu);
+            u32 b    = 0u;
+            if ((exp >> 2) == 0xffu)       b = 1u;
+            else if ((exp >> 2) == 0x100u) b = 0u;
+            else                           return false;
+            out_imm8 = static_cast<u8>((sign << 7) | (b << 6) | ((exp & 3u) << 4) | frac);
+            return true;
+        }
+        u32 b32 = static_cast<u32>(bits);
+        if ((b32 & ((1u << 19) - 1u)) != 0u)
+            return false;
+        u32 sign = (b32 >> 31) & 1u;
+        u32 exp  = (b32 >> 23) & 0xffu;
+        u32 frac = (b32 >> 19) & 0xfu;
+        u32 b    = 0u;
+        if ((exp >> 2) == 0x1fu)      b = 1u;
+        else if ((exp >> 2) == 0x20u) b = 0u;
+        else                          return false;
+        out_imm8 = static_cast<u8>((sign << 7) | (b << 6) | ((exp & 3u) << 4) | frac);
+        return true;
+    }
+
+    void e_load_fp_imm(u8 rd, double val, bool is_d) {
+        u64 bits = is_d ? std::bit_cast<u64>(val)
+                        : static_cast<u64>(std::bit_cast<u32>(static_cast<float>(val)));
+        if (bits == 0u) {
+            e_fmov_gp_to_fp(rd, k_xzr, is_d);
+            return;
+        }
+        u8 imm8 = 0u;
+        if (encode_a64_fmov_imm8(bits, is_d, imm8)) {
+            emit32((is_d ? 0x1e601000u : 0x1e201000u) | (static_cast<u32>(imm8) << 13) | rd);
+            return;
+        }
+        e_load_imm64(k_x16, bits);
+        e_fmov_gp_to_fp(rd, k_x16, is_d);
+    }
+
+    // Register-indexed memory loads/stores: [base, idx] / [base, Widx, sxtw] / [base, idx, lsl #log2(bytes)].
+    void e_ldr_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+        u32 sz     = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
+        u32 option = idx_sxtw ? 6u : 3u;
+        u32 s_bit  = (scaled && bytes > 1u) ? 1u : 0u;
+        emit32((sz << 30) | 0x38600800u | (static_cast<u32>(idx) << 16)
+               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+    }
+
+    void e_str_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+        u32 sz     = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
+        u32 option = idx_sxtw ? 6u : 3u;
+        u32 s_bit  = (scaled && bytes > 1u) ? 1u : 0u;
+        emit32((sz << 30) | 0x38200800u | (static_cast<u32>(idx) << 16)
+               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+    }
+
+    void e_ldr_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+        u32 base_op = (bytes == 4u) ? 0xbc600800u : 0xfc600800u;
+        u32 option  = idx_sxtw ? 6u : 3u;
+        u32 s_bit   = scaled ? 1u : 0u;
+        emit32(base_op | (static_cast<u32>(idx) << 16)
+               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+    }
+
+    void e_str_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+        u32 base_op = (bytes == 4u) ? 0xbc200800u : 0xfc200800u;
+        u32 option  = idx_sxtw ? 6u : 3u;
+        u32 s_bit   = scaled ? 1u : 0u;
+        emit32(base_op | (static_cast<u32>(idx) << 16)
+               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
     }
 
     // Memory loads/stores with arbitrary signed offset relative to base register.
@@ -1087,20 +1170,10 @@ private:
             return scratch;
         }
         if (ins.op == op_t::const_float) {
-            if (is_d) {
-                u64 bits = std::bit_cast<u64>(ins.imm_f64);
-                e_load_imm64(k_x16, bits);
-                e_fmov_gp_to_fp(scratch, k_x16, true);
-            } else {
-                float f    = static_cast<float>(ins.imm_f64);
-                u32   bits = std::bit_cast<u32>(f);
-                e_load_imm64(k_x16, bits);
-                e_fmov_gp_to_fp(scratch, k_x16, false);
-            }
+            e_load_fp_imm(scratch, ins.imm_f64, is_d);
             return scratch;
         }
-        e_movz(k_x16, 0u, 0u);
-        e_fmov_gp_to_fp(scratch, k_x16, is_d);
+        e_fmov_gp_to_fp(scratch, k_xzr, is_d);
 
         return scratch;
     }
@@ -1343,6 +1416,132 @@ private:
     // Block & instruction lowering
     // -----------------------------------------------------------------------
 
+    void build_use_info() {
+        std::size_t ni = m_fn.insts.size();
+        m_use_count.assign(ni, 0u);
+        m_folded_alloca_gep.assign(ni, 0u);
+
+        std::vector<u8> non_mem_use(ni, 0u);
+        for (const block_t& b : m_fn.blocks) {
+            for (u32 iid : b.insts) {
+                const inst_t& ins = m_fn.insts[iid];
+                for (std::size_t oi = 0u; oi < ins.ops.size(); ++oi) {
+                    u32 op = ins.ops[oi];
+                    ++m_use_count[op];
+                    bool is_mem_ptr = (ins.op == op_t::load && oi == 0u && ins.ty != val_ty_t::i128)
+                                   || (ins.op == op_t::store && oi == 1u
+                                       && m_fn.insts[ins.ops[0]].ty != val_ty_t::i128);
+                    if (!is_mem_ptr)
+                        non_mem_use[op] = 1u;
+                }
+                if (ins.op == op_t::phi) {
+                    for (const phi_incoming_t& inc : ins.phi_in) {
+                        ++m_use_count[inc.val_id];
+                        non_mem_use[inc.val_id] = 1u;
+                    }
+                }
+            }
+        }
+
+        for (std::size_t iid = 0u; iid < ni; ++iid) {
+            const inst_t& ins = m_fn.insts[iid];
+            if (ins.op == op_t::gep_bytes && !non_mem_use[iid] && m_use_count[iid] > 0u
+                && m_fn.insts[ins.ops[0]].op == op_t::alloca_op
+                && m_fn.insts[ins.ops[1]].op == op_t::const_int) {
+                m_folded_alloca_gep[iid] = 1u;
+            }
+        }
+    }
+
+    static i64 gep_const_offset(const inst_t& oins) noexcept {
+        i64 off = static_cast<i64>(oins.imm_u64);
+        if (oins.ty == val_ty_t::i32)
+            off = static_cast<i32>(oins.imm_u64);
+        return off;
+    }
+
+    void emit_load_imm(u32 ld_iid, u8 base_reg, i64 off) {
+        const inst_t&     ins = m_fn.insts[ld_iid];
+        const vreg_loc_t& loc = m_ra.locs[ld_iid];
+        if (loc.kind == alloc_kind_t::none && !ins.is_volatile())
+            return;
+        if (is_float_ty(ins.ty)) {
+            bool is_d = (ins.ty == val_ty_t::f64);
+            u8   d    = dst_fp_reg(ld_iid, k_v16);
+            e_ldr_fp(d, base_reg, off, is_d ? 8u : 4u, k_x17);
+            commit_fp_dst(ld_iid, d, is_d);
+        } else {
+            u32 sz = std::max<u32>(1u, val_ty_bytes(ins.ty));
+            u8  d  = dst_gp_reg(ld_iid, k_x15);
+            e_ldr_gp(d, base_reg, off, sz, k_x17);
+            if (ins.ty == val_ty_t::i1)
+                e_and_bit0(d, d);
+            commit_gp_dst(ld_iid, d);
+        }
+    }
+
+    void emit_store_imm(u32 st_iid, u8 base_reg, i64 off) {
+        const inst_t& ins = m_fn.insts[st_iid];
+        val_ty_t      vty = m_fn.insts[ins.ops[0]].ty;
+        if (is_float_ty(vty)) {
+            bool is_d = (vty == val_ty_t::f64);
+            u8   val  = load_fp_val(ins.ops[0], k_v16);
+            e_str_fp(val, base_reg, off, is_d ? 8u : 4u, k_x17);
+        } else {
+            u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
+            u8  val = load_gp_val(ins.ops[0], k_x15);
+            if (vty == val_ty_t::i1) {
+                e_and_bit0(k_x15, val);
+                val = k_x15;
+            }
+            e_str_gp(val, base_reg, off, sz, k_x17);
+        }
+    }
+
+    void emit_load_reg_idx(u32 ld_iid, u32 base_id, u32 idx_id, bool idx_sxtw, bool scaled) {
+        const inst_t&     ins = m_fn.insts[ld_iid];
+        const vreg_loc_t& loc = m_ra.locs[ld_iid];
+        if (loc.kind == alloc_kind_t::none && !ins.is_volatile())
+            return;
+        u8 base = load_gp_val(base_id, k_x16);
+        u8 idx  = load_gp_val(idx_id, k_x17);
+        if (is_float_ty(ins.ty)) {
+            bool is_d = (ins.ty == val_ty_t::f64);
+            u8   d    = dst_fp_reg(ld_iid, k_v16);
+            e_ldr_fp_reg(d, base, idx, is_d ? 8u : 4u, idx_sxtw, scaled);
+            commit_fp_dst(ld_iid, d, is_d);
+        } else {
+            u32 sz = std::max<u32>(1u, val_ty_bytes(ins.ty));
+            u8  d  = dst_gp_reg(ld_iid, k_x15);
+            e_ldr_gp_reg(d, base, idx, sz, idx_sxtw, scaled);
+            if (ins.ty == val_ty_t::i1)
+                e_and_bit0(d, d);
+            commit_gp_dst(ld_iid, d);
+        }
+    }
+
+    void emit_store_reg_idx(u32 st_iid, u32 base_id, u32 idx_id, bool idx_sxtw, bool scaled) {
+        const inst_t& ins = m_fn.insts[st_iid];
+        val_ty_t      vty = m_fn.insts[ins.ops[0]].ty;
+        if (is_float_ty(vty)) {
+            bool is_d = (vty == val_ty_t::f64);
+            u8   val  = load_fp_val(ins.ops[0], k_v16);
+            u8   base = load_gp_val(base_id, k_x16);
+            u8   idx  = load_gp_val(idx_id, k_x17);
+            e_str_fp_reg(val, base, idx, is_d ? 8u : 4u, idx_sxtw, scaled);
+        } else {
+            u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
+            u8  val = load_gp_val(ins.ops[0], k_x15);
+            if (vty == val_ty_t::i1) {
+                e_and_bit0(k_x15, val);
+                val = k_x15;
+            }
+            u8 base = load_gp_val(base_id, k_x16);
+            u8 idx  = load_gp_val(idx_id, k_x17);
+            e_str_gp_reg(val, base, idx, sz, idx_sxtw, scaled);
+        }
+    }
+
     void emit_block(u32 bi, u32 next_bb) {
         m_block_offsets[bi] = cur_off();
         const block_t& b    = m_fn.blocks[bi];
@@ -1378,6 +1577,73 @@ private:
             u32 iid = b.insts[idx];
             if (already_emitted.count(iid) != 0u)
                 continue;
+            if (m_folded_alloca_gep[iid])
+                continue;
+
+            // Fuse 3-inst scaled indexed addressing: shl(i64, log2(sz)) + gep_bytes(base, shl) + load/store!
+            if (idx + 2u < b.insts.size()) {
+                const inst_t& sh  = m_fn.insts[iid];
+                u32           gid = b.insts[idx + 1u];
+                u32           mid = b.insts[idx + 2u];
+                const inst_t& gep = m_fn.insts[gid];
+                const inst_t& mem = m_fn.insts[mid];
+                if (sh.op == op_t::shl && sh.ty == val_ty_t::i64 && is_single_use_in_func(iid)
+                    && m_fn.insts[sh.ops[1]].op == op_t::const_int
+                    && gep.op == op_t::gep_bytes && gep.ops[1] == iid && is_single_use_in_func(gid)) {
+                    u64 sh_amt = m_fn.insts[sh.ops[1]].imm_u64;
+                    if (sh_amt >= 1u && sh_amt <= 3u) {
+                        u32 scale_bytes = 1u << sh_amt;
+                        if (mem.op == op_t::load && mem.ops[0] == gid && mem.ty != val_ty_t::i128
+                            && val_ty_bytes(mem.ty) == scale_bytes) {
+                            emit_load_reg_idx(mid, gep.ops[0], sh.ops[0], false, true);
+                            idx += 2u;
+                            continue;
+                        }
+                        if (mem.op == op_t::store && mem.ops[1] == gid && mem.ops[0] != gid
+                            && m_fn.insts[mem.ops[0]].ty != val_ty_t::i128
+                            && val_ty_bytes(m_fn.insts[mem.ops[0]].ty) == scale_bytes) {
+                            emit_store_reg_idx(mid, gep.ops[0], sh.ops[0], false, true);
+                            idx += 2u;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Fuse 2-inst addressing: single-use gep_bytes(base, imm/reg) + load/store!
+            if (idx + 1u < b.insts.size()) {
+                const inst_t& gep = m_fn.insts[iid];
+                u32           mid = b.insts[idx + 1u];
+                const inst_t& mem = m_fn.insts[mid];
+                if (gep.op == op_t::gep_bytes && is_single_use_in_func(iid)) {
+                    bool is_ld = (mem.op == op_t::load && mem.ops[0] == iid && mem.ty != val_ty_t::i128);
+                    bool is_st = (mem.op == op_t::store && mem.ops[1] == iid && mem.ops[0] != iid
+                                  && m_fn.insts[mem.ops[0]].ty != val_ty_t::i128);
+                    if (is_ld || is_st) {
+                        const inst_t& oins = m_fn.insts[gep.ops[1]];
+                        if (oins.op == op_t::const_int) {
+                            i64 off = gep_const_offset(oins);
+                            u8  base = (m_fn.insts[gep.ops[0]].op == op_t::alloca_op)
+                                           ? k_fp
+                                           : load_gp_val(gep.ops[0], k_x16);
+                            if (m_fn.insts[gep.ops[0]].op == op_t::alloca_op)
+                                off += m_alloca_fp_off[gep.ops[0]];
+                            if (is_ld) emit_load_imm(mid, base, off);
+                            else       emit_store_imm(mid, base, off);
+                            ++idx;
+                            continue;
+                        }
+                        if (oins.ty == val_ty_t::i64 || oins.ty == val_ty_t::i32) {
+                            bool sxtw = (oins.ty == val_ty_t::i32);
+                            if (is_ld) emit_load_reg_idx(mid, gep.ops[0], gep.ops[1], sxtw, false);
+                            else       emit_store_reg_idx(mid, gep.ops[0], gep.ops[1], sxtw, false);
+                            ++idx;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Fuse single-use icmp + cond_br immediately following it into cmp + b.cc!
             if (idx + 2u == b.insts.size()) {
                 const inst_t& cur = m_fn.insts[iid];
@@ -1408,14 +1674,7 @@ private:
             if (loc.kind == alloc_kind_t::none) return;
             bool is_d = (ins.ty == val_ty_t::f64);
             u8   d    = dst_fp_reg(iid, k_v16);
-            if (is_d) {
-                e_load_imm64(k_x16, std::bit_cast<u64>(ins.imm_f64));
-                e_fmov_gp_to_fp(d, k_x16, true);
-            } else {
-                float f = static_cast<float>(ins.imm_f64);
-                e_load_imm64(k_x16, std::bit_cast<u32>(f));
-                e_fmov_gp_to_fp(d, k_x16, false);
-            }
+            e_load_fp_imm(d, ins.imm_f64, is_d);
             commit_fp_dst(iid, d, is_d);
             return;
         }
@@ -1782,44 +2041,39 @@ private:
 
         case op_t::load: {
             if (loc.kind == alloc_kind_t::none && !ins.is_volatile()) break;
-            u8 ptr = load_gp_val(ins.ops[0], k_x16);
-            if (is_float_ty(ins.ty)) {
-                bool is_d = (ins.ty == val_ty_t::f64);
-                u8   d    = dst_fp_reg(iid, k_v16);
-                e_ldr_fp(d, ptr, 0, is_d ? 8u : 4u, k_x17);
-                commit_fp_dst(iid, d, is_d);
+            u32           pid  = ins.ops[0];
+            const inst_t& pins = m_fn.insts[pid];
+            if (pins.op == op_t::alloca_op) {
+                emit_load_imm(iid, k_fp, m_alloca_fp_off[pid]);
+            } else if (m_folded_alloca_gep[pid]) {
+                i64 off = m_alloca_fp_off[pins.ops[0]] + gep_const_offset(m_fn.insts[pins.ops[1]]);
+                emit_load_imm(iid, k_fp, off);
             } else {
-                u32 sz = std::max<u32>(1u, val_ty_bytes(ins.ty));
-                u8  d  = dst_gp_reg(iid, k_x15);
-                e_ldr_gp(d, ptr, 0, sz, k_x17);
-                if (ins.ty == val_ty_t::i1)
-                    e_and_bit0(d, d);
-                commit_gp_dst(iid, d);
+                u8 ptr = load_gp_val(pid, k_x16);
+                emit_load_imm(iid, ptr, 0);
             }
             break;
         }
 
         case op_t::store: {
             val_ty_t vty = m_fn.insts[ins.ops[0]].ty;
-            u8       ptr = load_gp_val(ins.ops[1], k_x16);
+            u32      pid = ins.ops[1];
             if (vty == val_ty_t::i128) {
+                u8 ptr = load_gp_val(pid, k_x16);
                 e_str_gp(ptr, k_fp, m_abi_tmp_fp_off, 8u);
                 load_i128(ins.ops[0], k_x15, k_x16);
                 e_ldr_gp(k_x17, k_fp, m_abi_tmp_fp_off, 8u);
                 e_str_gp(k_x15, k_x17, 0, 8u);
                 e_str_gp(k_x16, k_x17, 8, 8u);
-            } else if (is_float_ty(vty)) {
-                bool is_d = (vty == val_ty_t::f64);
-                u8   val  = load_fp_val(ins.ops[0], k_v16);
-                e_str_fp(val, ptr, 0, is_d ? 8u : 4u, k_x17);
+            } else if (m_fn.insts[pid].op == op_t::alloca_op) {
+                emit_store_imm(iid, k_fp, m_alloca_fp_off[pid]);
+            } else if (m_folded_alloca_gep[pid]) {
+                const inst_t& pins = m_fn.insts[pid];
+                i64           off  = m_alloca_fp_off[pins.ops[0]] + gep_const_offset(m_fn.insts[pins.ops[1]]);
+                emit_store_imm(iid, k_fp, off);
             } else {
-                u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
-                u8  val = load_gp_val(ins.ops[0], k_x15);
-                if (vty == val_ty_t::i1) {
-                    e_and_bit0(k_x15, val);
-                    val = k_x15;
-                }
-                e_str_gp(val, ptr, 0, sz, k_x17);
+                u8 ptr = load_gp_val(pid, k_x16);
+                emit_store_imm(iid, ptr, 0);
             }
             break;
         }
@@ -2093,7 +2347,54 @@ private:
         case op_t::switch_op: {
             val_ty_t vty  = m_fn.insts[ins.ops[0]].ty;
             bool     is64 = (vty == val_ty_t::i64);
-            u8       val  = load_gp_val(ins.ops[0], k_x15);
+
+            // Emit an O(1) PC-relative jump table for dense switches (>= 6 cases, density >= 50%, span <= 1024).
+            if (ins.cases.size() >= 6u && m_fn.insts.size() <= 20000u) {
+                i64 min_v = ins.cases[0].value;
+                i64 max_v = ins.cases[0].value;
+                for (const switch_case_t& sc : ins.cases) {
+                    min_v = std::min(min_v, sc.value);
+                    max_v = std::max(max_v, sc.value);
+                }
+                u64 diff = static_cast<u64>(max_v) - static_cast<u64>(min_v);
+                if (min_v != std::numeric_limits<i64>::min() && diff < 1024u) {
+                    u64 span = diff + 1u;
+                    if (ins.cases.size() * 2u >= span) {
+                        std::vector<u32> targets(static_cast<std::size_t>(span), ins.bb_true);
+                        for (const switch_case_t& sc : ins.cases)
+                            targets[static_cast<std::size_t>(sc.value - min_v)] = sc.block_id;
+
+                        u8 val = load_gp_val(ins.ops[0], k_x15);
+                        if (vty == val_ty_t::i64) {
+                            if (val != k_x15) e_mov_x(k_x15, val);
+                        } else if (vty == val_ty_t::i32) {
+                            e_sxtw_x(k_x15, val);
+                        } else if (vty == val_ty_t::i16) {
+                            e_sxth_x(k_x15, val);
+                        } else if (vty == val_ty_t::i8) {
+                            e_sxtb_x(k_x15, val);
+                        } else {
+                            e_sxt1_x(k_x15, val);
+                        }
+                        if (min_v != 0)
+                            e_add_offset(k_x15, k_x15, -min_v, k_x16);
+                        e_cmp_imm(k_x15, static_cast<u32>(span), true);
+                        e_bcond_block(cc_cs, ins.bb_true); // unsigned >= span -> default
+
+                        u32 adr_off = cur_off();
+                        emit32(0x10000000u | k_x16); // adr x16, .Ljtab (patched in emit_jump_tables)
+                        // ldrsw x17, [x16, x15, lsl #2]
+                        emit32(0xb8a07800u | (static_cast<u32>(k_x15) << 16)
+                               | (static_cast<u32>(k_x16) << 5) | k_x17);
+                        e_add_reg(k_x16, k_x16, k_x17, true);
+                        emit32(0xd61f0000u | (static_cast<u32>(k_x16) << 5)); // br x16
+                        m_jump_tables.push_back(jump_table_t{adr_off, std::move(targets)});
+                        break;
+                    }
+                }
+            }
+
+            u8 val = load_gp_val(ins.ops[0], k_x15);
             if (!is64 && vty != val_ty_t::i32) {
                 normalize_int(k_x15, val, vty, true);
                 val = k_x15;
@@ -2126,23 +2427,7 @@ private:
     }
 
     bool is_single_use_in_func(u32 target_iid) const noexcept {
-        u32 cnt = 0u;
-        for (const block_t& b : m_fn.blocks) {
-            for (u32 iid : b.insts) {
-                const inst_t& ins = m_fn.insts[iid];
-                for (u32 op : ins.ops) {
-                    if (op == target_iid && ++cnt > 1u)
-                        return false;
-                }
-                if (ins.op == op_t::phi) {
-                    for (const phi_incoming_t& inc : ins.phi_in) {
-                        if (inc.val_id == target_iid && ++cnt > 1u)
-                            return false;
-                    }
-                }
-            }
-        }
-        return cnt == 1u;
+        return target_iid < m_use_count.size() && m_use_count[target_iid] == 1u;
     }
 
     void emit_fused_icmp_br(const inst_t& cmp, const inst_t& br, u32 next_bb) {
@@ -2818,6 +3103,21 @@ private:
         emit_epilogue();
     }
 
+    void emit_jump_tables() {
+        for (const jump_table_t& jt : m_jump_tables) {
+            u32 table_off = cur_off();
+            i32 rel       = static_cast<i32>(static_cast<i64>(table_off) - static_cast<i64>(jt.adr_off));
+            u32 immlo     = static_cast<u32>(rel) & 3u;
+            u32 immhi     = (static_cast<u32>(rel) >> 2) & 0x7ffffu;
+            patch32(jt.adr_off, 0x10000000u | (immlo << 29) | (immhi << 5) | k_x16);
+            for (u32 tbb : jt.targets) {
+                i32 delta = static_cast<i32>(static_cast<i64>(m_block_offsets[tbb])
+                                             - static_cast<i64>(table_off));
+                emit32(static_cast<u32>(delta));
+            }
+        }
+    }
+
     void patch_branches() {
         for (const branch_fixup_t& fx : m_fixups) {
             u32 target_off = m_block_offsets[fx.target_bb];
@@ -2878,8 +3178,16 @@ private:
     u32                         m_frame_size     = 0u;
     u32                         m_fp_from_sp     = 0u;
 
+    struct jump_table_t {
+        u32              adr_off = 0u;
+        std::vector<u32> targets;
+    };
+
+    std::vector<u32>            m_use_count;
+    std::vector<u8>             m_folded_alloca_gep;
     std::vector<u32>            m_block_offsets;
     std::vector<branch_fixup_t> m_fixups;
+    std::vector<jump_table_t>   m_jump_tables;
 };
 
 } // namespace

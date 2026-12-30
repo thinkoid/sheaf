@@ -166,3 +166,14 @@ test(
     args: [files('test_native_diff.py'), '--xf', xf_exe.full_path()],
     depends: [xf_exe],
 )
+
+test(
+    'phase7_sharing_and_selfhost',
+    python3,
+    args: [
+        files('test_phase7_sharing_and_selfhost.py'),
+        '--xf', xf_exe.full_path(),
+        '--src-root', meson.project_source_root(),
+    ],
+    depends: [xf_exe],
+)

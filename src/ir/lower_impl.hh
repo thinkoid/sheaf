@@ -169,6 +169,7 @@ private:
 
     // C++ expression & statement lowering (src/ir/lower_cxx.cc).
     u32    lower_cxx_expr(const expr_t* e);
+    u32    try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::span<const u32> arg_vals);
     u32    lower_member_call(const expr_t* e, u32 ret_slot_override = invalid_id);
     u32    lower_member_ptr_call(const expr_t* mpop, std::span<expr_t* const> args, const type_t* fn_ty);
     u32    lower_construct_at(u32 dst_ptr, decl_t* ctor, std::span<expr_t* const> args, bool is_base = false, u32 vtt_ptr = invalid_id);

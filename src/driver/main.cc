@@ -1,20 +1,30 @@
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "xf/backend/llvm_emit.hh"
@@ -62,6 +72,10 @@ void print_usage(std::ostream& out) {
         << "  --pp-stats            print preprocessor / .xfi image stats\n"
         << "  --odr-stats           print cross-TU ODR cache stats\n"
         << "  --no-odr-cache        disable cross-TU ODR instantiation cache\n"
+        << "  --odr-cache-dir <dir> persist/share ODR cache shards across invocations\n"
+        << "  --daemon <sock>       run resident Unix-socket compile daemon\n"
+        << "  --use-daemon <sock>   compile via resident daemon (or XF_DAEMON env)\n"
+        << "  --daemon-stop <sock>  cleanly stop a running compile daemon\n"
         << "  --time-phases         print per-phase wall and user CPU timings\n"
         << "  -j <N>                worker threads for multi-TU batch mode (0=auto)\n"
         << "  --out-dir <dir>       output directory for multi-TU non-link mode\n"
@@ -170,10 +184,11 @@ int run_subprocess(const std::vector<std::string>& argv) {
     return 1;
 }
 
-bool write_text_file(const std::string& path, std::string_view text, xf::diag_engine_t& diag) {
+bool write_text_file(const std::string& path, std::string_view text, xf::diag_engine_t& diag,
+                     std::ostream& stdout_s = std::cout) {
     if (path.empty() || path == "-") {
-        std::cout.write(text.data(), static_cast<std::streamsize>(text.size()));
-        return static_cast<bool>(std::cout);
+        stdout_s.write(text.data(), static_cast<std::streamsize>(text.size()));
+        return static_cast<bool>(stdout_s);
     }
 
     std::ofstream out(path, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -308,11 +323,98 @@ void odr_probe_on_skip(void* ctx) {
     static_cast<xf::ir::odr_cache_t*>(ctx)->record_sema_skip();
 }
 
-} // namespace
+struct daemon_state_t {
+    xf::ir::odr_cache_t                                                      odr_cache;
+    std::mutex                                                               img_mu;
+    std::unordered_map<std::string, std::shared_ptr<xf::token_image_file_t>> images;
+};
 
-int main(int argc, char** argv) {
+std::string resolve_rel_path(const std::string& p, const std::string& base_cwd) {
+    if (p.empty() || p == "-" || base_cwd.empty())
+        return p;
+    fs::path fp(p);
+    if (fp.is_absolute())
+        return p;
+    std::error_code ec;
+    if (fs::current_path(ec).string() == base_cwd)
+        return p;
+    return (fs::path(base_cwd) / fp).lexically_normal().string();
+}
+
+std::string hex_u64(xf::u64 v) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+    return std::string(buf);
+}
+
+bool read_exact(int fd, void* dst, std::size_t n) {
+    auto* p = static_cast<char*>(dst);
+    while (n > 0u) {
+        ssize_t r = ::read(fd, p, n);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (r == 0)
+            return false;
+        p += r;
+        n -= static_cast<std::size_t>(r);
+    }
+    return true;
+}
+
+bool write_exact(int fd, const void* src, std::size_t n) {
+    const auto* p = static_cast<const char*>(src);
+    while (n > 0u) {
+        ssize_t w = ::write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        p += w;
+        n -= static_cast<std::size_t>(w);
+    }
+    return true;
+}
+
+bool write_frame_str(int fd, const std::string& s) {
+    xf::u32 len = static_cast<xf::u32>(s.size());
+    return write_exact(fd, &len, 4u) && (len == 0u || write_exact(fd, s.data(), len));
+}
+
+bool read_frame_str(int fd, std::string& out, std::size_t max_len = 64u * 1024u * 1024u) {
+    xf::u32 len = 0u;
+    if (!read_exact(fd, &len, 4u) || len > max_len)
+        return false;
+    out.resize(len);
+    return len == 0u || read_exact(fd, out.data(), len);
+}
+
+int connect_unix_sock(const std::string& sock_path) {
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un{}.sun_path))
+        return -1;
+    int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1u);
+    if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int run_compile(const std::vector<std::string>& args,
+                const std::string&              base_cwd,
+                std::ostream&                   out_s,
+                std::ostream&                   err_s,
+                daemon_state_t*                 daemon_ctx) {
     xf::source_map_t  sm;
-    xf::diag_engine_t diag(sm, &std::cerr);
+    xf::diag_engine_t diag(sm, &err_s);
 
     driver_mode_t            mode             = driver_mode_t::link;
     bool                     print_ast_stats  = false;
@@ -337,20 +439,24 @@ int main(int argc, char** argv) {
     std::string              output_path;
     std::string              out_dir;
     std::string              image_path;
+    std::string              odr_cache_dir;
     std::vector<std::string> raw_defines;
     std::vector<std::string> inputs;
     std::vector<std::string> link_args;
     xf::pp_config_t          base_pp_cfg;
 
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg(argv[i]);
+    if (const char* env_cd = std::getenv("XF_ODR_CACHE_DIR"); env_cd != nullptr && env_cd[0] != '\0')
+        odr_cache_dir = env_cd;
+
+    for (std::size_t i = 0u; i < args.size(); ++i) {
+        std::string_view arg(args[i]);
 
         if (arg == "--version") {
-            std::cout << "xf (sheaf) 0.0.1\n";
+            out_s << "xf (sheaf) 0.0.1\n";
             return 0;
         }
         if (arg == "--help" || arg == "-h") {
-            print_usage(std::cout);
+            print_usage(out_s);
             return 0;
         }
         if (arg == "-E") {
@@ -393,20 +499,28 @@ int main(int argc, char** argv) {
             no_odr_cache = true;
             continue;
         }
+        if (arg == "--odr-cache-dir" && i + 1u < args.size()) {
+            odr_cache_dir = args[++i];
+            continue;
+        }
+        if (arg.starts_with("--odr-cache-dir=")) {
+            odr_cache_dir = std::string(arg.substr(16u));
+            continue;
+        }
         if (arg == "--time-phases") {
             time_phases = true;
             continue;
         }
-        if (arg == "-j" && i + 1 < argc) {
-            jobs = static_cast<xf::u32>(std::strtoul(argv[++i], nullptr, 10));
+        if (arg == "-j" && i + 1u < args.size()) {
+            jobs = static_cast<xf::u32>(std::strtoul(args[++i].c_str(), nullptr, 10));
             continue;
         }
         if (arg.starts_with("-j") && arg.size() > 2u) {
             jobs = static_cast<xf::u32>(std::strtoul(std::string(arg.substr(2u)).c_str(), nullptr, 10));
             continue;
         }
-        if (arg == "--out-dir" && i + 1 < argc) {
-            out_dir = argv[++i];
+        if (arg == "--out-dir" && i + 1u < args.size()) {
+            out_dir = args[++i];
             continue;
         }
         if (arg.starts_with("--out-dir=")) {
@@ -422,7 +536,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (arg == "-MT" || arg == "-MF") {
-            if (i + 1 < argc)
+            if (i + 1u < args.size())
                 ++i;
             continue;
         }
@@ -438,8 +552,8 @@ int main(int argc, char** argv) {
             }
             continue;
         }
-        if (arg == "--backend" && i + 1 < argc) {
-            backend_choice = argv[++i];
+        if (arg == "--backend" && i + 1u < args.size()) {
+            backend_choice = args[++i];
             if (backend_choice != "native" && backend_choice != "llvm") {
                 diag.error(xf::span_t{}, "unsupported backend: " + backend_choice);
                 return 1;
@@ -482,8 +596,8 @@ int main(int argc, char** argv) {
             target = *parsed;
             continue;
         }
-        if ((arg == "-target" || arg == "--target") && i + 1 < argc) {
-            std::string_view spec(argv[++i]);
+        if ((arg == "-target" || arg == "--target") && i + 1u < args.size()) {
+            std::string_view spec(args[++i]);
             auto             parsed = parse_target_spec(spec);
             if (!parsed) {
                 diag.error(xf::span_t{}, "unsupported target: " + std::string(spec));
@@ -492,28 +606,28 @@ int main(int argc, char** argv) {
             target = *parsed;
             continue;
         }
-        if (arg == "-I" && i + 1 < argc) {
-            base_pp_cfg.include_dirs.emplace_back(argv[++i]);
+        if (arg == "-I" && i + 1u < args.size()) {
+            base_pp_cfg.include_dirs.emplace_back(resolve_rel_path(args[++i], base_cwd));
             continue;
         }
         if (arg.starts_with("-I") && arg.size() > 2u) {
-            base_pp_cfg.include_dirs.emplace_back(arg.substr(2u));
+            base_pp_cfg.include_dirs.emplace_back(resolve_rel_path(std::string(arg.substr(2u)), base_cwd));
             continue;
         }
-        if (arg == "-isystem" && i + 1 < argc) {
-            base_pp_cfg.system_dirs.emplace_back(argv[++i]);
+        if (arg == "-isystem" && i + 1u < args.size()) {
+            base_pp_cfg.system_dirs.emplace_back(resolve_rel_path(args[++i], base_cwd));
             continue;
         }
-        if (arg == "-D" && i + 1 < argc) {
-            raw_defines.emplace_back(argv[++i]);
+        if (arg == "-D" && i + 1u < args.size()) {
+            raw_defines.emplace_back(args[++i]);
             continue;
         }
         if (arg.starts_with("-D") && arg.size() > 2u) {
             raw_defines.emplace_back(arg.substr(2u));
             continue;
         }
-        if (arg == "-U" && i + 1 < argc) {
-            base_pp_cfg.undefs.emplace_back(argv[++i]);
+        if (arg == "-U" && i + 1u < args.size()) {
+            base_pp_cfg.undefs.emplace_back(args[++i]);
             continue;
         }
         if (arg.starts_with("-U") && arg.size() > 2u) {
@@ -532,26 +646,26 @@ int main(int argc, char** argv) {
                 cpp_std_ver = 202302u;
             continue;
         }
-        if (arg == "--image" && i + 1 < argc) {
-            image_path = argv[++i];
+        if (arg == "--image" && i + 1u < args.size()) {
+            image_path = args[++i];
             continue;
         }
-        if (arg == "-o" && i + 1 < argc) {
-            output_path = argv[++i];
+        if (arg == "-o" && i + 1u < args.size()) {
+            output_path = args[++i];
             continue;
         }
-        if (arg == "-L" && i + 1 < argc) {
+        if (arg == "-L" && i + 1u < args.size()) {
             link_args.emplace_back("-L");
-            link_args.emplace_back(argv[++i]);
+            link_args.emplace_back(resolve_rel_path(args[++i], base_cwd));
             continue;
         }
         if (arg.starts_with("-L") && arg.size() > 2u) {
-            link_args.emplace_back(arg);
+            link_args.emplace_back("-L" + resolve_rel_path(std::string(arg.substr(2u)), base_cwd));
             continue;
         }
-        if (arg == "-l" && i + 1 < argc) {
+        if (arg == "-l" && i + 1u < args.size()) {
             link_args.emplace_back("-l");
-            link_args.emplace_back(argv[++i]);
+            link_args.emplace_back(args[++i]);
             continue;
         }
         if (arg.starts_with("-l") && arg.size() > 2u) {
@@ -572,7 +686,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (!arg.empty() && arg[0] != '-') {
-            inputs.emplace_back(arg);
+            inputs.emplace_back(resolve_rel_path(std::string(arg), base_cwd));
             continue;
         }
 
@@ -581,9 +695,18 @@ int main(int argc, char** argv) {
     }
 
     if (inputs.empty()) {
-        print_usage(std::cout);
+        print_usage(out_s);
         return 0;
     }
+
+    if (!output_path.empty() && output_path != "-")
+        output_path = resolve_rel_path(output_path, base_cwd);
+    if (!out_dir.empty())
+        out_dir = resolve_rel_path(out_dir, base_cwd);
+    if (!image_path.empty())
+        image_path = resolve_rel_path(image_path, base_cwd);
+    if (!odr_cache_dir.empty())
+        odr_cache_dir = resolve_rel_path(odr_cache_dir, base_cwd);
 
     if (!char_explicit)
         char_is_signed = (target.arch != xf::ir::arch_t::aarch64);
@@ -596,17 +719,35 @@ int main(int argc, char** argv) {
         base_pp_cfg.system_dirs.emplace_back("/usr/include");
     }
 
-    xf::token_image_file_t img_file;
-    bool                   has_image = false;
+    std::shared_ptr<xf::token_image_file_t> img_holder;
+    const xf::token_image_file_t*           img_ptr = nullptr;
     if (!image_path.empty()) {
-        auto opened = xf::token_image_file_t::open(image_path);
-        if (!opened.has_value()) {
-            diag.error(xf::span_t{}, opened.error());
-            return 1;
+        if (daemon_ctx != nullptr) {
+            std::lock_guard<std::mutex> lk(daemon_ctx->img_mu);
+            auto                        it = daemon_ctx->images.find(image_path);
+            if (it != daemon_ctx->images.end()) {
+                img_holder = it->second;
+            } else {
+                auto opened = xf::token_image_file_t::open(image_path);
+                if (!opened.has_value()) {
+                    diag.error(xf::span_t{}, opened.error());
+                    return 1;
+                }
+                img_holder                     = std::make_shared<xf::token_image_file_t>(std::move(*opened));
+                daemon_ctx->images[image_path] = img_holder;
+            }
+            img_ptr = img_holder.get();
+        } else {
+            auto opened = xf::token_image_file_t::open(image_path);
+            if (!opened.has_value()) {
+                diag.error(xf::span_t{}, opened.error());
+                return 1;
+            }
+            img_holder = std::make_shared<xf::token_image_file_t>(std::move(*opened));
+            img_ptr    = img_holder.get();
         }
-        img_file  = std::move(*opened);
-        has_image = true;
     }
+    bool has_image = (img_ptr != nullptr);
 
     if (mode != driver_mode_t::link && !output_path.empty() && inputs.size() > 1u) {
         diag.error(xf::span_t{}, "cannot specify -o with multiple input files in non-link mode");
@@ -659,7 +800,7 @@ int main(int argc, char** argv) {
         ^ (static_cast<xf::u64>(char_is_signed ? 1u : 0u) << 8)
         ^ (static_cast<xf::u64>(cpp_std_ver) << 16)
         ^ xf::hash_str(stdlib_choice));
-    xf::u64 base_cli_digest = xf::hash_u64(has_image ? img_file.stdlib_hash() : 0x243f6a8885a308d3ULL);
+    xf::u64 base_cli_digest = xf::hash_u64(has_image ? img_ptr->stdlib_hash() : 0x243f6a8885a308d3ULL);
     for (const std::string& d : raw_defines)
         base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(d));
     for (const std::string& u : base_pp_cfg.undefs)
@@ -667,9 +808,22 @@ int main(int argc, char** argv) {
     for (const std::string& id : base_pp_cfg.include_dirs)
         base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(id) ^ 0x202u);
 
-    xf::ir::odr_cache_t shared_odr_cache;
-    bool                use_odr_cache = (!no_odr_cache && src_jobs.size() > 1u
-                                         && mode != driver_mode_t::preprocess);
+    xf::ir::odr_cache_t  local_odr_cache;
+    xf::ir::odr_cache_t& shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
+    bool                 use_odr_cache    = (!no_odr_cache && mode != driver_mode_t::preprocess
+                                             && (src_jobs.size() > 1u || daemon_ctx != nullptr
+                                                 || !odr_cache_dir.empty()));
+
+    std::string odr_shard_path;
+    xf::u64     odr_pub_before = shared_odr_cache.stats().published;
+    if (use_odr_cache && daemon_ctx == nullptr && !odr_cache_dir.empty()) {
+        std::error_code ec;
+        fs::create_directories(odr_cache_dir, ec);
+        odr_shard_path = (fs::path(odr_cache_dir)
+                          / ("odr_" + hex_u64(base_cli_digest) + "_" + hex_u64(base_dialect_flags) + ".bin"))
+                             .string();
+        shared_odr_cache.load_file(odr_shard_path);
+    }
 
     xf::u32 effective_jobs = 1u;
     if (src_jobs.size() > 1u && mode != driver_mode_t::preprocess) {
@@ -719,10 +873,12 @@ int main(int argc, char** argv) {
 
         std::ostringstream out_buf;
         std::ostringstream err_buf;
-        std::ostream*      diag_stream = (effective_jobs > 1u) ? static_cast<std::ostream*>(&err_buf)
-                                                               : static_cast<std::ostream*>(&std::cerr);
-        std::ostream*      stat_stream = (effective_jobs > 1u) ? static_cast<std::ostream*>(&out_buf)
-                                                               : static_cast<std::ostream*>(&std::cout);
+        std::ostream*      diag_stream = (effective_jobs > 1u || daemon_ctx != nullptr)
+                                             ? static_cast<std::ostream*>(&err_buf)
+                                             : &err_s;
+        std::ostream*      stat_stream = (effective_jobs > 1u || daemon_ctx != nullptr)
+                                             ? static_cast<std::ostream*>(&out_buf)
+                                             : &out_s;
 
         phase_timer_t          pt{time_phases};
         xf::u64                lex_wall_ns    = 0u;
@@ -841,10 +997,10 @@ int main(int argc, char** argv) {
             }
         }
         if (has_image) {
-            bool img_is_cpp = (img_file.dialect_flags() & xf::xfi_df_cpp) != 0u;
+            bool img_is_cpp = (img_ptr->dialect_flags() & xf::xfi_df_cpp) != 0u;
             if (img_is_cpp == pp_cfg.cpp_mode) {
-                interner.attach_base(img_file.interner_base());
-                pp_cfg.header_image = &img_file;
+                interner.attach_base(img_ptr->interner_base());
+                pp_cfg.header_image = img_ptr;
                 if (pp_cfg.cpp_mode)
                     pp_cfg.expected_image_flags = xf::xfi_df_cpp;
             }
@@ -878,7 +1034,7 @@ int main(int argc, char** argv) {
 
         if (mode == driver_mode_t::preprocess) {
             std::string text = xf::format_preprocessed(toks, interner);
-            if (!write_text_file(output_path, text, tu_diag)) {
+            if (!write_text_file(output_path, text, tu_diag, *stat_stream)) {
                 finish(1);
                 return;
             }
@@ -968,7 +1124,7 @@ int main(int argc, char** argv) {
             pt.stop(emit_wall_ns, emit_user_ns, self_rusage_who);
             ll_bytes = xir.size();
             std::string out_file = output_path.empty() ? default_output_in(input_path, ".xir", out_dir) : output_path;
-            if (!write_text_file(out_file, xir, tu_diag)) {
+            if (!write_text_file(out_file, xir, tu_diag, *stat_stream)) {
                 finish(1);
                 return;
             }
@@ -986,7 +1142,7 @@ int main(int argc, char** argv) {
 
             if (mode == driver_mode_t::emit_llvm) {
                 std::string out_file = output_path.empty() ? default_output_in(input_path, ".ll", out_dir) : output_path;
-                if (!write_text_file(out_file, llvm_ir, tu_diag)) {
+                if (!write_text_file(out_file, llvm_ir, tu_diag, *stat_stream)) {
                     finish(1);
                     return;
                 }
@@ -1064,7 +1220,7 @@ int main(int argc, char** argv) {
         if (mode == driver_mode_t::compile_asm) {
             out_file = output_path.empty() ? default_output_in(input_path, ".s", out_dir) : output_path;
             ll_bytes = nres.asm_text.size();
-            if (!write_text_file(out_file, nres.asm_text, tu_diag)) {
+            if (!write_text_file(out_file, nres.asm_text, tu_diag, *stat_stream)) {
                 finish(1);
                 return;
             }
@@ -1088,6 +1244,12 @@ int main(int argc, char** argv) {
     if (effective_jobs <= 1u) {
         for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
             compile_one(i);
+            if (daemon_ctx != nullptr) {
+                if (!outcomes[i].stdout_text.empty())
+                    out_s << outcomes[i].stdout_text;
+                if (!outcomes[i].stderr_text.empty())
+                    err_s << outcomes[i].stderr_text;
+            }
             if (outcomes[i].rc != 0)
                 return outcomes[i].rc;
         }
@@ -1111,15 +1273,18 @@ int main(int argc, char** argv) {
         int first_err = 0;
         for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
             if (!outcomes[i].stdout_text.empty())
-                std::cout << outcomes[i].stdout_text;
+                out_s << outcomes[i].stdout_text;
             if (!outcomes[i].stderr_text.empty())
-                std::cerr << outcomes[i].stderr_text;
+                err_s << outcomes[i].stderr_text;
             if (outcomes[i].rc != 0 && first_err == 0)
                 first_err = outcomes[i].rc;
         }
         if (first_err != 0)
             return first_err;
     }
+
+    if (!odr_shard_path.empty() && shared_odr_cache.stats().published > odr_pub_before)
+        shared_odr_cache.save_file(odr_shard_path);
 
     for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
         if (!outcomes[i].link_obj.empty())
@@ -1132,21 +1297,24 @@ int main(int argc, char** argv) {
             std::chrono::duration_cast<std::chrono::nanoseconds>(batch_t1 - batch_t0).count());
         xf::u64 batch_u   = rusage_user_ns(RUSAGE_SELF) - batch_u0;
         xf::u64 batch_cu  = rusage_user_ns(RUSAGE_CHILDREN) - batch_cu0;
-        std::fprintf(stderr,
-                     "[batch-summary] tus=%zu jobs=%u wall=%.2f ms self_user=%.2f ms child_user=%.2f ms\n",
-                     src_jobs.size(), effective_jobs,
-                     static_cast<double>(batch_w) / 1e6,
-                     static_cast<double>(batch_u) / 1e6,
-                     static_cast<double>(batch_cu) / 1e6);
+        char    sbuf[192];
+        int     sn = std::snprintf(sbuf, sizeof(sbuf),
+                                   "[batch-summary] tus=%zu jobs=%u wall=%.2f ms self_user=%.2f ms child_user=%.2f ms\n",
+                                   src_jobs.size(), effective_jobs,
+                                   static_cast<double>(batch_w) / 1e6,
+                                   static_cast<double>(batch_u) / 1e6,
+                                   static_cast<double>(batch_cu) / 1e6);
+        if (sn > 0)
+            err_s.write(sbuf, sn);
     }
 
     if (print_odr_stats) {
         xf::ir::odr_stats_t ost = shared_odr_cache.stats();
-        std::cout << "odr_entries=" << ost.entries
-                  << " odr_sema_skips=" << ost.sema_skips
-                  << " odr_ir_hits=" << ost.ir_hits
-                  << " odr_ir_misses=" << ost.ir_misses
-                  << " odr_published=" << ost.published << '\n';
+        out_s << "odr_entries=" << ost.entries
+              << " odr_sema_skips=" << ost.sema_skips
+              << " odr_ir_hits=" << ost.ir_hits
+              << " odr_ir_misses=" << ost.ir_misses
+              << " odr_published=" << ost.published << '\n';
     }
 
     if (mode != driver_mode_t::link)
@@ -1188,4 +1356,235 @@ int main(int argc, char** argv) {
     }
 
     return 0;
+}
+
+int run_daemon_server(const std::string& sock_path) {
+    if (sock_path.empty() || sock_path.size() >= sizeof(sockaddr_un{}.sun_path)) {
+        std::cerr << "xf: invalid daemon socket path: " << sock_path << '\n';
+        return 1;
+    }
+
+    std::signal(SIGPIPE, SIG_IGN);
+    ::unlink(sock_path.c_str());
+
+    int sfd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd < 0) {
+        std::cerr << "xf: socket() failed\n";
+        return 1;
+    }
+
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.data(), sock_path.size() + 1u);
+    if (::bind(sfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        std::cerr << "xf: bind(" << sock_path << ") failed\n";
+        ::close(sfd);
+        return 1;
+    }
+    ::chmod(sock_path.c_str(), 0600);
+    if (::listen(sfd, 128) != 0) {
+        std::cerr << "xf: listen() failed\n";
+        ::close(sfd);
+        ::unlink(sock_path.c_str());
+        return 1;
+    }
+
+    daemon_state_t          state;
+    unsigned                hc          = std::thread::hardware_concurrency();
+    xf::u32                 max_workers = hc > 0u ? hc : 4u;
+    std::mutex              w_mu;
+    std::condition_variable w_cv;
+    xf::u32                 active_workers = 0u;
+
+    for (;;) {
+        int cfd = ::accept(sfd, nullptr, nullptr);
+        if (cfd < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+
+        xf::u8 cmd = 0u;
+        if (!read_exact(cfd, &cmd, 1u)) {
+            ::close(cfd);
+            continue;
+        }
+
+        if (cmd == 'S') {
+            xf::i32 rc = 0;
+            write_exact(cfd, &rc, 4u);
+            ::close(cfd);
+            break;
+        }
+
+        if (cmd != 'R') {
+            ::close(cfd);
+            continue;
+        }
+
+        std::string              req_cwd;
+        xf::u32                  req_argc = 0u;
+        std::vector<std::string> req_args;
+        bool                     ok = read_frame_str(cfd, req_cwd) && read_exact(cfd, &req_argc, 4u)
+                                   && req_argc <= 65536u;
+        if (ok) {
+            req_args.reserve(req_argc);
+            for (xf::u32 ai = 0u; ai < req_argc && ok; ++ai) {
+                std::string a;
+                ok = read_frame_str(cfd, a);
+                if (ok)
+                    req_args.push_back(std::move(a));
+            }
+        }
+        if (!ok) {
+            ::close(cfd);
+            continue;
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(w_mu);
+            w_cv.wait(lk, [&]() { return active_workers < max_workers; });
+            ++active_workers;
+        }
+
+        std::thread([cfd,
+                     req_cwd  = std::move(req_cwd),
+                     req_args = std::move(req_args),
+                     &state,
+                     &w_mu,
+                     &w_cv,
+                     &active_workers]() {
+            std::ostringstream out_ss;
+            std::ostringstream err_ss;
+            xf::i32            rc = static_cast<xf::i32>(run_compile(req_args, req_cwd, out_ss, err_ss, &state));
+            std::string        os = out_ss.str();
+            std::string        es = err_ss.str();
+            write_exact(cfd, &rc, 4u);
+            write_frame_str(cfd, os);
+            write_frame_str(cfd, es);
+            ::close(cfd);
+
+            {
+                std::lock_guard<std::mutex> lk(w_mu);
+                --active_workers;
+            }
+            w_cv.notify_all();
+        }).detach();
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(w_mu);
+        w_cv.wait(lk, [&]() { return active_workers == 0u; });
+    }
+    ::close(sfd);
+    ::unlink(sock_path.c_str());
+    return 0;
+}
+
+int run_daemon_stop(const std::string& sock_path) {
+    int fd = connect_unix_sock(sock_path);
+    if (fd < 0) {
+        std::cerr << "xf: failed to connect to daemon socket '" << sock_path << "'\n";
+        return 1;
+    }
+    xf::u8  cmd = 'S';
+    xf::i32 rc  = 1;
+    bool    ok  = write_exact(fd, &cmd, 1u) && read_exact(fd, &rc, 4u);
+    ::close(fd);
+    return ok ? static_cast<int>(rc) : 1;
+}
+
+int run_daemon_client(const std::string& sock_path, const std::vector<std::string>& args) {
+    int fd = connect_unix_sock(sock_path);
+    if (fd < 0)
+        return -1;
+
+    std::error_code ec;
+    std::string     cwd = fs::current_path(ec).string();
+    xf::u8          cmd = 'R';
+    xf::u32         ac  = static_cast<xf::u32>(args.size());
+    bool            ok  = write_exact(fd, &cmd, 1u) && write_frame_str(fd, cwd) && write_exact(fd, &ac, 4u);
+    for (const std::string& a : args) {
+        if (!ok)
+            break;
+        ok = write_frame_str(fd, a);
+    }
+
+    xf::i32     rc = 1;
+    std::string out_s;
+    std::string err_s;
+    if (ok)
+        ok = read_exact(fd, &rc, 4u) && read_frame_str(fd, out_s) && read_frame_str(fd, err_s);
+    ::close(fd);
+
+    if (!ok)
+        return -1;
+    if (!out_s.empty())
+        std::cout.write(out_s.data(), static_cast<std::streamsize>(out_s.size()));
+    if (!err_s.empty())
+        std::cerr.write(err_s.data(), static_cast<std::streamsize>(err_s.size()));
+    return static_cast<int>(rc);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string              daemon_listen;
+    std::string              daemon_stop;
+    std::string              daemon_use;
+    bool                     daemon_use_explicit = false;
+    std::vector<std::string> fwd_args;
+    fwd_args.reserve(static_cast<std::size_t>(argc));
+
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "--daemon" && i + 1 < argc) {
+            daemon_listen = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--daemon=")) {
+            daemon_listen = std::string(arg.substr(9u));
+            continue;
+        }
+        if (arg == "--daemon-stop" && i + 1 < argc) {
+            daemon_stop = argv[++i];
+            continue;
+        }
+        if (arg.starts_with("--daemon-stop=")) {
+            daemon_stop = std::string(arg.substr(14u));
+            continue;
+        }
+        if (arg == "--use-daemon" && i + 1 < argc) {
+            daemon_use          = argv[++i];
+            daemon_use_explicit = true;
+            continue;
+        }
+        if (arg.starts_with("--use-daemon=")) {
+            daemon_use          = std::string(arg.substr(13u));
+            daemon_use_explicit = true;
+            continue;
+        }
+        fwd_args.emplace_back(arg);
+    }
+
+    if (!daemon_listen.empty())
+        return run_daemon_server(daemon_listen);
+    if (!daemon_stop.empty())
+        return run_daemon_stop(daemon_stop);
+
+    if (daemon_use.empty()) {
+        if (const char* env_d = std::getenv("XF_DAEMON"); env_d != nullptr && env_d[0] != '\0')
+            daemon_use = env_d;
+    }
+    if (!daemon_use.empty()) {
+        int rc = run_daemon_client(daemon_use, fwd_args);
+        if (rc >= 0)
+            return rc;
+        if (daemon_use_explicit) {
+            std::cerr << "xf: failed to communicate with daemon '" << daemon_use << "'\n";
+            return 1;
+        }
+    }
+
+    return run_compile(fwd_args, {}, std::cout, std::cerr, nullptr);
 }

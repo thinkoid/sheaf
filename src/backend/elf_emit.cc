@@ -485,7 +485,28 @@ private:
     };
 
     void emit_functions() {
-        for (std::size_t ci = 0u; ci < m_compiled.size(); ++ci) {
+        // Emit non-COMDAT functions in source order, followed by COMDAT functions sorted by
+        // (comdat, name) so ELF sections, .rodata constant pools, and .eh_frame are invariant
+        // to cross-TU ODR-cache hit order.
+        std::vector<std::size_t> order(m_compiled.size());
+        for (std::size_t i = 0u; i < m_compiled.size(); ++i)
+            order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            const func_t& fa = m_mod.funcs[m_compiled[a].func_id];
+            const func_t& fb = m_mod.funcs[m_compiled[b].func_id];
+            bool          ca = !fa.comdat.empty();
+            bool          cb = !fb.comdat.empty();
+            if (ca != cb)
+                return !ca;
+            if (ca) {
+                if (fa.comdat != fb.comdat)
+                    return fa.comdat < fb.comdat;
+                return fa.name < fb.name;
+            }
+            return false;
+        });
+
+        for (std::size_t ci : order) {
             const compiled_func_t& cf   = m_compiled[ci];
             const func_t&          fn   = m_mod.funcs[cf.func_id];
             u32                    symh = m_func_syms[cf.func_id];
@@ -983,9 +1004,24 @@ private:
                                                  && sec.name != ".text" && sec.name != ".note.GNU-stack");
             if (empty_shared)
                 continue;
-            m_secs[si].final_shndx = next_shndx++;
             active_secs.push_back(si);
         }
+        std::stable_sort(active_secs.begin(), active_secs.end(), [&](u32 a, u32 b) {
+            const raw_section_t& sa = m_secs[a];
+            const raw_section_t& sb = m_secs[b];
+            bool                 ca = !sa.comdat_group.empty();
+            bool                 cb = !sb.comdat_group.empty();
+            if (ca != cb)
+                return !ca;
+            if (ca) {
+                if (sa.comdat_group != sb.comdat_group)
+                    return sa.comdat_group < sb.comdat_group;
+                return sa.name < sb.name;
+            }
+            return false;
+        });
+        for (u32 si : active_secs)
+            m_secs[si].final_shndx = next_shndx++;
 
         for (u32 si : active_secs) {
             if (!m_secs[si].relas.empty())
@@ -1006,9 +1042,29 @@ private:
             return off;
         };
 
+        // Mark all defined, relocated, or COMDAT-signature symbols so unreferenced declarations are omitted.
+        std::vector<u8> sym_used(m_syms.size(), 0u);
+        for (u32 h = 0u; h < m_syms.size(); ++h) {
+            const raw_sym_t& s = m_syms[h];
+            if (s.sec_handle != invalid_id || s.is_common)
+                sym_used[h] = 1u;
+        }
+        for (u32 si : active_secs) {
+            for (const raw_rela_t& r : m_secs[si].relas) {
+                if (r.sym_handle < sym_used.size())
+                    sym_used[r.sym_handle] = 1u;
+            }
+        }
+        for (const group_info_t& gi : groups) {
+            if (gi.sig_sym_handle < sym_used.size())
+                sym_used[gi.sig_sym_handle] = 1u;
+        }
+
         std::vector<u32> local_handles;
         std::vector<u32> global_handles;
         for (u32 h = 0u; h < m_syms.size(); ++h) {
+            if (!sym_used[h])
+                continue;
             const raw_sym_t& s = m_syms[h];
             // Skip section symbols of omitted empty shared sections.
             if (s.type == k_stt_section && s.sec_handle != invalid_id
@@ -1040,6 +1096,21 @@ private:
             handle_to_symidx[h] = static_cast<u32>(elf_syms.size());
             elf_syms.push_back(es);
         };
+
+        std::stable_sort(local_handles.begin(), local_handles.end(), [&](u32 a, u32 b) {
+            const raw_sym_t& sa = m_syms[a];
+            const raw_sym_t& sb = m_syms[b];
+            bool             xa = (sa.type == k_stt_section);
+            bool             xb = (sb.type == k_stt_section);
+            if (xa != xb)
+                return xa;
+            if (xa)
+                return m_secs[sa.sec_handle].final_shndx < m_secs[sb.sec_handle].final_shndx;
+            return sa.name < sb.name;
+        });
+        std::stable_sort(global_handles.begin(), global_handles.end(), [&](u32 a, u32 b) {
+            return m_syms[a].name < m_syms[b].name;
+        });
 
         for (u32 h : local_handles)  push_sym(h);
         u32 first_global_idx = static_cast<u32>(elf_syms.size());

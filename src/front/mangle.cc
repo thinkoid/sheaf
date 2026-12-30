@@ -211,11 +211,87 @@ public:
         return k;
     }
 
+    u32 hash_scoped_parent(const decl_t* fn) const {
+        u32  h     = 2166136261u;
+        auto mix_b = [&](u8 b) {
+            h ^= b;
+            h *= 16777619u;
+        };
+        auto mix_sv = [&](std::string_view sv) {
+            for (unsigned char c : sv)
+                mix_b(c);
+            mix_b(0xffu);
+        };
+        auto mix_ty = [&](auto&& self, const type_t* t, u32 depth) -> void {
+            if (t == nullptr || depth > 4u) {
+                mix_b(0xfeu);
+                return;
+            }
+            mix_b(static_cast<u8>(t->kind));
+            mix_b(t->quals);
+            if (t->is_reference() || t->is_pointer()) {
+                self(self, t->pointee, depth + 1u);
+            } else if (t->is_record() && t->record != nullptr) {
+                if (t->record->name != sym_invalid)
+                    mix_sv(m_in.view(t->record->name));
+                else
+                    mix_b(static_cast<u8>(t->record->anon_id & 0xffu));
+            } else if (t->is_enum() && t->enm != nullptr && t->enm->name != sym_invalid) {
+                mix_sv(m_in.view(t->enm->name));
+            }
+        };
+        if (fn->name != sym_invalid)
+            mix_sv(m_in.view(fn->name));
+        mix_b(static_cast<u8>(fn->op_kind));
+        if (fn->type != nullptr && fn->type->is_func()) {
+            mix_b(static_cast<u8>(fn->type->fn.param_count));
+            for (u32 i = 0u; i < fn->type->fn.param_count; ++i)
+                mix_ty(mix_ty, fn->type->fn.params[i], 0u);
+        }
+        if (fn->tmpl_info != nullptr) {
+            mix_b(static_cast<u8>(fn->tmpl_info->arg_count));
+            for (u32 i = 0u; i < fn->tmpl_info->arg_count; ++i) {
+                const auto& a = fn->tmpl_info->args[i];
+                mix_b(static_cast<u8>(a.kind));
+                if (a.kind == tmpl_arg_kind_t::type_arg) {
+                    mix_ty(mix_ty, a.type, 0u);
+                } else if (a.kind == tmpl_arg_kind_t::value_arg) {
+                    u64 v = static_cast<u64>(a.ival);
+                    for (u32 b = 0u; b < 8u; ++b)
+                        mix_b(static_cast<u8>((v >> (b * 8u)) & 0xffu));
+                }
+            }
+        }
+        return h;
+    }
+
+    static void append_hex32(std::string& dst, u32 v) {
+        static constexpr char k_hex[] = "0123456789abcdef";
+        for (int shift = 28; shift >= 0; shift -= 4)
+            dst.push_back(k_hex[(v >> shift) & 0xfu]);
+    }
+
     std::string record_leaf_name(const record_decl_t* rec) const {
         if (rec->name != sym_invalid)
             return std::string(m_in.view(rec->name));
-        if (rec->is_lambda)
+        if (rec->is_lambda) {
+            if (rec->parent_func != nullptr) {
+                std::string s = "UlvE";
+                append_hex32(s, hash_scoped_parent(rec->parent_func));
+                s.push_back('_');
+                append_u64(s, rec->anon_id);
+                s.push_back('_');
+                return s;
+            }
             return "UlvE" + (rec->anon_id > 1u ? std::to_string(rec->anon_id - 2u) : std::string()) + "_";
+        }
+        if (rec->parent_func != nullptr) {
+            std::string s = "_anon_";
+            append_hex32(s, hash_scoped_parent(rec->parent_func));
+            s.push_back('_');
+            append_u64(s, rec->anon_id);
+            return s;
+        }
         return "_anon_" + std::to_string(rec->anon_id);
     }
 

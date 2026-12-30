@@ -109,7 +109,7 @@ expr_t* make_dummy_expr(type_t* ty, sema_t& sema) {
     return e;
 }
 
-bool check_convertible_types(type_t* from, type_t* to, sema_t& sema) {
+bool check_convertible_types(type_t* from, type_t* to, sema_t& sema, bool allow_user_conv = true) {
     if (from == nullptr || to == nullptr)
         return false;
     if (from->is_void() && to->is_void())
@@ -153,7 +153,7 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema) {
             if (bp.found && !bp.ambiguous && bp.accessible)
                 return true;
         }
-        return check_convertible_types(from, tnr->unq, sema);
+        return check_convertible_types(from, tnr->unq, sema, allow_user_conv);
     }
 
     type_t* fd = ts.decay(from);
@@ -175,6 +175,15 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema) {
                 return false;
             if (ts.same_type(fd->pointee, tu->pointee, true))
                 return true;
+            if (fd->pointee->is_array() && tu->pointee->is_array()
+                && ((fd->pointee->flags & tyf_incomplete_array) != 0)
+                       == ((tu->pointee->flags & tyf_incomplete_array) != 0)
+                && ((fd->pointee->flags & tyf_incomplete_array) != 0
+                    || fd->pointee->arr.count == tu->pointee->arr.count)
+                && (fd->pointee->arr.elem->quals & ~tu->pointee->arr.elem->quals) == 0u
+                && ts.same_type(fd->pointee->arr.elem, tu->pointee->arr.elem, true)) {
+                return true;
+            }
             if (tu->is_void_ptr() && !fd->pointee->is_func())
                 return true;
             if (fd->pointee->is_record() && tu->pointee->is_record()) {
@@ -187,8 +196,8 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema) {
     if (tu->is_member_ptr() && fd->is_nullptr())
         return true;
 
-    // Converting constructor or conversion operator.
-    if (tu->is_record() && tu->record != nullptr) {
+    // Converting constructor or conversion operator (at most one user-defined conversion per ICS!).
+    if (allow_user_conv && tu->is_record() && tu->record != nullptr) {
         if (fnr->is_record() && fnr->record != nullptr) {
             base_path_t bp = ts.find_base_path(fnr->record, tu->record);
             if (bp.found && !bp.ambiguous && bp.accessible)
@@ -209,12 +218,12 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema) {
         }
     }
 
-    if (fnr->is_record() && fnr->record != nullptr) {
+    if (allow_user_conv && fnr->is_record() && fnr->record != nullptr) {
         for (u32 i = 0; i < fnr->record->method_count; ++i) {
             decl_t* m = fnr->record->methods[i];
             if ((m->cxx_flags & df_conv_op) != 0 && (m->cxx_flags & df_explicit) == 0
                 && !m->is_deleted() && m->type != nullptr) {
-                if (check_convertible_types(m->type->fn.ret, to, sema))
+                if (check_convertible_types(m->type->fn.ret, to, sema, false))
                     return true;
             }
         }
@@ -319,6 +328,28 @@ bool check_constructible_types(std::span<type_t* const> args,
     if (require_nothrow) {
         bool is_nt = (r.best->type->flags & tyf_noexcept) != 0
                   || ((r.best->cxx_flags & (df_defaulted | df_implicit)) != 0 && rec->is_trivially_copyable);
+        if (!is_nt && args.size() == 1u && (r.best->cxx_flags & (df_defaulted | df_implicit)) != 0) {
+            bool all_nt = true;
+            for (u32 bi = 0u; bi < rec->base_count && all_nt; ++bi) {
+                if (rec->bases[bi].base != nullptr) {
+                    type_t* bt = rec->bases[bi].base->self_type;
+                    if (!check_constructible_types(std::span<type_t* const>(&bt, 1u), false, true, sema))
+                        all_nt = false;
+                }
+            }
+            for (u32 fi = 0u; fi < rec->field_count && all_nt; ++fi) {
+                type_t* ft = rec->fields[fi].type;
+                if (ft == nullptr)
+                    continue;
+                while (ft->is_array())
+                    ft = ft->arr.elem;
+                if (ft->is_record() && ft->record != nullptr && !ft->record->is_trivially_copyable) {
+                    if (!check_constructible_types(std::span<type_t* const>(&ft, 1u), false, true, sema))
+                        all_nt = false;
+                }
+            }
+            is_nt = all_nt;
+        }
         if (!is_nt)
             return false;
     }

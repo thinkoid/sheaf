@@ -105,6 +105,36 @@ enum class std_fast_kind_t : u8 {
     cls_add_rvalue_ref,
     cls_add_pointer,
     cls_type_identity,
+    // Boolean class traits inheriting from std::integral_constant<bool, V>
+    cls_is_same,
+    cls_is_const,
+    cls_is_volatile,
+    cls_is_reference,
+    cls_is_lvalue_ref,
+    cls_is_rvalue_ref,
+    cls_is_pointer,
+    cls_is_void,
+    cls_is_integral,
+    cls_is_floating_point,
+    cls_is_arithmetic,
+    cls_is_array,
+    cls_is_function,
+    cls_is_class,
+    cls_is_enum,
+    cls_is_union,
+    cls_is_scalar,
+    cls_is_object,
+    cls_is_fundamental,
+    cls_is_signed,
+    cls_is_unsigned,
+    cls_is_empty,
+    cls_is_final,
+    cls_is_abstract,
+    cls_is_polymorphic,
+    cls_is_trivially_copyable,
+    cls_is_trivially_destructible,
+    cls_is_base_of,
+    cls_is_convertible,
     // Variable templates (inline constexpr bool)
     var_is_same_v,
     var_is_const_v,
@@ -262,6 +292,7 @@ public:
     void           add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t);
     void           add_using_namespace(ns_decl_t* target);
     void           add_using_decl(decl_t* target, sym_id_t name);
+    void           add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target);
     ns_decl_t*     lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept;
     decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
     template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
@@ -302,6 +333,11 @@ public:
         vec.push_back(mt);
     }
     void           clear_live_member_tmpls(record_decl_t* rec) { m_live_member_tmpls.erase(rec); }
+    void           add_live_ctor(record_decl_t* rec, decl_t* ctor) {
+        if (rec != nullptr && ctor != nullptr)
+            m_live_ctors[rec].push_back(ctor);
+    }
+    void           clear_live_ctors(record_decl_t* rec) { m_live_ctors.erase(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
     record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
     std::vector<record_decl_t*> swap_class_stack(record_decl_t* rec) {
@@ -397,6 +433,17 @@ public:
     }
     decl_t* current_func() const noexcept { return m_current_func; }
     u32     func_scope_depth() const noexcept { return m_func_scope_depth; }
+    u32     next_scoped_anon_id(const void* scope_owner) {
+        return ++m_scoped_anon_next[scope_owner];
+    }
+    decl_t* lookup_local_ordinary(sym_id_t name) const noexcept {
+        if (name == sym_invalid || name >= m_ord_head.size() || m_current_func == nullptr)
+            return nullptr;
+        binding_t* b = m_ord_head[name];
+        if (b != nullptr && b->depth >= m_func_scope_depth && b->depth > 0u)
+            return b->decl;
+        return nullptr;
+    }
 
     void set_speculating(bool on) noexcept {
         m_speculating = on;
@@ -576,6 +623,8 @@ private:
     std::vector<record_decl_t*>       m_class_stack;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
     std::unordered_map<record_decl_t*, std::vector<template_decl_t*>> m_live_member_tmpls;
+    std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_ctors;
+    std::unordered_map<const void*, u32>                     m_scoped_anon_next;
     ns_decl_t*                        m_current_ns        = nullptr;
     u32                               m_depth             = 0;
     u32                               m_func_scope_depth  = 0;
