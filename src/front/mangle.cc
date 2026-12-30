@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <vector>
 
 #include "xf/front/template.hh"
@@ -166,22 +167,45 @@ public:
         m_out.push_back('E');
     }
 
+    static void append_u64(std::string& dst, u64 v) {
+        char buf[24];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+        (void)ec;
+        dst.append(buf, static_cast<std::size_t>(ptr - buf));
+    }
+
+    static void append_i64(std::string& dst, i64 v) {
+        char buf[24];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+        (void)ec;
+        dst.append(buf, static_cast<std::size_t>(ptr - buf));
+    }
+
     // Unique canonical key for substitution map without mutating m_subs!
     static std::string canonical_ti_key(const template_inst_info_t* ti) {
         if (ti == nullptr)
             return {};
-        std::string k = "<";
+        std::string k;
+        k.reserve(static_cast<std::size_t>(ti->arg_count) * 18u + 4u);
+        k.push_back('<');
         for (u32 i = 0; i < ti->arg_count; ++i) {
             if (i > 0u) k.push_back(',');
             const auto& a = ti->args[i];
-            if (a.kind == tmpl_arg_kind_t::type_arg)
-                k += "T" + std::to_string(reinterpret_cast<u64>(a.type));
-            else if (a.kind == tmpl_arg_kind_t::value_arg)
-                k += "V" + std::to_string(reinterpret_cast<u64>(a.type)) + ":" + std::to_string(a.ival);
-            else if (a.kind == tmpl_arg_kind_t::template_arg)
-                k += "M" + std::to_string(reinterpret_cast<u64>(a.tmpl));
-            else if (a.kind == tmpl_arg_kind_t::pack_arg)
-                k += "P" + std::to_string(a.pack_count);
+            if (a.kind == tmpl_arg_kind_t::type_arg) {
+                k.push_back('T');
+                append_u64(k, reinterpret_cast<u64>(a.type));
+            } else if (a.kind == tmpl_arg_kind_t::value_arg) {
+                k.push_back('V');
+                append_u64(k, reinterpret_cast<u64>(a.type));
+                k.push_back(':');
+                append_i64(k, a.ival);
+            } else if (a.kind == tmpl_arg_kind_t::template_arg) {
+                k.push_back('M');
+                append_u64(k, reinterpret_cast<u64>(a.tmpl));
+            } else if (a.kind == tmpl_arg_kind_t::pack_arg) {
+                k.push_back('P');
+                append_u64(k, a.pack_count);
+            }
         }
         k.push_back('>');
         return k;

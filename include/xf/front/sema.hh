@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cstring>
 #include <deque>
 #include <span>
 #include <string_view>
@@ -7,12 +9,65 @@
 #include <vector>
 
 #include "xf/front/ast.hh"
+#include "xf/front/builtins.hh"
 #include "xf/front/template.hh"
 #include "xf/support/diag.hh"
 #include "xf/support/interner.hh"
 #include "xf/support/undo_log.hh"
 
 namespace xf {
+
+struct parser_syms_t {
+    sym_id_t s_Bool               = sym_invalid;
+    sym_id_t s_Alignas            = sym_invalid;
+    sym_id_t s_Alignof            = sym_invalid;
+    sym_id_t s___alignof          = sym_invalid;
+    sym_id_t s___alignof__        = sym_invalid;
+    sym_id_t s_Static_assert      = sym_invalid;
+    sym_id_t s_Thread_local       = sym_invalid;
+    sym_id_t s_Noreturn           = sym_invalid;
+    sym_id_t s_Atomic             = sym_invalid;
+    sym_id_t s_Generic            = sym_invalid;
+    sym_id_t s_Complex            = sym_invalid;
+    sym_id_t s_Float32            = sym_invalid;
+    sym_id_t s_Float64            = sym_invalid;
+    sym_id_t s_Float128           = sym_invalid;
+    sym_id_t s_Float32x           = sym_invalid;
+    sym_id_t s_Float64x           = sym_invalid;
+    sym_id_t s_typeof             = sym_invalid;
+    sym_id_t s___typeof           = sym_invalid;
+    sym_id_t s___typeof__         = sym_invalid;
+    sym_id_t s___extension__      = sym_invalid;
+    sym_id_t s___attribute        = sym_invalid;
+    sym_id_t s___attribute__      = sym_invalid;
+    sym_id_t s___restrict         = sym_invalid;
+    sym_id_t s___restrict__       = sym_invalid;
+    sym_id_t s___inline           = sym_invalid;
+    sym_id_t s___inline__         = sym_invalid;
+    sym_id_t s___const            = sym_invalid;
+    sym_id_t s___const__          = sym_invalid;
+    sym_id_t s___volatile         = sym_invalid;
+    sym_id_t s___volatile__       = sym_invalid;
+    sym_id_t s___signed           = sym_invalid;
+    sym_id_t s___signed__         = sym_invalid;
+    sym_id_t s___asm              = sym_invalid;
+    sym_id_t s___asm__            = sym_invalid;
+    sym_id_t s___int128           = sym_invalid;
+    sym_id_t s___int128_t         = sym_invalid;
+    sym_id_t s___uint128_t        = sym_invalid;
+    sym_id_t s___builtin_va_list  = sym_invalid;
+    sym_id_t s___builtin_va_arg   = sym_invalid;
+    sym_id_t s___builtin_offsetof = sym_invalid;
+    sym_id_t s___builtin_bit_cast = sym_invalid;
+    sym_id_t s___make_integer_seq = sym_invalid;
+    sym_id_t s_packed             = sym_invalid;
+    sym_id_t s___packed__         = sym_invalid;
+    sym_id_t s_aligned            = sym_invalid;
+    sym_id_t s___aligned__        = sym_invalid;
+    sym_id_t s_override           = sym_invalid;
+    sym_id_t s_final              = sym_invalid;
+    sym_id_t s_std                = sym_invalid;
+};
 
 struct const_val_t {
     i64  val         = 0;
@@ -33,12 +88,73 @@ public:
            diag_engine_t& diag,
            undo_log_t&    undo);
 
-    tu_t&          tu() noexcept { return m_tu; }
-    type_system_t& types() noexcept { return m_tu.types; }
-    interner_t&    interner() noexcept { return m_interner; }
-    diag_engine_t& diag() noexcept { return m_diag; }
-    undo_log_t&    undo() noexcept { return m_undo; }
-    bool           cpp_mode() const noexcept { return m_tu.cpp_mode; }
+    tu_t&                tu() noexcept { return m_tu; }
+    type_system_t&       types() noexcept { return m_tu.types; }
+    interner_t&          interner() noexcept { return m_interner; }
+    diag_engine_t&       diag() noexcept { return m_diag; }
+    undo_log_t&          undo() noexcept { return m_undo; }
+    bool                 cpp_mode() const noexcept { return m_tu.cpp_mode; }
+    const parser_syms_t& parser_syms() const noexcept { return m_parser_syms; }
+
+    builtin_trait_kind_t builtin_trait(sym_id_t s) const noexcept {
+        return s < m_builtin_trait.size()
+                   ? static_cast<builtin_trait_kind_t>(m_builtin_trait[s])
+                   : builtin_trait_kind_t::none;
+    }
+
+    builtin_type_xform_t builtin_type_xform(sym_id_t s) const noexcept {
+        return s < m_builtin_xform.size()
+                   ? static_cast<builtin_type_xform_t>(m_builtin_xform[s])
+                   : builtin_type_xform_t::none;
+    }
+
+    void mark_template_name(sym_id_t s) {
+        if (s == sym_invalid)
+            return;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        if (w >= m_known_tmpl_bits.size())
+            m_known_tmpl_bits.resize(w + 1u, 0u);
+        m_known_tmpl_bits[w] |= (u64{1} << (s & 63u));
+    }
+
+    bool maybe_template_name(sym_id_t s) const noexcept {
+        if (s == sym_invalid)
+            return false;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        return w < m_known_tmpl_bits.size() && ((m_known_tmpl_bits[w] >> (s & 63u)) & 1u) != 0u;
+    }
+
+    void mark_ns_decl_name(sym_id_t s) {
+        if (s == sym_invalid)
+            return;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        if (w >= m_known_ns_decl_bits.size())
+            m_known_ns_decl_bits.resize(w + 1u, 0u);
+        m_known_ns_decl_bits[w] |= (u64{1} << (s & 63u));
+    }
+
+    bool maybe_ns_decl_name(sym_id_t s) const noexcept {
+        if (s == sym_invalid)
+            return false;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        return w < m_known_ns_decl_bits.size() && ((m_known_ns_decl_bits[w] >> (s & 63u)) & 1u) != 0u;
+    }
+
+    void mark_type_name(sym_id_t s) {
+        if (s == sym_invalid)
+            return;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        if (w >= m_known_type_bits.size())
+            m_known_type_bits.resize(w + 1u, 0u);
+        m_known_type_bits[w] |= (u64{1} << (s & 63u));
+    }
+
+    bool maybe_type_name(sym_id_t s) const noexcept {
+        if (s == sym_invalid)
+            return false;
+        std::size_t w = static_cast<std::size_t>(s) >> 6u;
+        return w < m_known_type_bits.size() && ((m_known_type_bits[w] >> (s & 63u)) & 1u) != 0u;
+    }
 
     void push_scope();
     void pop_scope() noexcept;
@@ -62,9 +178,18 @@ public:
     template_decl_t* lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
 
     void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
-    void           add_live_nested(record_decl_t* rec, decl_t* d) { m_live_nested[rec].push_back(d); }
+    void           add_live_nested(record_decl_t* rec, decl_t* d) {
+        if (d != nullptr && (d->kind == decl_kind_t::typedef_decl
+                             || d->kind == decl_kind_t::record_decl
+                             || d->kind == decl_kind_t::enum_decl)) {
+            mark_type_name(d->name);
+        }
+        m_live_nested[rec].push_back(d);
+    }
     void           clear_live_nested(record_decl_t* rec) { m_live_nested.erase(rec); }
     void           add_live_member_tmpl(record_decl_t* rec, template_decl_t* mt) {
+        if (mt != nullptr)
+            mark_template_name(mt->name);
         auto& vec = m_live_member_tmpls[rec];
         if (mt->kind == tmpl_kind_t::func_tmpl) {
             for (template_decl_t* h : vec) {
@@ -88,13 +213,14 @@ public:
     record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
     std::vector<record_decl_t*> swap_class_stack(record_decl_t* rec) {
         std::vector<record_decl_t*> saved;
+        if (rec == nullptr && m_class_stack.empty())
+            return saved;
         saved.swap(m_class_stack);
         if (rec != nullptr) {
-            std::vector<record_decl_t*> chain;
             for (record_decl_t* r = rec; r != nullptr; r = r->parent_rec)
-                chain.push_back(r);
-            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-                m_class_stack.push_back(*it);
+                m_class_stack.push_back(r);
+            if (m_class_stack.size() > 1u)
+                std::reverse(m_class_stack.begin(), m_class_stack.end());
         }
         return saved;
     }
@@ -149,7 +275,8 @@ public:
     void store_inst_cache(const template_decl_t*          tmpl,
                           std::span<const template_arg_t> args,
                           type_t*                         res_ty,
-                          decl_t*                         res_decl);
+                          decl_t*                         res_decl,
+                          const template_inst_entry_t*    inst_ent = nullptr);
     bool lookup_concept_cache(const template_decl_t*          concept_d,
                               std::span<const template_arg_t> args,
                               bool&                           out_sat) const;
@@ -298,8 +425,39 @@ private:
     };
 
     static constexpr std::size_t overload_cache_size = 256u;
-    static constexpr std::size_t inst_cache_size     = 1024u;
+    static constexpr std::size_t inst_cache_size     = 4096u;
     static constexpr std::size_t concept_cache_size  = 512u;
+
+    struct paged_binding_table_t {
+        static constexpr std::size_t page_shift = 12u;
+        static constexpr std::size_t page_size  = std::size_t{1} << page_shift;
+        static constexpr std::size_t page_mask  = page_size - 1u;
+
+        std::vector<binding_t**> pages;
+        std::size_t              cap = 0u;
+
+        void ensure(std::size_t needed, arena_t& arena) {
+            if (needed <= cap)
+                return;
+            std::size_t need_pages = ((needed - 1u) >> page_shift) + 1u;
+            while (pages.size() < need_pages) {
+                binding_t** p = arena.alloc_array<binding_t*>(page_size);
+                std::memset(p, 0, page_size * sizeof(binding_t*));
+                pages.push_back(p);
+            }
+            cap = pages.size() << page_shift;
+        }
+
+        std::size_t size() const noexcept { return cap; }
+
+        binding_t*& operator[](sym_id_t sym) noexcept {
+            return pages[sym >> page_shift][sym & page_mask];
+        }
+
+        binding_t* operator[](sym_id_t sym) const noexcept {
+            return pages[sym >> page_shift][sym & page_mask];
+        }
+    };
 
     void ensure_sym_slot(sym_id_t sym);
     bool same_param_sig(const type_t* a, const type_t* b) const noexcept;
@@ -308,8 +466,14 @@ private:
     interner_t&                       m_interner;
     diag_engine_t&                    m_diag;
     undo_log_t&                       m_undo;
-    std::deque<binding_t*>            m_ord_head;
-    std::deque<binding_t*>            m_tag_head;
+    parser_syms_t                     m_parser_syms;
+    std::vector<u8>                   m_builtin_trait;
+    std::vector<u8>                   m_builtin_xform;
+    std::vector<u64>                  m_known_tmpl_bits;
+    std::vector<u64>                  m_known_ns_decl_bits;
+    std::vector<u64>                  m_known_type_bits;
+    paged_binding_table_t             m_ord_head;
+    paged_binding_table_t             m_tag_head;
     std::deque<binding_t*>            m_scope_head;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
     std::vector<record_decl_t*>       m_class_stack;

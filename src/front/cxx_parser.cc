@@ -984,7 +984,8 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
 
     std::size_t saved_pos = m_pos;
 
-    m_sema.push_class(rec);
+    if (rec != nullptr)
+        m_sema.push_class(rec);
     m_sema.push_scope();
     decl_t* prev_fn = m_sema.current_func();
     m_sema.set_current_func(method);
@@ -995,7 +996,7 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
             m_sema.declare_ordinary(method->fn.params[i]);
     }
 
-    if (method->is_ctor() && method->fn.init_tok_start > 0u) {
+    if (rec != nullptr && method->is_ctor() && method->fn.init_tok_start > 0u) {
         m_pos = method->fn.init_tok_start;
         parse_ctor_init_list(method, rec);
     }
@@ -1043,7 +1044,8 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
 
     m_sema.set_current_func(prev_fn);
     m_sema.pop_scope();
-    m_sema.pop_class();
+    if (rec != nullptr)
+        m_sema.pop_class();
 
     m_pos = saved_pos;
 }
@@ -1056,7 +1058,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     bool packed_attr = false;
     u32  min_align   = 1u;
 
-    while (at_sym(sym_kw_alignas) || at_sym(m_s_Alignas)) {
+    while (at_sym(sym_kw_alignas) || at_sym(m_syms.s_Alignas)) {
         advance();
         if (kind() == tok_kind_t::l_paren) {
             type_t* aln_ty = nullptr;
@@ -1083,13 +1085,13 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     }
 
     sym_id_t tag_name = sym_invalid;
-    if (kind() == tok_kind_t::ident && !at_sym(m_s_final)) {
+    if (kind() == tok_kind_t::ident && !at_sym(m_syms.s_final)) {
         tag_name = cur().sym;
         advance();
     }
 
     bool is_final = false;
-    if (at_sym(m_s_final) && (peek().kind == tok_kind_t::l_brace || peek().kind == tok_kind_t::colon)) {
+    if (at_sym(m_syms.s_final) && (peek().kind == tok_kind_t::l_brace || peek().kind == tok_kind_t::colon)) {
         is_final = true;
         advance();
     }
@@ -1247,7 +1249,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             continue;
         }
 
-        if (at_sym(sym_kw_static_assert) || at_sym(m_s_Static_assert)) {
+        if (at_sym(sym_kw_static_assert) || at_sym(m_syms.s_Static_assert)) {
             parse_static_assert();
             continue;
         }
@@ -1957,6 +1959,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
         rec->member_template_count = static_cast<u32>(heads.size());
         rec->member_templates      = m_sema.tu().sema_arena.alloc_array<template_decl_t*>(heads.size());
         std::memcpy(rec->member_templates, heads.data(), heads.size() * sizeof(template_decl_t*));
+        for (template_decl_t* mt : heads)
+            m_sema.mark_template_name(mt->name);
     }
 
     for (const field_t& f : fields) {
@@ -1988,10 +1992,37 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     }
 
     // ISO C++ [temp.inst]/2: non-virtual member functions of class templates (and nested classes inside them!)
-    // are instantiated lazily on odr-use!
+    // are instantiated lazily on odr-use.  Also defer non-virtual, non-constexpr, non-auto-return inline
+    // methods of non-template classes inside `namespace std` so unused host stdlib bodies are never parsed!
+    lazy_method_env_t* std_lazy_env = nullptr;
+    if (eff_lazy_env == nullptr && !deferred_methods.empty() && m_sema.current_func() == nullptr
+        && !m_sema.speculating()) {
+        bool in_std = false;
+        for (ns_decl_t* ns = m_sema.current_ns(); ns != nullptr; ns = ns->parent) {
+            if (ns->name == m_syms.s_std) {
+                in_std = true;
+                break;
+            }
+        }
+        if (in_std) {
+            std_lazy_env           = m_sema.tu().sema_arena.make<lazy_method_env_t>();
+            std_lazy_env->tok_base = m_toks.data();
+            std_lazy_env->tok_len  = static_cast<u32>(m_toks.size());
+            std_lazy_env->decl_seq = m_sema.current_decl_seq();
+            std_lazy_env->rec      = rec;
+            std_lazy_env->ns       = m_sema.current_ns();
+        }
+    }
+
     for (decl_t* dm : deferred_methods) {
         if (eff_lazy_env != nullptr && !dm->is_virtual()) {
             dm->fn.lazy_env = eff_lazy_env;
+            dm->cxx_flags  &= ~df_is_defined;
+        } else if (std_lazy_env != nullptr && !dm->is_virtual() && !dm->is_constexpr()
+                   && (dm->cxx_flags & df_consteval) == 0
+                   && !(dm->type != nullptr && dm->type->is_func()
+                        && dm->type->fn.ret->non_ref()->unq->is_auto())) {
+            dm->fn.lazy_env = std_lazy_env;
             dm->cxx_flags  &= ~df_is_defined;
         } else {
             parse_deferred_method_body(dm, rec);
@@ -2146,7 +2177,7 @@ bool parser_t::is_cxx_decl_stmt_start() {
         return is_decl_spec_start();
 
     if (at_sym(sym_kw_using) || at_sym(sym_kw_namespace)
-        || at_sym(sym_kw_static_assert) || at_sym(m_s_Static_assert)) {
+        || at_sym(sym_kw_static_assert) || at_sym(m_syms.s_Static_assert)) {
         return true;
     }
 
@@ -2940,6 +2971,7 @@ expr_t* parser_t::parse_lambda_expr() {
         crec->member_template_count = 1u;
         crec->member_templates      = m_sema.tu().sema_arena.alloc_array<template_decl_t*>(1u);
         crec->member_templates[0]   = mtmpl;
+        m_sema.mark_template_name(mtmpl->name);
         m_sema.finalize_class(crec, {}, cfields, {}, {}, {});
 
         auto* ld          = m_sema.tu().ast_arena.make<lambda_data_t>();

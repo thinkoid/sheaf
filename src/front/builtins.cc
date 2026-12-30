@@ -384,92 +384,129 @@ bool check_assignable_types(type_t* lhs, type_t* rhs,
 
 } // namespace
 
+namespace {
+
+struct trait_name_entry_t {
+    std::string_view     name;
+    builtin_trait_kind_t kind;
+};
+
+struct xform_name_entry_t {
+    std::string_view     name;
+    builtin_type_xform_t kind;
+};
+
+constexpr trait_name_entry_t k_trait_names[] = {
+    {"__is_void",                               builtin_trait_kind_t::is_void},
+    {"__is_null_pointer",                       builtin_trait_kind_t::is_null_pointer},
+    {"__is_integral",                           builtin_trait_kind_t::is_integral},
+    {"__is_floating_point",                     builtin_trait_kind_t::is_floating_point},
+    {"__is_array",                              builtin_trait_kind_t::is_array},
+    {"__is_bounded_array",                      builtin_trait_kind_t::is_bounded_array},
+    {"__is_unbounded_array",                    builtin_trait_kind_t::is_unbounded_array},
+    {"__is_pointer",                            builtin_trait_kind_t::is_pointer},
+    {"__is_lvalue_reference",                   builtin_trait_kind_t::is_lvalue_reference},
+    {"__is_rvalue_reference",                   builtin_trait_kind_t::is_rvalue_reference},
+    {"__is_reference",                          builtin_trait_kind_t::is_reference},
+    {"__is_member_object_pointer",              builtin_trait_kind_t::is_member_object_pointer},
+    {"__is_member_function_pointer",            builtin_trait_kind_t::is_member_function_pointer},
+    {"__is_member_pointer",                     builtin_trait_kind_t::is_member_pointer},
+    {"__is_enum",                               builtin_trait_kind_t::is_enum},
+    {"__is_scoped_enum",                        builtin_trait_kind_t::is_scoped_enum},
+    {"__is_union",                              builtin_trait_kind_t::is_union},
+    {"__is_class",                              builtin_trait_kind_t::is_class},
+    {"__is_function",                           builtin_trait_kind_t::is_function},
+    {"__is_fundamental",                        builtin_trait_kind_t::is_fundamental},
+    {"__is_arithmetic",                         builtin_trait_kind_t::is_arithmetic},
+    {"__is_scalar",                             builtin_trait_kind_t::is_scalar},
+    {"__is_object",                             builtin_trait_kind_t::is_object},
+    {"__is_compound",                           builtin_trait_kind_t::is_compound},
+    {"__is_const",                              builtin_trait_kind_t::is_const},
+    {"__is_volatile",                           builtin_trait_kind_t::is_volatile},
+    {"__is_trivial",                            builtin_trait_kind_t::is_trivial},
+    {"__is_trivially_copyable",                 builtin_trait_kind_t::is_trivially_copyable},
+    {"__is_standard_layout",                    builtin_trait_kind_t::is_standard_layout},
+    {"__is_pod",                                builtin_trait_kind_t::is_pod},
+    {"__is_literal_type",                       builtin_trait_kind_t::is_literal_type},
+    {"__is_literal",                            builtin_trait_kind_t::is_literal_type},
+    {"__is_empty",                              builtin_trait_kind_t::is_empty},
+    {"__is_polymorphic",                        builtin_trait_kind_t::is_polymorphic},
+    {"__is_abstract",                           builtin_trait_kind_t::is_abstract},
+    {"__is_final",                              builtin_trait_kind_t::is_final},
+    {"__is_aggregate",                          builtin_trait_kind_t::is_aggregate},
+    {"__is_signed",                             builtin_trait_kind_t::is_signed},
+    {"__is_unsigned",                           builtin_trait_kind_t::is_unsigned},
+    {"__has_virtual_destructor",                builtin_trait_kind_t::has_virtual_destructor},
+    {"__has_unique_object_representations",     builtin_trait_kind_t::has_unique_object_representations},
+    {"__is_destructible",                       builtin_trait_kind_t::is_destructible},
+    {"__is_trivially_destructible",             builtin_trait_kind_t::is_trivially_destructible},
+    {"__is_nothrow_destructible",               builtin_trait_kind_t::is_nothrow_destructible},
+    {"__is_trivially_relocatable",              builtin_trait_kind_t::is_trivially_relocatable},
+    {"__builtin_is_cpp_trivially_relocatable",  builtin_trait_kind_t::is_trivially_relocatable},
+    {"__is_trivially_equality_comparable",      builtin_trait_kind_t::is_trivially_equality_comparable},
+    {"__builtin_is_implicit_lifetime",          builtin_trait_kind_t::is_implicit_lifetime},
+    {"__has_trivial_constructor",               builtin_trait_kind_t::has_trivial_constructor},
+    {"__has_trivial_copy",                      builtin_trait_kind_t::has_trivial_copy},
+    {"__has_trivial_assign",                    builtin_trait_kind_t::has_trivial_assign},
+    {"__has_trivial_destructor",                builtin_trait_kind_t::has_trivial_destructor},
+    {"__has_nothrow_constructor",               builtin_trait_kind_t::has_nothrow_constructor},
+    {"__has_nothrow_copy",                      builtin_trait_kind_t::has_nothrow_copy},
+    {"__has_nothrow_assign",                    builtin_trait_kind_t::has_nothrow_assign},
+    {"__is_same",                               builtin_trait_kind_t::is_same},
+    {"__is_same_as",                            builtin_trait_kind_t::is_same},
+    {"__is_base_of",                            builtin_trait_kind_t::is_base_of},
+    {"__builtin_is_virtual_base_of",            builtin_trait_kind_t::is_virtual_base_of},
+    {"__is_convertible",                        builtin_trait_kind_t::is_convertible},
+    {"__is_convertible_to",                     builtin_trait_kind_t::is_convertible},
+    {"__is_nothrow_convertible",                builtin_trait_kind_t::is_nothrow_convertible},
+    {"__is_assignable",                         builtin_trait_kind_t::is_assignable},
+    {"__is_trivially_assignable",               builtin_trait_kind_t::is_trivially_assignable},
+    {"__is_nothrow_assignable",                 builtin_trait_kind_t::is_nothrow_assignable},
+    {"__is_constructible",                      builtin_trait_kind_t::is_constructible},
+    {"__is_trivially_constructible",            builtin_trait_kind_t::is_trivially_constructible},
+    {"__is_nothrow_constructible",              builtin_trait_kind_t::is_nothrow_constructible},
+    {"__is_layout_compatible",                  builtin_trait_kind_t::is_layout_compatible},
+    {"__is_pointer_interconvertible_base_of",   builtin_trait_kind_t::is_pointer_interconvertible_base_of},
+    {"__reference_binds_to_temporary",          builtin_trait_kind_t::reference_binds_to_temporary},
+    {"__reference_constructs_from_temporary",   builtin_trait_kind_t::reference_binds_to_temporary},
+    {"__reference_converts_from_temporary",     builtin_trait_kind_t::reference_binds_to_temporary},
+    {"__is_invocable",                          builtin_trait_kind_t::is_invocable},
+    {"__is_nothrow_invocable",                  builtin_trait_kind_t::is_nothrow_invocable},
+    {"__array_rank",                            builtin_trait_kind_t::array_rank},
+    {"__array_extent",                          builtin_trait_kind_t::array_extent},
+    {"__datasizeof",                            builtin_trait_kind_t::datasizeof},
+};
+
+constexpr xform_name_entry_t k_xform_names[] = {
+    {"__remove_cv",              builtin_type_xform_t::remove_cv},
+    {"__remove_const",           builtin_type_xform_t::remove_const},
+    {"__remove_volatile",        builtin_type_xform_t::remove_volatile},
+    {"__remove_reference",       builtin_type_xform_t::remove_reference},
+    {"__remove_reference_t",     builtin_type_xform_t::remove_reference},
+    {"__remove_cvref",           builtin_type_xform_t::remove_cvref},
+    {"__remove_pointer",         builtin_type_xform_t::remove_pointer},
+    {"__remove_extent",          builtin_type_xform_t::remove_extent},
+    {"__remove_all_extents",     builtin_type_xform_t::remove_all_extents},
+    {"__add_pointer",            builtin_type_xform_t::add_pointer},
+    {"__add_lvalue_reference",   builtin_type_xform_t::add_lvalue_reference},
+    {"__add_rvalue_reference",   builtin_type_xform_t::add_rvalue_reference},
+    {"__decay",                  builtin_type_xform_t::decay},
+    {"__make_signed",            builtin_type_xform_t::make_signed},
+    {"__make_unsigned",          builtin_type_xform_t::make_unsigned},
+    {"__underlying_type",        builtin_type_xform_t::underlying_type},
+    {"__type_pack_element",      builtin_type_xform_t::type_pack_element},
+};
+
+} // namespace
+
 builtin_trait_kind_t classify_builtin_trait(std::string_view name) noexcept {
     if (!name.starts_with("__"))
         return builtin_trait_kind_t::none;
 
-    if (name == "__is_void")                           return builtin_trait_kind_t::is_void;
-    if (name == "__is_null_pointer")                   return builtin_trait_kind_t::is_null_pointer;
-    if (name == "__is_integral")                       return builtin_trait_kind_t::is_integral;
-    if (name == "__is_floating_point")                 return builtin_trait_kind_t::is_floating_point;
-    if (name == "__is_array")                          return builtin_trait_kind_t::is_array;
-    if (name == "__is_bounded_array")                  return builtin_trait_kind_t::is_bounded_array;
-    if (name == "__is_unbounded_array")                return builtin_trait_kind_t::is_unbounded_array;
-    if (name == "__is_pointer")                        return builtin_trait_kind_t::is_pointer;
-    if (name == "__is_lvalue_reference")               return builtin_trait_kind_t::is_lvalue_reference;
-    if (name == "__is_rvalue_reference")               return builtin_trait_kind_t::is_rvalue_reference;
-    if (name == "__is_reference")                      return builtin_trait_kind_t::is_reference;
-    if (name == "__is_member_object_pointer")          return builtin_trait_kind_t::is_member_object_pointer;
-    if (name == "__is_member_function_pointer")        return builtin_trait_kind_t::is_member_function_pointer;
-    if (name == "__is_member_pointer")                 return builtin_trait_kind_t::is_member_pointer;
-    if (name == "__is_enum")                           return builtin_trait_kind_t::is_enum;
-    if (name == "__is_scoped_enum")                    return builtin_trait_kind_t::is_scoped_enum;
-    if (name == "__is_union")                          return builtin_trait_kind_t::is_union;
-    if (name == "__is_class")                          return builtin_trait_kind_t::is_class;
-    if (name == "__is_function")                       return builtin_trait_kind_t::is_function;
-    if (name == "__is_fundamental")                    return builtin_trait_kind_t::is_fundamental;
-    if (name == "__is_arithmetic")                     return builtin_trait_kind_t::is_arithmetic;
-    if (name == "__is_scalar")                         return builtin_trait_kind_t::is_scalar;
-    if (name == "__is_object")                         return builtin_trait_kind_t::is_object;
-    if (name == "__is_compound")                       return builtin_trait_kind_t::is_compound;
-    if (name == "__is_const")                          return builtin_trait_kind_t::is_const;
-    if (name == "__is_volatile")                       return builtin_trait_kind_t::is_volatile;
-    if (name == "__is_trivial")                        return builtin_trait_kind_t::is_trivial;
-    if (name == "__is_trivially_copyable")             return builtin_trait_kind_t::is_trivially_copyable;
-    if (name == "__is_standard_layout")                return builtin_trait_kind_t::is_standard_layout;
-    if (name == "__is_pod")                            return builtin_trait_kind_t::is_pod;
-    if (name == "__is_literal_type" || name == "__is_literal")
-        return builtin_trait_kind_t::is_literal_type;
-    if (name == "__is_empty")                          return builtin_trait_kind_t::is_empty;
-    if (name == "__is_polymorphic")                    return builtin_trait_kind_t::is_polymorphic;
-    if (name == "__is_abstract")                       return builtin_trait_kind_t::is_abstract;
-    if (name == "__is_final")                          return builtin_trait_kind_t::is_final;
-    if (name == "__is_aggregate")                      return builtin_trait_kind_t::is_aggregate;
-    if (name == "__is_signed")                         return builtin_trait_kind_t::is_signed;
-    if (name == "__is_unsigned")                       return builtin_trait_kind_t::is_unsigned;
-    if (name == "__has_virtual_destructor")            return builtin_trait_kind_t::has_virtual_destructor;
-    if (name == "__has_unique_object_representations") return builtin_trait_kind_t::has_unique_object_representations;
-    if (name == "__is_destructible")                   return builtin_trait_kind_t::is_destructible;
-    if (name == "__is_trivially_destructible")         return builtin_trait_kind_t::is_trivially_destructible;
-    if (name == "__is_nothrow_destructible")           return builtin_trait_kind_t::is_nothrow_destructible;
-    if (name == "__is_trivially_relocatable" || name == "__builtin_is_cpp_trivially_relocatable")
-        return builtin_trait_kind_t::is_trivially_relocatable;
-    if (name == "__is_trivially_equality_comparable")  return builtin_trait_kind_t::is_trivially_equality_comparable;
-    if (name == "__builtin_is_implicit_lifetime")      return builtin_trait_kind_t::is_implicit_lifetime;
-    if (name == "__has_trivial_constructor")           return builtin_trait_kind_t::has_trivial_constructor;
-    if (name == "__has_trivial_copy")                  return builtin_trait_kind_t::has_trivial_copy;
-    if (name == "__has_trivial_assign")                return builtin_trait_kind_t::has_trivial_assign;
-    if (name == "__has_trivial_destructor")            return builtin_trait_kind_t::has_trivial_destructor;
-    if (name == "__has_nothrow_constructor")           return builtin_trait_kind_t::has_nothrow_constructor;
-    if (name == "__has_nothrow_copy")                  return builtin_trait_kind_t::has_nothrow_copy;
-    if (name == "__has_nothrow_assign")                return builtin_trait_kind_t::has_nothrow_assign;
-
-    if (name == "__is_same" || name == "__is_same_as") return builtin_trait_kind_t::is_same;
-    if (name == "__is_base_of")                        return builtin_trait_kind_t::is_base_of;
-    if (name == "__builtin_is_virtual_base_of")        return builtin_trait_kind_t::is_virtual_base_of;
-    if (name == "__is_convertible" || name == "__is_convertible_to")
-        return builtin_trait_kind_t::is_convertible;
-    if (name == "__is_nothrow_convertible")            return builtin_trait_kind_t::is_nothrow_convertible;
-    if (name == "__is_assignable")                     return builtin_trait_kind_t::is_assignable;
-    if (name == "__is_trivially_assignable")           return builtin_trait_kind_t::is_trivially_assignable;
-    if (name == "__is_nothrow_assignable")             return builtin_trait_kind_t::is_nothrow_assignable;
-    if (name == "__is_constructible")                  return builtin_trait_kind_t::is_constructible;
-    if (name == "__is_trivially_constructible")        return builtin_trait_kind_t::is_trivially_constructible;
-    if (name == "__is_nothrow_constructible")          return builtin_trait_kind_t::is_nothrow_constructible;
-    if (name == "__is_layout_compatible")              return builtin_trait_kind_t::is_layout_compatible;
-    if (name == "__is_pointer_interconvertible_base_of")
-        return builtin_trait_kind_t::is_pointer_interconvertible_base_of;
-    if (name == "__reference_binds_to_temporary"
-        || name == "__reference_constructs_from_temporary"
-        || name == "__reference_converts_from_temporary") {
-        return builtin_trait_kind_t::reference_binds_to_temporary;
+    for (const trait_name_entry_t& e : k_trait_names) {
+        if (name == e.name)
+            return e.kind;
     }
-    if (name == "__is_invocable")                      return builtin_trait_kind_t::is_invocable;
-    if (name == "__is_nothrow_invocable")              return builtin_trait_kind_t::is_nothrow_invocable;
-
-    if (name == "__array_rank")                        return builtin_trait_kind_t::array_rank;
-    if (name == "__array_extent")                      return builtin_trait_kind_t::array_extent;
-    if (name == "__datasizeof")                        return builtin_trait_kind_t::datasizeof;
 
     return builtin_trait_kind_t::none;
 }
@@ -478,25 +515,29 @@ builtin_type_xform_t classify_builtin_type_xform(std::string_view name) noexcept
     if (!name.starts_with("__"))
         return builtin_type_xform_t::none;
 
-    if (name == "__remove_cv")              return builtin_type_xform_t::remove_cv;
-    if (name == "__remove_const")           return builtin_type_xform_t::remove_const;
-    if (name == "__remove_volatile")        return builtin_type_xform_t::remove_volatile;
-    if (name == "__remove_reference" || name == "__remove_reference_t")
-        return builtin_type_xform_t::remove_reference;
-    if (name == "__remove_cvref")           return builtin_type_xform_t::remove_cvref;
-    if (name == "__remove_pointer")         return builtin_type_xform_t::remove_pointer;
-    if (name == "__remove_extent")          return builtin_type_xform_t::remove_extent;
-    if (name == "__remove_all_extents")     return builtin_type_xform_t::remove_all_extents;
-    if (name == "__add_pointer")            return builtin_type_xform_t::add_pointer;
-    if (name == "__add_lvalue_reference")   return builtin_type_xform_t::add_lvalue_reference;
-    if (name == "__add_rvalue_reference")   return builtin_type_xform_t::add_rvalue_reference;
-    if (name == "__decay")                  return builtin_type_xform_t::decay;
-    if (name == "__make_signed")            return builtin_type_xform_t::make_signed;
-    if (name == "__make_unsigned")          return builtin_type_xform_t::make_unsigned;
-    if (name == "__underlying_type")        return builtin_type_xform_t::underlying_type;
-    if (name == "__type_pack_element")      return builtin_type_xform_t::type_pack_element;
+    for (const xform_name_entry_t& e : k_xform_names) {
+        if (name == e.name)
+            return e.kind;
+    }
 
     return builtin_type_xform_t::none;
+}
+
+void init_builtin_sym_tables(interner_t&      interner,
+                             std::vector<u8>& out_traits,
+                             std::vector<u8>& out_xforms) {
+    for (const trait_name_entry_t& e : k_trait_names) {
+        sym_id_t s = interner.intern(e.name);
+        if (s >= out_traits.size())
+            out_traits.resize(static_cast<std::size_t>(s) + 1u, 0u);
+        out_traits[s] = static_cast<u8>(e.kind);
+    }
+    for (const xform_name_entry_t& e : k_xform_names) {
+        sym_id_t s = interner.intern(e.name);
+        if (s >= out_xforms.size())
+            out_xforms.resize(static_cast<std::size_t>(s) + 1u, 0u);
+        out_xforms[s] = static_cast<u8>(e.kind);
+    }
 }
 
 bool has_compiler_builtin(std::string_view name) noexcept {

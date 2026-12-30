@@ -23,8 +23,63 @@ sema_t::sema_t(tu_t&          tu,
     m_overload_cache.resize(overload_cache_size);
     m_inst_cache.resize(inst_cache_size);
     m_concept_cache.resize(concept_cache_size);
-    m_ord_head.resize(std::max<std::size_t>(interner.size() + 64u, 1024u), nullptr);
-    m_tag_head.resize(m_ord_head.size(), nullptr);
+    std::size_t init_syms = std::max<std::size_t>(interner.size() + 64u, 4096u);
+    m_ord_head.ensure(init_syms, m_tu.sema_arena);
+    m_tag_head.ensure(init_syms, m_tu.sema_arena);
+
+    // Cache C11/C23/C++23/GNU extension symbol IDs once per TU instead of per sub-parser.
+    m_parser_syms.s_Bool               = m_interner.intern("_Bool");
+    m_parser_syms.s_Alignas            = m_interner.intern("_Alignas");
+    m_parser_syms.s_Alignof            = m_interner.intern("_Alignof");
+    m_parser_syms.s___alignof          = m_interner.intern("__alignof");
+    m_parser_syms.s___alignof__        = m_interner.intern("__alignof__");
+    m_parser_syms.s_Static_assert      = m_interner.intern("_Static_assert");
+    m_parser_syms.s_Thread_local       = m_interner.intern("_Thread_local");
+    m_parser_syms.s_Noreturn           = m_interner.intern("_Noreturn");
+    m_parser_syms.s_Atomic             = m_interner.intern("_Atomic");
+    m_parser_syms.s_Generic            = m_interner.intern("_Generic");
+    m_parser_syms.s_Complex            = m_interner.intern("_Complex");
+    m_parser_syms.s_Float32            = m_interner.intern("_Float32");
+    m_parser_syms.s_Float64            = m_interner.intern("_Float64");
+    m_parser_syms.s_Float128           = m_interner.intern("_Float128");
+    m_parser_syms.s_Float32x           = m_interner.intern("_Float32x");
+    m_parser_syms.s_Float64x           = m_interner.intern("_Float64x");
+    m_parser_syms.s_typeof             = m_interner.intern("typeof");
+    m_parser_syms.s___typeof           = m_interner.intern("__typeof");
+    m_parser_syms.s___typeof__         = m_interner.intern("__typeof__");
+    m_parser_syms.s___extension__      = m_interner.intern("__extension__");
+    m_parser_syms.s___attribute        = m_interner.intern("__attribute");
+    m_parser_syms.s___attribute__      = m_interner.intern("__attribute__");
+    m_parser_syms.s___restrict         = m_interner.intern("__restrict");
+    m_parser_syms.s___restrict__       = m_interner.intern("__restrict__");
+    m_parser_syms.s___inline           = m_interner.intern("__inline");
+    m_parser_syms.s___inline__         = m_interner.intern("__inline__");
+    m_parser_syms.s___const            = m_interner.intern("__const");
+    m_parser_syms.s___const__          = m_interner.intern("__const__");
+    m_parser_syms.s___volatile         = m_interner.intern("__volatile");
+    m_parser_syms.s___volatile__       = m_interner.intern("__volatile__");
+    m_parser_syms.s___signed           = m_interner.intern("__signed");
+    m_parser_syms.s___signed__         = m_interner.intern("__signed__");
+    m_parser_syms.s___asm              = m_interner.intern("__asm");
+    m_parser_syms.s___asm__            = m_interner.intern("__asm__");
+    m_parser_syms.s___int128           = m_interner.intern("__int128");
+    m_parser_syms.s___int128_t         = m_interner.intern("__int128_t");
+    m_parser_syms.s___uint128_t        = m_interner.intern("__uint128_t");
+    m_parser_syms.s___builtin_va_list  = m_interner.intern("__builtin_va_list");
+    m_parser_syms.s___builtin_va_arg   = m_interner.intern("__builtin_va_arg");
+    m_parser_syms.s___builtin_offsetof = m_interner.intern("__builtin_offsetof");
+    m_parser_syms.s___builtin_bit_cast = m_interner.intern("__builtin_bit_cast");
+    m_parser_syms.s___make_integer_seq = m_interner.intern("__make_integer_seq");
+    m_parser_syms.s_packed             = m_interner.intern("packed");
+    m_parser_syms.s___packed__         = m_interner.intern("__packed__");
+    m_parser_syms.s_aligned            = m_interner.intern("aligned");
+    m_parser_syms.s___aligned__        = m_interner.intern("__aligned__");
+    m_parser_syms.s_override           = m_interner.intern("override");
+    m_parser_syms.s_final              = m_interner.intern("final");
+    m_parser_syms.s_std                = m_interner.intern("std");
+
+    if (m_tu.cpp_mode)
+        init_builtin_sym_tables(m_interner, m_builtin_trait, m_builtin_xform);
 
     // Predeclare core compiler builtins used by <stdarg.h>, <type_traits>, and host stdlib headers.
     auto add_builtin_fn = [this](std::string_view name, type_t* ret, bool is_ce = false) {
@@ -166,9 +221,9 @@ void sema_t::error(span_t sp, std::string_view msg) {
 
 void sema_t::ensure_sym_slot(sym_id_t sym) {
     if (sym >= m_ord_head.size()) {
-        std::size_t n = std::max<std::size_t>(m_ord_head.size() * 2u, static_cast<std::size_t>(sym) + 64u);
-        m_ord_head.resize(n, nullptr);
-        m_tag_head.resize(n, nullptr);
+        std::size_t n = static_cast<std::size_t>(sym) + 1u;
+        m_ord_head.ensure(n, m_tu.sema_arena);
+        m_tag_head.ensure(n, m_tu.sema_arena);
     }
 }
 
@@ -289,6 +344,11 @@ bool sema_t::is_typedef(sym_id_t name) const noexcept {
 decl_t* sema_t::declare_ordinary(decl_t* d) {
     if (d == nullptr || d->name == sym_invalid)
         return d;
+
+    if (d->kind == decl_kind_t::typedef_decl || d->kind == decl_kind_t::record_decl
+        || d->kind == decl_kind_t::enum_decl) {
+        mark_type_name(d->name);
+    }
 
     ensure_sym_slot(d->name);
 
@@ -441,6 +501,7 @@ decl_t* sema_t::declare_tag(decl_t* d) {
     if (d == nullptr || d->name == sym_invalid)
         return d;
 
+    mark_type_name(d->name);
     ensure_sym_slot(d->name);
 
     auto* b          = m_tu.sema_arena.make<binding_t>();
@@ -905,6 +966,8 @@ expr_t* sema_t::check_unary(unary_op_t op, expr_t* operand, span_t sp) {
             error(sp, "cannot take the address of an rvalue");
             return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
         }
+        if (operand->kind == expr_kind_t::decl_ref && operand->ref.decl != nullptr)
+            ensure_lazy_defined(operand->ref.decl);
         res_ty = m_tu.types.ptr_of(operand->type);
         break;
 

@@ -8,6 +8,7 @@
 
 #include "xf/front/parser.hh"
 #include "xf/support/hash.hh"
+#include "xf/support/small_vec.hh"
 
 namespace xf {
 
@@ -571,6 +572,12 @@ void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
     if (ns == nullptr || name == sym_invalid || d == nullptr)
         return;
 
+    mark_ns_decl_name(name);
+    if (d->kind == decl_kind_t::typedef_decl || d->kind == decl_kind_t::record_decl
+        || d->kind == decl_kind_t::enum_decl) {
+        mark_type_name(name);
+    }
+
     ns_hash_slot_t* sl = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
     if (sl->decl != nullptr) {
         if (sl->decl == d)
@@ -604,6 +611,8 @@ void sema_t::add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t) {
     if (ns == nullptr || name == sym_invalid || t == nullptr)
         return;
 
+    mark_template_name(name);
+
     ns_hash_slot_t* sl = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
     if (sl->tmpl != nullptr) {
         if (sl->tmpl->kind == tmpl_kind_t::func_tmpl && t->kind == tmpl_kind_t::func_tmpl) {
@@ -629,6 +638,7 @@ template_decl_t* sema_t::declare_template(template_decl_t* tmpl) {
     if (tmpl == nullptr || tmpl->name == sym_invalid)
         return tmpl;
 
+    mark_template_name(tmpl->name);
     ensure_sym_slot(tmpl->name);
 
     // Check if an existing template of the same name exists in current scope (for function template overloading!).
@@ -682,6 +692,14 @@ template_decl_t* sema_t::lookup_template_in_namespace(ns_decl_t* ns, sym_id_t na
     if (ns == nullptr || name == sym_invalid)
         return nullptr;
 
+    if (!maybe_template_name(name)) {
+#ifdef XF_VERIFY_MEMO
+        if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr)
+            assert(sl->tmpl == nullptr && "XF_VERIFY_MEMO: missed template name in known_tmpl_bits (ns)");
+#endif
+        return nullptr;
+    }
+
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->tmpl != nullptr)
         return sl->tmpl;
 
@@ -697,7 +715,7 @@ template_decl_t* sema_t::lookup_template_in_namespace(ns_decl_t* ns, sym_id_t na
 
 void sema_t::collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
                                             std::vector<template_decl_t*>& out) const {
-    if (ns == nullptr || name == sym_invalid)
+    if (ns == nullptr || name == sym_invalid || !maybe_template_name(name))
         return;
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->tmpl != nullptr) {
@@ -712,6 +730,15 @@ void sema_t::collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
 template_decl_t* sema_t::lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept {
     if (rec == nullptr || name == sym_invalid)
         return nullptr;
+
+    if (!maybe_template_name(name)) {
+#ifdef XF_VERIFY_MEMO
+        for (u32 i = 0; i < rec->member_template_count; ++i)
+            assert((rec->member_templates[i]->is_ctor || rec->member_templates[i]->name != name)
+                   && "XF_VERIFY_MEMO: missed member template in known_tmpl_bits");
+#endif
+        return nullptr;
+    }
 
     if (!rec->is_complete) {
         if (auto it = m_live_member_tmpls.find(rec); it != m_live_member_tmpls.end()) {
@@ -738,6 +765,19 @@ template_decl_t* sema_t::lookup_template_in_record(record_decl_t* rec, sym_id_t 
 template_decl_t* sema_t::lookup_template(sym_id_t name) const noexcept {
     if (!cpp_mode() || name == sym_invalid)
         return nullptr;
+
+    if (!maybe_template_name(name)) {
+#ifdef XF_VERIFY_MEMO
+        if (name < m_ord_head.size()) {
+            for (binding_t* b = m_ord_head[name]; b != nullptr; b = b->prev_sym) {
+                for (decl_t* c = b->decl; c != nullptr; c = c->next_overload)
+                    assert(!(c->kind == decl_kind_t::template_decl && c->tmpl != nullptr)
+                           && "XF_VERIFY_MEMO: missed lexical template in known_tmpl_bits");
+            }
+        }
+#endif
+        return nullptr;
+    }
 
     // Walk ordinary binding chain for `name` (handles function + function-template with same name in lexical scope!).
     if (name < m_ord_head.size()) {
@@ -770,7 +810,7 @@ template_decl_t* sema_t::lookup_template(sym_id_t name) const noexcept {
 }
 
 bool sema_t::has_local_template(sym_id_t name) const noexcept {
-    if (!cpp_mode() || name == sym_invalid || m_current_func == nullptr)
+    if (!cpp_mode() || name == sym_invalid || m_current_func == nullptr || !maybe_template_name(name))
         return false;
     if (name < m_ord_head.size()) {
         for (binding_t* b = m_ord_head[name]; b != nullptr; b = b->prev_sym) {
@@ -801,8 +841,29 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
     if (!cpp_mode() || name == sym_invalid)
         return;
 
-    std::unordered_set<ns_decl_t*>     assoc_ns;
-    std::unordered_set<record_decl_t*> assoc_cls;
+    small_vec_t<ns_decl_t*, 8>      assoc_ns;
+    small_vec_t<record_decl_t*, 16> assoc_cls;
+
+    auto add_ns = [&](ns_decl_t* ns) {
+        if (ns == nullptr)
+            return;
+        for (ns_decl_t* e : assoc_ns) {
+            if (e == ns)
+                return;
+        }
+        assoc_ns.push_back(ns);
+    };
+
+    auto add_cls = [&](record_decl_t* r) -> bool {
+        if (r == nullptr)
+            return false;
+        for (record_decl_t* e : assoc_cls) {
+            if (e == r)
+                return false;
+        }
+        assoc_cls.push_back(r);
+        return true;
+    };
 
     auto visit_type = [&](auto&& self, const type_t* ty) -> void {
         if (ty == nullptr)
@@ -823,18 +884,15 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
             return;
         }
         if (ty->is_enum() && ty->enm != nullptr) {
-            if (ty->enm->parent_ns != nullptr)
-                assoc_ns.insert(ty->enm->parent_ns);
-            if (ty->enm->parent_rec != nullptr)
-                assoc_cls.insert(ty->enm->parent_rec);
+            add_ns(ty->enm->parent_ns);
+            add_cls(ty->enm->parent_rec);
             return;
         }
         if (ty->is_record() && ty->record != nullptr) {
             record_decl_t* r = ty->record;
-            if (!assoc_cls.insert(r).second)
+            if (!add_cls(r))
                 return;
-            if (r->parent_ns != nullptr)
-                assoc_ns.insert(r->parent_ns);
+            add_ns(r->parent_ns);
             if (r->parent_rec != nullptr)
                 self(self, r->parent_rec->self_type);
             for (u32 i = 0; i < r->base_count; ++i) {
@@ -889,28 +947,15 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
         out_tmpls.push_back(t);
     };
 
-    // Walk associated namespaces (skipping global namespace if unqualified lookup already checked it,
-    // though adding unique decls is idempotent and safe).
+    // Walk associated namespaces (`lookup_in_namespace(..., true)` already searches inline sub-namespaces
+    // via `ns->using_ns`, so no O(N) walk of `ns->members` is needed).
     for (ns_decl_t* ns : assoc_ns) {
-        if (ns == nullptr)
-            continue;
         if (decl_t* d = lookup_in_namespace(ns, name, true)) {
             for (decl_t* c = d; c != nullptr; c = c->next_overload)
                 add_fn_unique(c);
         }
         if (template_decl_t* t = lookup_template_in_namespace(ns, name, true))
             add_tmpl_unique(t);
-        // Inline namespaces inside associated namespace are also searched.
-        for (ns_member_t* m = ns->members; m != nullptr; m = m->next) {
-            if (m->sub_ns != nullptr && m->sub_ns->is_inline) {
-                if (decl_t* d = lookup_in_namespace(m->sub_ns, name, true)) {
-                    for (decl_t* c = d; c != nullptr; c = c->next_overload)
-                        add_fn_unique(c);
-                }
-                if (template_decl_t* t = lookup_template_in_namespace(m->sub_ns, name, true))
-                    add_tmpl_unique(t);
-            }
-        }
     }
 
     // Hidden friends declared inside associated classes!
@@ -930,22 +975,28 @@ bool sema_t::lookup_inst_cache(const template_decl_t*          tmpl,
     if (tmpl == nullptr || m_inst_cache.empty())
         return false;
 
-    u64                         key   = hash_template_args(tmpl, args);
-    std::size_t                 slot  = static_cast<std::size_t>(key) & (inst_cache_size - 1u);
-    const inst_cache_entry_t&   entry = m_inst_cache[slot];
-    if (entry.key == key && entry.tmpl == tmpl) {
-        // Verify exact canonical match on collision safety + XF_VERIFY_MEMO cross-check!
-        for (template_inst_entry_t* e = tmpl->insts; e != nullptr; e = e->next) {
-            if (e->key_hash == key
-                && same_template_args(m_tu.types, std::span<const template_arg_t>(e->args, e->arg_count), args)) {
+    u64                       key   = hash_template_args(tmpl, args);
+    std::size_t               slot  = static_cast<std::size_t>(key) & (inst_cache_size - 1u);
+    const inst_cache_entry_t& entry = m_inst_cache[slot];
+    if (entry.key == key && entry.tmpl == tmpl && entry.inst_ent != nullptr) {
+        const template_inst_entry_t* ie = entry.inst_ent;
+        if (same_template_args(m_tu.types, std::span<const template_arg_t>(ie->args, ie->arg_count), args)) {
 #ifdef XF_VERIFY_MEMO
-                assert(e->res_type == entry.res_type && e->res_decl == entry.res_decl
-                       && "XF_VERIFY_MEMO: InstCache mismatch against canonical instantiation table");
-#endif
-                out_ty   = entry.res_type;
-                out_decl = entry.res_decl;
-                return true;
+            bool found_canonical = false;
+            for (template_inst_entry_t* e = tmpl->insts; e != nullptr; e = e->next) {
+                if (e->key_hash == key
+                    && same_template_args(m_tu.types, std::span<const template_arg_t>(e->args, e->arg_count), args)) {
+                    assert(e->res_type == entry.res_type && e->res_decl == entry.res_decl
+                           && "XF_VERIFY_MEMO: InstCache mismatch against canonical instantiation table");
+                    found_canonical = true;
+                    break;
+                }
             }
+            assert(found_canonical && "XF_VERIFY_MEMO: InstCache entry missing from canonical chain");
+#endif
+            out_ty   = entry.res_type;
+            out_decl = entry.res_decl;
+            return true;
         }
     }
 
@@ -955,7 +1006,8 @@ bool sema_t::lookup_inst_cache(const template_decl_t*          tmpl,
 void sema_t::store_inst_cache(const template_decl_t*          tmpl,
                               std::span<const template_arg_t> args,
                               type_t*                         res_ty,
-                              decl_t*                         res_decl) {
+                              decl_t*                         res_decl,
+                              const template_inst_entry_t*    inst_ent) {
     if (tmpl == nullptr || m_inst_cache.empty())
         return;
 
@@ -964,6 +1016,7 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
     inst_cache_entry_t& entry = m_inst_cache[slot];
     entry.key                 = key;
     entry.tmpl                = tmpl;
+    entry.inst_ent            = inst_ent;
     entry.res_type            = res_ty;
     entry.res_decl            = res_decl;
 }
@@ -1191,6 +1244,13 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
     if (target == nullptr || name == sym_invalid)
         return;
 
+    if (target->kind == decl_kind_t::template_decl)
+        mark_template_name(name);
+    if (target->kind == decl_kind_t::typedef_decl || target->kind == decl_kind_t::record_decl
+        || target->kind == decl_kind_t::enum_decl) {
+        mark_type_name(name);
+    }
+
     // Bind `name` directly to `target` in current lexical scope & current namespace.
     ensure_sym_slot(name);
 
@@ -1234,6 +1294,14 @@ ns_decl_t* sema_t::lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noex
 decl_t* sema_t::lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using) const noexcept {
     if (ns == nullptr || name == sym_invalid)
         return nullptr;
+
+    if (!maybe_ns_decl_name(name)) {
+#ifdef XF_VERIFY_MEMO
+        if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr)
+            assert(sl->decl == nullptr && "XF_VERIFY_MEMO: missed ns decl in known_ns_decl_bits");
+#endif
+        return nullptr;
+    }
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->decl != nullptr)
         return sl->decl;
@@ -1289,6 +1357,16 @@ decl_t* sema_t::lookup_in_record(record_decl_t* rec, sym_id_t name) const noexce
 decl_t* sema_t::lookup_type(sym_id_t name) const noexcept {
     if (name == sym_invalid)
         return nullptr;
+
+    if (!maybe_type_name(name)) {
+#ifdef XF_VERIFY_MEMO
+        if (decl_t* td = lookup_ordinary(name); td != nullptr)
+            assert(td->kind != decl_kind_t::typedef_decl && "XF_VERIFY_MEMO: missed typedef in known_type_bits");
+        if (cpp_mode())
+            assert(lookup_tag(name) == nullptr && "XF_VERIFY_MEMO: missed tag in known_type_bits");
+#endif
+        return nullptr;
+    }
 
     if (decl_t* td = lookup_ordinary(name); td != nullptr && td->kind == decl_kind_t::typedef_decl)
         return td;
@@ -1413,6 +1491,13 @@ void sema_t::finalize_class(record_decl_t*               rec,
                             u32                          min_align) {
     clear_live_nested(rec);
     clear_live_member_tmpls(rec);
+    for (decl_t* nd : nested_decls) {
+        if (nd != nullptr && (nd->kind == decl_kind_t::typedef_decl
+                              || nd->kind == decl_kind_t::record_decl
+                              || nd->kind == decl_kind_t::enum_decl)) {
+            mark_type_name(nd->name);
+        }
+    }
     std::vector<decl_t*> methods(methods_in.begin(), methods_in.end());
 
     // Inspect declared special members.

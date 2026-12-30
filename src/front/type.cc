@@ -790,13 +790,16 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     rec->is_standard_layout        = is_std_lay;
     rec->is_aggregate              = is_agg;
 
-    // Collect all unique virtual bases in DFS left-to-right order.
-    std::vector<const record_decl_t*>        vbase_list;
-    std::unordered_set<const record_decl_t*> vbase_seen;
-    collect_vbases_dfs(rec, vbase_list, vbase_seen);
+    // Collect all unique virtual bases in DFS left-to-right order (only when virtual bases exist).
+    std::vector<const record_decl_t*> vbase_list;
+    if (has_vbases) {
+        std::unordered_set<const record_decl_t*> vbase_seen;
+        collect_vbases_dfs(rec, vbase_list, vbase_seen);
+    }
 
-    // Compute VMI RTTI diamond / repeat flags.
-    {
+    // Compute VMI RTTI diamond / repeat flags (skip hash-map allocations when no multi-base graph exists).
+    if (has_vbases || rec->base_count > 1u
+        || (rec->base_count == 1u && rec->bases[0].base != nullptr && rec->bases[0].base->base_count > 0u)) {
         std::unordered_map<const record_decl_t*, u32> nv_cnt;
         std::unordered_map<const record_decl_t*, u32> v_cnt;
         collect_all_bases_for_vmi(rec, nv_cnt, v_cnt);

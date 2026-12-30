@@ -10,8 +10,18 @@ namespace xf {
 
 class parser_t {
 public:
-    parser_t(std::span<const token_t> tokens, sema_t& sema);
-    ~parser_t();
+    parser_t(std::span<const token_t> tokens, sema_t& sema) noexcept
+        : m_toks(tokens),
+          m_sema(sema),
+          m_syms(sema.parser_syms()),
+          m_prev_active_parser(sema.active_parser()) {
+        m_sema.set_active_parser(this);
+    }
+
+    ~parser_t() noexcept {
+        if (m_sema.active_parser() == this)
+            m_sema.set_active_parser(m_prev_active_parser);
+    }
 
     void parse_translation_unit();
 
@@ -118,10 +128,14 @@ private:
         bool                      has_explicit_obj = false;
     };
 
-    void cache_extension_syms();
+    static inline constexpr token_t s_eof_tok{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0};
 
-    const token_t& cur() const noexcept;
-    const token_t& peek(std::size_t ahead = 1u) const noexcept;
+    const token_t& cur() const noexcept {
+        return m_pos < m_toks.size() ? m_toks[m_pos] : s_eof_tok;
+    }
+    const token_t& peek(std::size_t ahead = 1u) const noexcept {
+        return m_pos + ahead < m_toks.size() ? m_toks[m_pos + ahead] : s_eof_tok;
+    }
     tok_kind_t     kind() const noexcept { return cur().kind; }
     bool           at_eof() const noexcept { return cur().kind == tok_kind_t::eof; }
     bool           at_sym(sym_id_t s) const noexcept { return kind() == tok_kind_t::ident && cur().sym == s; }
@@ -131,8 +145,19 @@ private:
     }
     bool           cpp_mode() const noexcept { return m_sema.cpp_mode(); }
 
-    const token_t& advance() noexcept;
-    bool           match(tok_kind_t k) noexcept;
+    const token_t& advance() noexcept {
+        const token_t& t = cur();
+        if (m_pos < m_toks.size() && t.kind != tok_kind_t::eof)
+            ++m_pos;
+        return t;
+    }
+    bool           match(tok_kind_t k) noexcept {
+        if (kind() == k) {
+            advance();
+            return true;
+        }
+        return false;
+    }
     bool           expect(tok_kind_t k, std::string_view what);
     bool           match_template_gt() noexcept;
     bool           expect_template_gt(std::string_view what);
@@ -225,60 +250,13 @@ private:
 
     std::span<const token_t> m_toks;
     sema_t&                  m_sema;
+    const parser_syms_t&     m_syms;
     parser_t*                m_prev_active_parser = nullptr;
     std::size_t              m_pos                = 0;
     u32                      m_pending_gt         = 0; // split `>>` into two `>` in template arg lists
     lazy_method_env_t*       m_cur_lazy_env       = nullptr;
     bool                     m_stop_at_gt         = false; // stop relational parsing at `>` inside `<...>`
     static constexpr u32     max_inst_depth       = 128u;
-
-    // Cached C11/C23/C++23/GNU extension symbol IDs.
-    sym_id_t m_s_Bool            = sym_invalid;
-    sym_id_t m_s_Alignas         = sym_invalid;
-    sym_id_t m_s_Alignof         = sym_invalid;
-    sym_id_t m_s___alignof       = sym_invalid;
-    sym_id_t m_s___alignof__     = sym_invalid;
-    sym_id_t m_s_Static_assert   = sym_invalid;
-    sym_id_t m_s_Thread_local    = sym_invalid;
-    sym_id_t m_s_Noreturn        = sym_invalid;
-    sym_id_t m_s_Atomic          = sym_invalid;
-    sym_id_t m_s_Generic         = sym_invalid;
-    sym_id_t m_s_Complex         = sym_invalid;
-    sym_id_t m_s_Float32         = sym_invalid;
-    sym_id_t m_s_Float64         = sym_invalid;
-    sym_id_t m_s_Float128        = sym_invalid;
-    sym_id_t m_s_Float32x        = sym_invalid;
-    sym_id_t m_s_Float64x        = sym_invalid;
-    sym_id_t m_s_typeof          = sym_invalid;
-    sym_id_t m_s___typeof        = sym_invalid;
-    sym_id_t m_s___typeof__      = sym_invalid;
-    sym_id_t m_s___extension__   = sym_invalid;
-    sym_id_t m_s___attribute     = sym_invalid;
-    sym_id_t m_s___attribute__   = sym_invalid;
-    sym_id_t m_s___restrict      = sym_invalid;
-    sym_id_t m_s___restrict__    = sym_invalid;
-    sym_id_t m_s___inline        = sym_invalid;
-    sym_id_t m_s___inline__      = sym_invalid;
-    sym_id_t m_s___const         = sym_invalid;
-    sym_id_t m_s___const__       = sym_invalid;
-    sym_id_t m_s___volatile      = sym_invalid;
-    sym_id_t m_s___volatile__    = sym_invalid;
-    sym_id_t m_s___signed        = sym_invalid;
-    sym_id_t m_s___signed__      = sym_invalid;
-    sym_id_t m_s___asm           = sym_invalid;
-    sym_id_t m_s___asm__         = sym_invalid;
-    sym_id_t m_s___int128        = sym_invalid;
-    sym_id_t m_s___int128_t      = sym_invalid;
-    sym_id_t m_s___uint128_t     = sym_invalid;
-    sym_id_t m_s___builtin_va_list  = sym_invalid;
-    sym_id_t m_s___builtin_va_arg   = sym_invalid;
-    sym_id_t m_s___builtin_offsetof = sym_invalid;
-    sym_id_t m_s_packed          = sym_invalid;
-    sym_id_t m_s___packed__      = sym_invalid;
-    sym_id_t m_s_aligned         = sym_invalid;
-    sym_id_t m_s___aligned__     = sym_invalid;
-    sym_id_t m_s_override        = sym_invalid;
-    sym_id_t m_s_final           = sym_invalid;
 };
 
 } // namespace xf

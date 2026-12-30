@@ -2,8 +2,10 @@
 
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "xf/front/ast.hh"
+#include "xf/support/interner.hh"
 #include "xf/support/types.hh"
 
 namespace xf {
@@ -115,6 +117,11 @@ enum class builtin_type_xform_t : u8 {
 // Classify a compiler builtin identifier name (returns ::none if unrecognized).
 builtin_trait_kind_t classify_builtin_trait(std::string_view name) noexcept;
 builtin_type_xform_t classify_builtin_type_xform(std::string_view name) noexcept;
+
+// Populate sym_id_t-indexed O(1) lookup tables for builtin traits and type transforms.
+void init_builtin_sym_tables(interner_t&      interner,
+                             std::vector<u8>& out_traits,
+                             std::vector<u8>& out_xforms);
 
 // Returns true if `name` is supported by `__has_builtin(name)`.
 bool has_compiler_builtin(std::string_view name) noexcept;

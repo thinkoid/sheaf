@@ -190,10 +190,11 @@ bool same_template_args(const type_system_t& ts,
 
 // Direct-mapped caches (guarded by XF_VERIFY_MEMO).
 struct inst_cache_entry_t {
-    u64                    key      = 0;
-    const template_decl_t* tmpl     = nullptr;
-    type_t*                res_type = nullptr;
-    decl_t*                res_decl = nullptr;
+    u64                          key      = 0;
+    const template_decl_t*       tmpl     = nullptr;
+    const template_inst_entry_t* inst_ent = nullptr;
+    type_t*                      res_type = nullptr;
+    decl_t*                      res_decl = nullptr;
 };
 
 struct concept_cache_entry_t {
