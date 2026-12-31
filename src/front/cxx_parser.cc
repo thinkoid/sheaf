@@ -1226,7 +1226,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     if (pushed_outer_cls && rec->name != sym_invalid) {
         bool prev_tbs = m_sema.in_tmpl_bind_scope();
         m_sema.set_in_tmpl_bind_scope(true);
-        decl_t* icn_tag  = m_sema.make_decl(decl_kind_t::record_decl, rec->name, rec->span, rec->self_type);
+        decl_t* icn_tag  = m_sema.make_transient_decl(decl_kind_t::record_decl, rec->name, rec->span, rec->self_type);
         icn_tag->record  = rec;
         m_sema.declare_tag(icn_tag);
         m_sema.set_in_tmpl_bind_scope(prev_tbs);
@@ -2359,11 +2359,51 @@ bool parser_t::is_cxx_decl_stmt_start() {
                 m_pos = save_after;
             }
         }
-        // Distinguish functional cast expression `Foo(1);` or `int(x) + 1;` from declaration `Foo x;` or `int (C::*mp)()`.
+        // Distinguish functional cast expression `Foo(1);` or `__destroy_vector (*this)();`
+        // from declaration `Foo x;`, `int (*fp)(int);`, or `int (C::*mp)()`.
         if (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::l_paren) {
             const token_t& t2 = peek(2u);
-            if (t2.kind == tok_kind_t::star || t2.kind == tok_kind_t::amp || t2.kind == tok_kind_t::amp_amp)
+            if (t2.kind == tok_kind_t::star || t2.kind == tok_kind_t::amp || t2.kind == tok_kind_t::amp_amp) {
+                // Skip leading pointer/ref/paren/cv tokens; a valid parenthesized declarator must
+                // name a non-keyword identifier (rejecting expressions like `T (*this)()` or `T (*ptr).foo()`).
+                std::size_t k = 2u;
+                while (m_pos + k < m_toks.size()) {
+                    const token_t& tk = m_toks[m_pos + k];
+                    if (tk.kind == tok_kind_t::star || tk.kind == tok_kind_t::amp
+                        || tk.kind == tok_kind_t::amp_amp || tk.kind == tok_kind_t::l_paren) {
+                        ++k;
+                        continue;
+                    }
+                    if (tk.kind == tok_kind_t::ident
+                        && (tk.sym == sym_kw_const || tk.sym == sym_kw_volatile
+                            || tk.sym == sym_kw_restrict || tk.sym == m_syms.s___restrict
+                            || tk.sym == m_syms.s___restrict__)) {
+                        ++k;
+                        continue;
+                    }
+                    break;
+                }
+                if (m_pos + k >= m_toks.size())
+                    return false;
+                const token_t& nm = m_toks[m_pos + k];
+                if (nm.kind != tok_kind_t::ident || nm.sym < sym_kw_end)
+                    return false;
+                // Find the matching `)` for `peek(1)`; if followed by `.` or `->`, it is an expression.
+                std::size_t rp = m_pos + 1u;
+                u32         dp = 0u;
+                while (rp < m_toks.size()) {
+                    if (m_toks[rp].kind == tok_kind_t::l_paren) ++dp;
+                    else if (m_toks[rp].kind == tok_kind_t::r_paren) {
+                        if (--dp == 0u) break;
+                    }
+                    ++rp;
+                }
+                if (rp + 1u < m_toks.size()
+                    && (m_toks[rp + 1u].kind == tok_kind_t::dot || m_toks[rp + 1u].kind == tok_kind_t::arrow)) {
+                    return false;
+                }
                 return true;
+            }
             // Member-function pointer declarator: `Ret (Cls::*name)(...)` or `Ret (ns::Cls::*name)(...)`.
             for (std::size_t k = 2u; m_pos + k + 1u < m_toks.size(); ++k) {
                 tok_kind_t tk = m_toks[m_pos + k].kind;
@@ -3069,7 +3109,7 @@ expr_t* parser_t::parse_lambda_expr() {
                 sym_id_t s = m_toks[k].sym;
                 decl_t*  ld = m_sema.lookup_local_ordinary(s);
                 if (ld != nullptr && (ld->kind == decl_kind_t::var_decl || ld->kind == decl_kind_t::param_decl)
-                    && (ld->storage & sc_static) == 0 && (ld->storage & sc_extern) == 0
+                    && (ld->storage & (sc_static | sc_extern | sc_thread_local)) == 0
                     && ld->parent_ns == nullptr && ld->parent_rec == nullptr) {
                     if (already.insert(s).second) {
                         cap_spec_t cs;
@@ -3264,7 +3304,7 @@ expr_t* parser_t::parse_lambda_expr() {
                 continue;
             decl_t* ld = m_sema.lookup_local_ordinary(s);
             if (ld != nullptr && (ld->kind == decl_kind_t::var_decl || ld->kind == decl_kind_t::param_decl)
-                && (ld->storage & sc_static) == 0 && (ld->storage & sc_extern) == 0
+                && (ld->storage & (sc_static | sc_extern | sc_thread_local)) == 0
                 && ld->parent_ns == nullptr && ld->parent_rec == nullptr) {
                 if (already.insert(s).second) {
                     cap_spec_t cs;

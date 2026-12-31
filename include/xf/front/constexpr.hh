@@ -7,6 +7,8 @@
 
 namespace xf {
 
+class sema_t;
+
 struct constexpr_result_t {
     bool        ok          = false;
     bool        is_float    = false;
@@ -18,6 +20,7 @@ struct constexpr_result_t {
 
 // Evaluate a C++23 constexpr/consteval expression (functions, methods, ctors,
 // lambdas, loops, locals, references, aggregates, bitfields).
-constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner);
+constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner,
+                                  sema_t* sema = nullptr);
 
 } // namespace xf

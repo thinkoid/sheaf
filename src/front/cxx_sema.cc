@@ -593,6 +593,7 @@ ns_decl_t* sema_t::enter_namespace(sym_id_t name, bool is_inline, bool is_anonym
     }
 
     auto* ns         = m_tu.sema_arena.make<ns_decl_t>();
+    bump_persist_epoch();
     ns->name         = name;
     ns->parent       = parent;
     ns->is_inline    = is_inline;
@@ -633,6 +634,7 @@ void sema_t::add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target) {
         return;
 
     auto* mem   = m_tu.sema_arena.make<ns_member_t>();
+    bump_persist_epoch();
     mem->name   = alias;
     mem->sub_ns = target;
     mem->next   = ns->members;
@@ -647,6 +649,7 @@ void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
         return;
 
     mark_ns_decl_name(name);
+    bump_persist_epoch();
     if (d->kind == decl_kind_t::typedef_decl || d->kind == decl_kind_t::record_decl
         || d->kind == decl_kind_t::enum_decl) {
         mark_type_name(name);
@@ -695,6 +698,7 @@ void sema_t::add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t) {
         return;
 
     mark_template_name(name);
+    bump_persist_epoch();
 
     ns_hash_slot_t* sl = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
     if (sl->tmpl != nullptr) {
@@ -783,26 +787,28 @@ template_decl_t* sema_t::declare_template(template_decl_t* tmpl) {
     }
 
     decl_t* prev_ord = lookup_ordinary_current(tmpl->name);
-    decl_t* wrapper  = make_decl(decl_kind_t::template_decl, tmpl->name, tmpl->span, m_tu.types.void_ty());
+    decl_t* wrapper  = (m_in_tmpl_bind_scope && prev_ord == nullptr)
+                           ? make_transient_decl(decl_kind_t::template_decl, tmpl->name, tmpl->span, m_tu.types.void_ty())
+                           : make_decl(decl_kind_t::template_decl, tmpl->name, tmpl->span, m_tu.types.void_ty());
     wrapper->tmpl    = tmpl;
     wrapper->parent_ns  = m_current_ns;
     wrapper->parent_rec = current_class();
     if (prev_ord != nullptr && prev_ord->kind == decl_kind_t::func_decl)
         wrapper->next_overload = prev_ord;
 
-    auto* b          = m_tu.sema_arena.make<binding_t>();
+    auto* b          = alloc_binding();
     b->sym           = tmpl->name;
     b->depth         = m_depth;
     b->is_tag        = false;
     b->decl          = wrapper;
     b->prev_sym      = m_ord_head[tmpl->name];
-    b->prev_in_scope = m_scope_head[m_depth];
+    b->prev_in_scope = scope_head(m_depth);
 
     m_undo.save(m_ord_head[tmpl->name]);
-    m_undo.save(m_scope_head[m_depth]);
+    m_undo.save(scope_head(m_depth));
 
     m_ord_head[tmpl->name] = b;
-    m_scope_head[m_depth]  = b;
+    scope_head(m_depth)    = b;
 
     if (m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr
         && !m_in_tmpl_bind_scope) {
@@ -1135,6 +1141,8 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
     if (tmpl == nullptr || m_inst_cache.empty() || m_in_std_fast_verify)
         return;
 
+    bump_persist_epoch();
+
     u64                 key   = hash_template_args(tmpl, args);
     std::size_t         slot  = static_cast<std::size_t>(key) & (inst_cache_size - 1u);
     inst_cache_entry_t& entry = m_inst_cache[slot];
@@ -1371,6 +1379,7 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
 
     if (target->kind == decl_kind_t::template_decl)
         mark_template_name(name);
+    bump_persist_epoch();
     if (target->kind == decl_kind_t::typedef_decl || target->kind == decl_kind_t::record_decl
         || target->kind == decl_kind_t::enum_decl) {
         mark_type_name(name);
@@ -1379,7 +1388,7 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
     // Bind `name` directly to `target` in current lexical scope & current namespace.
     ensure_sym_slot(name);
 
-    auto* b          = m_tu.sema_arena.make<binding_t>();
+    auto* b          = alloc_binding();
     b->sym           = name;
     b->depth         = m_depth;
     b->is_tag        = (target->kind == decl_kind_t::record_decl || target->kind == decl_kind_t::enum_decl);
@@ -1393,9 +1402,9 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
         m_undo.save(m_ord_head[name]);
         m_ord_head[name] = b;
     }
-    b->prev_in_scope = m_scope_head[m_depth];
-    m_undo.save(m_scope_head[m_depth]);
-    m_scope_head[m_depth] = b;
+    b->prev_in_scope = scope_head(m_depth);
+    m_undo.save(scope_head(m_depth));
+    scope_head(m_depth) = b;
 
     if (m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr)
         add_ns_member(m_current_ns, name, target);
@@ -1637,6 +1646,7 @@ void sema_t::finalize_class(record_decl_t*               rec,
                             std::span<decl_t* const>     static_members,
                             std::span<decl_t* const>     nested_decls,
                             u32                          min_align) {
+    bump_persist_epoch();
     clear_live_nested(rec);
     clear_live_member_tmpls(rec);
     clear_live_ctors(rec);
@@ -2137,6 +2147,10 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
 
     if (m_speculating)
         return compute();
+    for (decl_t* c : candidates) {
+        if (c != nullptr && (c->cxx_flags & df_transient_tparam) != 0)
+            return compute();
+    }
 
     std::size_t             slot  = static_cast<std::size_t>(key) & (overload_cache_size - 1u);
     overload_cache_entry_t& entry = m_overload_cache[slot];
@@ -2537,6 +2551,110 @@ expr_t* sema_t::make_this_expr(span_t sp) {
     return make_expr(expr_kind_t::this_ex, sp, this_ty);
 }
 
+bool sema_t::try_odr_skip_func(decl_t* d) {
+#ifdef XF_VERIFY_MEMO
+    (void)d;
+    return false;
+#else
+    if (m_odr_probe.contains == nullptr
+        || (m_odr_probe.is_empty != nullptr && m_odr_probe.is_empty(m_odr_probe.ctx))
+        || d == nullptr || d->kind != decl_kind_t::func_decl
+        || d->fn.body != nullptr || d->is_deleted() || d->is_defaulted()
+        || d->is_virtual() || (d->cxx_flags & (df_consteval | df_odr_cached)) != 0
+        || m_in_unevaluated || m_speculating) {
+        return false;
+    }
+    if ((d->storage & sc_static) != 0 && !d->is_method())
+        return false;
+    if (d->type == nullptr || !d->type->is_func()
+        || (d->type->fn.ret != nullptr && d->type->fn.ret->non_ref()->unq->is_auto())) {
+        return false;
+    }
+
+    // Skip ODR probe on tiny leaf bodies (< 14 tokens) where parsing is faster than mangling + lookup.
+    if (d->fn.lazy_env != nullptr && d->fn.init_tok_end <= d->fn.init_tok_start
+        && d->fn.body_tok_end > d->fn.body_tok_start
+        && (d->fn.body_tok_end - d->fn.body_tok_start) < 14u) {
+        return false;
+    }
+    if (d->tmpl_info != nullptr && d->tmpl_info->primary != nullptr
+        && d->tmpl_info->primary->decl_tok_end > d->tmpl_info->primary->decl_tok_start
+        && (d->tmpl_info->primary->decl_tok_end - d->tmpl_info->primary->decl_tok_start) < 20u) {
+        return false;
+    }
+
+    u64 def_hash = hash_odr_decl_def(d, m_interner);
+    if (def_hash == 0u)
+        return false;
+
+    bool hit = false;
+    if (d->is_ctor()) {
+        std::string s1 = mangle_ctor(d, ctor_kind_t::complete, m_interner);
+        std::string s2 = mangle_ctor(d, ctor_kind_t::base, m_interner);
+        hit = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s1,
+                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags)
+           && m_odr_probe.contains(m_odr_probe.ctx, def_hash, s2,
+                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+    } else if (d->is_dtor()) {
+        std::string s1 = mangle_dtor(d, dtor_kind_t::complete, m_interner);
+        std::string s2 = mangle_dtor(d, dtor_kind_t::base, m_interner);
+        hit = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s1,
+                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags)
+           && m_odr_probe.contains(m_odr_probe.ctx, def_hash, s2,
+                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+    } else {
+        std::string_view sym;
+        if (d->mangled_name != nullptr) {
+            sym = d->mangled_name;
+        } else {
+            std::string ms  = mangle_decl(d, m_interner);
+            sym             = m_tu.sema_arena.copy_string(ms);
+            d->mangled_name = sym.data();
+        }
+        hit = m_odr_probe.contains(m_odr_probe.ctx, def_hash, sym,
+                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+    }
+
+    if (!hit)
+        return false;
+
+    d->cxx_flags |= df_odr_cached | df_is_defined;
+    if (m_odr_probe.on_skip != nullptr)
+        m_odr_probe.on_skip(m_odr_probe.ctx);
+
+    return true;
+#endif
+}
+
+void sema_t::materialize_odr_cached(decl_t* d) {
+    if (d == nullptr || d->fn.body != nullptr || (d->cxx_flags & df_odr_cached) == 0
+        || m_active_parser == nullptr) {
+        return;
+    }
+
+    odr_probe_t saved_probe = m_odr_probe;
+    m_odr_probe             = odr_probe_t{};
+    d->cxx_flags           &= ~df_odr_cached;
+
+    bool prev_unev = m_in_unevaluated;
+    m_in_unevaluated = false;
+
+    if (d->fn.lazy_env != nullptr) {
+        m_active_parser->instantiate_lazy_method(d);
+    } else if (d->tmpl_info != nullptr && d->tmpl_info->primary != nullptr
+               && d->tmpl_info->primary->kind == tmpl_kind_t::func_tmpl) {
+        m_active_parser->instantiate_func_template(
+            d->tmpl_info->primary,
+            std::span<const template_arg_t>(d->tmpl_info->args, d->tmpl_info->arg_count),
+            d->span, false, d);
+    } else if (d->parent_rec != nullptr) {
+        m_active_parser->instantiate_ool_method(d);
+    }
+
+    m_in_unevaluated = prev_unev;
+    m_odr_probe      = saved_probe;
+}
+
 void sema_t::ensure_lazy_defined(decl_t* d) {
     if (d != nullptr && d->kind == decl_kind_t::func_decl && d->is_defaulted() && !d->is_deleted()
         && d->op_kind == cxx_op_t::assign && d->parent_rec != nullptr && !m_speculating && !m_in_unevaluated) {
@@ -2563,25 +2681,8 @@ void sema_t::ensure_lazy_defined(decl_t* d) {
                                 && d->type->fn.ret->non_ref()->unq->is_auto());
         bool is_ce           = (d->cxx_flags & (df_constexpr | df_consteval)) != 0;
         if ((!m_in_unevaluated || is_ce || need_ret_deduce) && (!m_speculating || is_ce || need_ret_deduce)) {
-#ifndef XF_VERIFY_MEMO
-            // Cross-TU ODR cache fast-path: skip parsing non-constexpr, non-auto lazy body
-            // when a verified IR entry for this exact (def_hash, mangled_name, lookup, dialect) exists.
-            if (m_odr_probe.contains != nullptr && !is_ce && !need_ret_deduce
-                && !d->is_ctor() && !d->is_dtor() && !d->is_virtual()
-                && d->fn.lazy_env != nullptr && ((d->storage & sc_static) == 0 || d->is_method())) {
-                u64 def_hash = hash_odr_decl_def(d, m_interner);
-                if (def_hash != 0u) {
-                    std::string sym = mangle_decl(d, m_interner);
-                    if (m_odr_probe.contains(m_odr_probe.ctx, def_hash, sym,
-                                             m_odr_probe.lookup_digest, m_odr_probe.dialect_flags)) {
-                        d->cxx_flags |= df_odr_cached;
-                        if (m_odr_probe.on_skip != nullptr)
-                            m_odr_probe.on_skip(m_odr_probe.ctx);
-                        return;
-                    }
-                }
-            }
-#endif
+            if (try_odr_skip_func(d))
+                return;
             bool prev_unev = m_in_unevaluated;
             if (need_ret_deduce || is_ce)
                 m_in_unevaluated = false;

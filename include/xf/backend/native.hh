@@ -4,17 +4,19 @@
 #include <vector>
 
 #include "xf/ir/ir.hh"
+#include "xf/ir/odr_cache.hh"
 #include "xf/ir/opt.hh"
 #include "xf/support/types.hh"
 
 namespace xf::backend {
 
 struct native_options_t {
-    u32  opt_level  = 0u;
-    bool pic        = false;
-    bool debug_info = false;
-    u32  threads    = 0u;
-    bool emit_asm   = false;
+    u32              opt_level  = 0u;
+    bool             pic        = false;
+    bool             debug_info = false;
+    u32              threads    = 0u;
+    bool             emit_asm   = false;
+    ir::odr_cache_t* odr_cache  = nullptr;
 };
 
 struct native_result_t {

@@ -1,4 +1,5 @@
 #include "xf/front/constexpr.hh"
+#include "xf/front/sema.hh"
 
 #include <algorithm>
 #include <bit>
@@ -65,9 +66,10 @@ enum class flow_t : u8 {
 
 class ce_interp_t {
 public:
-    explicit ce_interp_t(const tu_t& tu, const interner_t& in)
+    explicit ce_interp_t(const tu_t& tu, const interner_t& in, sema_t* sema)
         : m_tu(tu),
-          m_in(in) {}
+          m_in(in),
+          m_sema(sema) {}
 
     constexpr_result_t eval_root(const expr_t* e) {
         ce_val_t v = eval_rval(e);
@@ -481,6 +483,8 @@ private:
     void invoke_ctor(const decl_t* ctor, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
         if (ctor == nullptr)
             return;
+        if (ctor->fn.body == nullptr && (ctor->cxx_flags & df_odr_cached) != 0 && m_sema != nullptr)
+            m_sema->materialize_odr_cached(const_cast<decl_t*>(ctor));
         if (m_frames.size() >= max_depth) {
             fail("constexpr call depth exceeded");
             return;
@@ -588,6 +592,8 @@ private:
     }
 
     ce_val_t invoke_func(const decl_t* fn, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
+        if (fn != nullptr && fn->fn.body == nullptr && (fn->cxx_flags & df_odr_cached) != 0 && m_sema != nullptr)
+            m_sema->materialize_odr_cached(const_cast<decl_t*>(fn));
         if (fn == nullptr || fn->fn.body == nullptr) {
             fail("cannot evaluate function without definition in constexpr context");
             return {};
@@ -1357,6 +1363,7 @@ private:
 
     const tu_t&                            m_tu;
     const interner_t&                      m_in;
+    sema_t*                                m_sema = nullptr;
     std::deque<ce_val_t>                   m_store;
     std::vector<frame_t>                   m_frames;
     std::unordered_map<const decl_t*, i32> m_globals;
@@ -1366,8 +1373,8 @@ private:
 
 } // namespace
 
-constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner) {
-    ce_interp_t interp(tu, interner);
+constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner, sema_t* sema) {
+    ce_interp_t interp(tu, interner, sema);
 
     return interp.eval_root(e);
 }

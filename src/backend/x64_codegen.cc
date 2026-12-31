@@ -660,10 +660,48 @@ private:
         ed(0u);
     }
 
+    void e_jmp_sym(sym_ref_kind_t sk, u32 sid, const std::string& ext_name = "") {
+        eb(0xe9u);
+        obj_reloc_t r;
+        r.offset   = cur_off();
+        r.kind     = reloc_kind_t::x64_plt32;
+        r.sym_kind = sk;
+        r.sym_id   = sid;
+        r.ext_name = ext_name;
+        r.addend   = -4;
+        m_out.relocs.push_back(std::move(r));
+        ed(0u);
+    }
+
     void e_call_reg(u8 r) {
         if (r >= 8u) eb(0x41u);
         eb(0xffu);
         modrm_rr(2u, r);
+    }
+
+    void e_load_tls_addr(u8 dst, u32 gid) {
+        // mov %fs:0, %dst
+        eb(0x64u);
+        rex(true, dst, 0u, 0u);
+        eb(0x8bu);
+        eb(static_cast<u8>(((dst & 7u) << 3) | 4u)); // mod=00, rm=4 (SIB)
+        eb(0x25u);                                   // disp32 absolute
+        ed(0u);
+
+        // lea sym@tpoff(%dst), %dst
+        rex(true, dst, 0u, dst);
+        eb(0x8du);
+        eb(static_cast<u8>(0x80u | ((dst & 7u) << 3) | (dst & 7u))); // mod=10 (disp32)
+        if ((dst & 7u) == 4u)
+            eb(0x24u); // SIB for rsp/r12 base
+        obj_reloc_t r;
+        r.offset   = cur_off();
+        r.kind     = reloc_kind_t::x64_tpoff32;
+        r.sym_kind = sym_ref_kind_t::global;
+        r.sym_id   = gid;
+        r.addend   = 0;
+        m_out.relocs.push_back(std::move(r));
+        ed(0u);
     }
 
     void e_load_sym_addr(u8 dst, sym_ref_kind_t sk, u32 sid, bool use_got, const std::string& ext = "") {
@@ -703,6 +741,60 @@ private:
     // Frame planning & prologue/epilogue
     // -----------------------------------------------------------------------
 
+    bool is_tail_callable(const block_t& b, std::size_t idx) const noexcept {
+        if (m_has_alloca || m_has_coerce_param || m_fn.sig.is_variadic || idx + 2u != b.insts.size())
+            return false;
+        u32           call_iid = b.insts[idx];
+        const inst_t& cur      = m_fn.insts[call_iid];
+        const inst_t& nxt      = m_fn.insts[b.insts[idx + 1u]];
+        if (cur.op != op_t::call || cur.target_id == invalid_id || nxt.op != op_t::ret)
+            return false;
+        const abi_sig_t& csig = cur.sig_id != invalid_id ? m_mod.sigs[cur.sig_id] : m_mod.funcs[cur.target_id].sig;
+        if (csig.is_variadic)
+            return false;
+
+        const abi_arg_t& mret = m_fn.sig.ret;
+        const abi_arg_t& cret = csig.ret;
+        if (mret.kind == abi_kind_t::ignore) {
+            if (cret.kind != abi_kind_t::ignore || nxt.op_count() != 0u)
+                return false;
+        } else if (mret.kind == abi_kind_t::direct) {
+            if (cret.kind != abi_kind_t::direct || mret.direct_ty != cret.direct_ty
+                || mret.direct_ty == val_ty_t::i128 || mret.zext || mret.sext || cret.zext || cret.sext
+                || nxt.op_count() != 1u || m_fn.inst_op(nxt, 0) != call_iid) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        u32 gp   = 0u;
+        u32 sse  = 0u;
+        u32 narg = 0u;
+        for (const abi_arg_t& pa : csig.params) {
+            if (pa.kind == abi_kind_t::ignore)
+                continue;
+            if (pa.kind == abi_kind_t::direct) {
+                if (pa.direct_ty == val_ty_t::i128)
+                    return false;
+                if (is_float_ty(pa.direct_ty)) {
+                    if (sse >= 8u) return false;
+                    ++sse;
+                } else {
+                    if (gp >= 6u) return false;
+                    ++gp;
+                }
+            } else if (pa.kind == abi_kind_t::indirect) {
+                if (gp >= 6u) return false;
+                ++gp;
+            } else {
+                return false;
+            }
+            ++narg;
+        }
+        return narg == cur.op_count();
+    }
+
     void plan_frame() {
         m_abi_layout = layout_x64_sig(m_fn.sig);
 
@@ -710,6 +802,83 @@ private:
             if ((m_ra.used_callee_gp_mask & (1u << r)) != 0u)
                 m_saved_gp.push_back(r);
         }
+
+        m_has_alloca       = false;
+        m_has_coerce_param = false;
+        for (const x64_param_loc_t& pl : m_abi_layout.params) {
+            if (pl.kind == x64_param_loc_t::kind_t::coerce_reg)
+                m_has_coerce_param = true;
+        }
+        for (const block_t& b : m_fn.blocks) {
+            for (u32 iid : b.insts) {
+                if (m_fn.insts[iid].op == op_t::alloca_op) {
+                    m_has_alloca = true;
+                    break;
+                }
+            }
+            if (m_has_alloca)
+                break;
+        }
+
+        bool has_call     = false;
+        bool has_phi      = false;
+        bool has_va       = false;
+        bool need_abi_tmp = false;
+        for (const block_t& b : m_fn.blocks) {
+            for (std::size_t idx = 0u; idx < b.insts.size(); ++idx) {
+                u32           iid = b.insts[idx];
+                const inst_t& ins = m_fn.insts[iid];
+                if (ins.op == op_t::phi)
+                    has_phi = true;
+                if (ins.op == op_t::va_start || ins.op == op_t::va_copy)
+                    has_va = true;
+                if (ins.op == op_t::sdiv || ins.op == op_t::udiv
+                    || ins.op == op_t::srem || ins.op == op_t::urem
+                    || ins.op == op_t::atomic_rmw || ins.op == op_t::atomic_cas) {
+                    need_abi_tmp = true;
+                }
+                if (ins.ty == val_ty_t::i128
+                    || (ins.op_count() != 0u && m_fn.insts[m_fn.inst_op(ins, 0)].ty == val_ty_t::i128)) {
+                    need_abi_tmp = true;
+                    if (ins.op == op_t::sdiv || ins.op == op_t::udiv
+                        || ins.op == op_t::srem || ins.op == op_t::urem) {
+                        has_call = true;
+                    }
+                }
+                auto call_needs_abi_tmp = [&](const inst_t& cins) -> bool {
+                    if (cins.target_id == invalid_id)
+                        return true;
+                    const abi_sig_t& csig = cins.sig_id != invalid_id
+                                                ? m_mod.sigs[cins.sig_id]
+                                                : m_mod.funcs[cins.target_id].sig;
+                    if (csig.ret.kind == abi_kind_t::coerce)
+                        return true;
+                    for (const abi_arg_t& pa : csig.params) {
+                        if (pa.kind == abi_kind_t::coerce)
+                            return true;
+                    }
+                    return false;
+                };
+                if (ins.op == op_t::call) {
+                    if (!is_tail_callable(b, idx)) {
+                        has_call = true;
+                        if (call_needs_abi_tmp(ins))
+                            need_abi_tmp = true;
+                    }
+                } else if (ins.op == op_t::invoke) {
+                    has_call = true;
+                    if (call_needs_abi_tmp(ins))
+                        need_abi_tmp = true;
+                } else if (ins.op == op_t::resume) {
+                    has_call = true;
+                } else if (ins.op == op_t::memcpy_op || ins.op == op_t::memset_op) {
+                    has_call     = true;
+                    need_abi_tmp = true;
+                }
+            }
+        }
+        if (has_phi && m_ra.spill_bytes > 0u)
+            need_abi_tmp = true;
 
         u32 neg_cur = 0u;
         auto alloc_neg = [&](u32 bytes, u32 align) -> i32 {
@@ -743,7 +912,7 @@ private:
             for (u32 iid : b.insts) {
                 const inst_t& ins = m_fn.insts[iid];
                 if (ins.op == op_t::alloca_op) {
-                    u32 sz  = std::max<u32>(1u, static_cast<u32>(ins.imm_u64));
+                    u32 sz  = std::max<u32>(1u, static_cast<u32>(ins.imm_u64()));
                     u32 aln = std::max<u32>(8u, std::min<u32>(64u, ins.align));
                     if (aln < 16u && sz >= 16u) aln = 16u;
                     m_alloca_rbp_off[iid] = alloc_neg(round_up_x64(sz, 8u), aln);
@@ -754,13 +923,17 @@ private:
         if (m_ra.spill_bytes > 0u)
             m_spill_rbp_base = alloc_neg(m_ra.spill_bytes, 16u);
 
-        m_abi_tmp_rbp_off = alloc_neg(192u, 16u);
+        if (need_abi_tmp)
+            m_abi_tmp_rbp_off = alloc_neg(192u, 16u);
 
-        // Max outgoing stack arg space.
+        // Max outgoing stack arg space (excluding tail calls).
         m_out_args_size = 0u;
         for (const block_t& b : m_fn.blocks) {
-            for (u32 iid : b.insts) {
+            for (std::size_t idx = 0u; idx < b.insts.size(); ++idx) {
+                u32           iid = b.insts[idx];
                 const inst_t& ins = m_fn.insts[iid];
+                if (ins.op == op_t::call && is_tail_callable(b, idx))
+                    continue;
                 if (ins.op == op_t::call || ins.op == op_t::invoke) {
                     const abi_sig_t& csig = ins.sig_id != invalid_id
                                                 ? m_mod.sigs[ins.sig_id]
@@ -774,65 +947,73 @@ private:
                             ++fixed_n;
                     }
                     std::vector<val_ty_t> vts;
-                    for (std::size_t k = aoff + fixed_n; k < ins.ops.size(); ++k)
-                        vts.push_back(m_fn.insts[ins.ops[k]].ty);
+                    for (std::size_t k = aoff + fixed_n; k < ins.op_count(); ++k)
+                        vts.push_back(m_fn.insts[m_fn.inst_op(ins, k)].ty);
                     x64_abi_layout_t cl = layout_x64_sig(csig, &vts);
                     m_out_args_size     = std::max(m_out_args_size, round_up_x64(cl.stk_used, 16u));
                 }
             }
         }
 
-        m_frame_below_rbp = round_up_x64(neg_cur + m_out_args_size, 16u);
+        m_is_frameless = !has_call && !m_has_alloca && !need_abi_tmp && !has_va
+                      && m_ra.spill_bytes == 0u && m_saved_gp.empty()
+                      && !m_abi_layout.has_sret && !m_fn.sig.is_variadic
+                      && !m_has_coerce_param && m_abi_layout.stk_used == 0u
+                      && m_out_args_size == 0u;
+
+        m_frame_below_rbp = m_is_frameless ? 0u : round_up_x64(neg_cur + m_out_args_size, 16u);
     }
 
     void emit_prologue() {
-        e_push(k_rbp);
-        u32 p1 = cur_off();
-        m_out.cfi.push_back(cfi_event_t{p1, cfi_op_t::def_cfa_offset, 0u, 16});
-        m_out.cfi.push_back(cfi_event_t{p1, cfi_op_t::offset_reg, x64_dwarf_reg(k_rbp), -16});
+        if (!m_is_frameless) {
+            e_push(k_rbp);
+            u32 p1 = cur_off();
+            m_out.cfi.push_back(cfi_event_t{p1, cfi_op_t::def_cfa_offset, 0u, 16});
+            m_out.cfi.push_back(cfi_event_t{p1, cfi_op_t::offset_reg, x64_dwarf_reg(k_rbp), -16});
 
-        e_mov_rr(k_rbp, k_rsp, true);
-        m_out.cfi.push_back(cfi_event_t{cur_off(), cfi_op_t::def_cfa_register, x64_dwarf_reg(k_rbp), 0});
+            e_mov_rr(k_rbp, k_rsp, true);
+            m_out.cfi.push_back(cfi_event_t{cur_off(), cfi_op_t::def_cfa_register, x64_dwarf_reg(k_rbp), 0});
 
-        if (m_frame_below_rbp > 0u)
-            e_sub_imm32(k_rsp, static_cast<i32>(m_frame_below_rbp), true);
+            if (m_frame_below_rbp > 0u)
+                e_sub_imm32(k_rsp, static_cast<i32>(m_frame_below_rbp), true);
 
-        for (std::size_t i = 0u; i < m_saved_gp.size(); ++i) {
-            e_str_gp(m_saved_gp[i], k_rbp, m_saved_gp_off[i], 8u);
-            m_out.cfi.push_back(cfi_event_t{cur_off(), cfi_op_t::offset_reg,
-                                            x64_dwarf_reg(m_saved_gp[i]),
-                                            m_saved_gp_off[i] - 16});
-        }
+            for (std::size_t i = 0u; i < m_saved_gp.size(); ++i) {
+                e_str_gp(m_saved_gp[i], k_rbp, m_saved_gp_off[i], 8u);
+                m_out.cfi.push_back(cfi_event_t{cur_off(), cfi_op_t::offset_reg,
+                                                x64_dwarf_reg(m_saved_gp[i]),
+                                                m_saved_gp_off[i] - 16});
+            }
 
-        if (m_abi_layout.has_sret)
-            e_str_gp(k_rdi, k_rbp, m_sret_save_off, 8u);
+            if (m_abi_layout.has_sret)
+                e_str_gp(k_rdi, k_rbp, m_sret_save_off, 8u);
 
-        // Save SysV AMD64 variadic reg_save_area.
-        if (m_fn.sig.is_variadic) {
-            for (u8 i = 0u; i < 6u; ++i)
-                e_str_gp(k_gp_arg_regs[i], k_rbp, m_va_rsa_base + static_cast<i32>(i) * 8, 8u);
-            // test %al, %al; je skip_xmm
-            eb(0x84u); eb(0xc0u);
-            eb(0x0fu); eb(0x84u);
-            u32 jz_off = cur_off();
-            ed(0u);
-            for (u8 i = 0u; i < 8u; ++i)
-                e_str_xmm(i, k_rbp, m_va_rsa_base + 48 + static_cast<i32>(i) * 16, 16u);
-            u32 after_xmm = cur_off();
-            patch32(jz_off, static_cast<u32>(after_xmm - (jz_off + 4u)));
-        }
+            // Save SysV AMD64 variadic reg_save_area.
+            if (m_fn.sig.is_variadic) {
+                for (u8 i = 0u; i < 6u; ++i)
+                    e_str_gp(k_gp_arg_regs[i], k_rbp, m_va_rsa_base + static_cast<i32>(i) * 8, 8u);
+                // test %al, %al; je skip_xmm
+                eb(0x84u); eb(0xc0u);
+                eb(0x0fu); eb(0x84u);
+                u32 jz_off = cur_off();
+                ed(0u);
+                for (u8 i = 0u; i < 8u; ++i)
+                    e_str_xmm(i, k_rbp, m_va_rsa_base + 48 + static_cast<i32>(i) * 16, 16u);
+                u32 after_xmm = cur_off();
+                patch32(jz_off, static_cast<u32>(after_xmm - (jz_off + 4u)));
+            }
 
-        // Spill coerced register parameters into addressable local slots.
-        for (const x64_param_loc_t& pl : m_abi_layout.params) {
-            if (pl.kind == x64_param_loc_t::kind_t::coerce_reg) {
-                i32 base = -static_cast<i32>(pl.local_slot);
-                for (u8 k = 0u; k < pl.eb_count; ++k) {
-                    u8  r   = (k == 0u) ? pl.reg0 : pl.reg1;
-                    i32 off = base + static_cast<i32>(k) * 8;
-                    if (pl.eb_fp[k])
-                        e_str_xmm(r, k_rbp, off, val_ty_bytes(pl.eb_ty[k]));
-                    else
-                        e_str_gp(r, k_rbp, off, 8u);
+            // Spill coerced register parameters into addressable local slots.
+            for (const x64_param_loc_t& pl : m_abi_layout.params) {
+                if (pl.kind == x64_param_loc_t::kind_t::coerce_reg) {
+                    i32 base = -static_cast<i32>(pl.local_slot);
+                    for (u8 k = 0u; k < pl.eb_count; ++k) {
+                        u8  r   = (k == 0u) ? pl.reg0 : pl.reg1;
+                        i32 off = base + static_cast<i32>(k) * 8;
+                        if (pl.eb_fp[k])
+                            e_str_xmm(r, k_rbp, off, val_ty_bytes(pl.eb_ty[k]));
+                        else
+                            e_str_gp(r, k_rbp, off, 8u);
+                    }
                 }
             }
         }
@@ -931,11 +1112,17 @@ private:
         }
     }
 
-    void emit_epilogue() {
+    void emit_epilogue_no_ret() {
+        if (m_is_frameless)
+            return;
         for (std::size_t i = 0u; i < m_saved_gp.size(); ++i)
             e_ldr_gp(m_saved_gp[i], k_rbp, m_saved_gp_off[i], 8u);
         e_mov_rr(k_rsp, k_rbp, true);
         e_pop(k_rbp);
+    }
+
+    void emit_epilogue() {
+        emit_epilogue_no_ret();
         e_ret();
     }
 
@@ -991,7 +1178,7 @@ private:
         }
         switch (ins.op) {
         case op_t::const_int:
-            e_mov_imm64(scratch, ins.imm_u64);
+            e_mov_imm64(scratch, ins.imm_u64());
             return scratch;
         case op_t::const_null:
         case op_t::undef:
@@ -1006,9 +1193,13 @@ private:
             return scratch;
         }
         case op_t::global_addr: {
-            const global_t& g       = m_mod.globals[ins.target_id];
-            bool            use_got = (g.linkage != linkage_t::internal);
-            e_load_sym_addr(scratch, sym_ref_kind_t::global, ins.target_id, use_got);
+            const global_t& g = m_mod.globals[ins.target_id];
+            if (g.tls != tls_model_t::none) {
+                e_load_tls_addr(scratch, ins.target_id);
+            } else {
+                bool use_got = (g.linkage != linkage_t::internal);
+                e_load_sym_addr(scratch, sym_ref_kind_t::global, ins.target_id, use_got);
+            }
             return scratch;
         }
         case op_t::func_addr: {
@@ -1035,10 +1226,10 @@ private:
         }
         if (ins.op == op_t::const_float) {
             if (is_d) {
-                e_mov_imm64(k_r11, std::bit_cast<u64>(ins.imm_f64));
+                e_mov_imm64(k_r11, std::bit_cast<u64>(ins.imm_f64()));
                 e_mov_gp_to_xmm(scratch, k_r11, true);
             } else {
-                float f = static_cast<float>(ins.imm_f64);
+                float f = static_cast<float>(ins.imm_f64());
                 e_mov_imm64(k_r11, std::bit_cast<u32>(f));
                 e_mov_gp_to_xmm(scratch, k_r11, false);
             }
@@ -1077,7 +1268,7 @@ private:
             return;
         }
         if (ins.op == op_t::const_int) {
-            e_mov_imm64(lo, ins.imm_u64);
+            e_mov_imm64(lo, ins.imm_u64());
             e_mov_imm64(hi, 0u);
             return;
         }
@@ -1119,19 +1310,35 @@ private:
     }
 
     void emit_phi_copies(u32 pred_bb, u32 target_bb) {
-        struct cp_t {
-            u32  dst_iid = invalid_id;
-            u32  src_iid = invalid_id;
-            u8   dst_reg = 255u;
-            u8   src_reg = 255u;
-            bool is_fp   = false;
-            bool is_d    = true;
+        enum class loc_kind_t : u8 { gp_reg, fp_reg, spill, wide, remat, tmp_gp, tmp_fp, tmp_mem };
+        struct pcopy_t {
+            loc_kind_t dst_kind = loc_kind_t::gp_reg;
+            u32        dst_id   = 0u;
+            loc_kind_t src_kind = loc_kind_t::gp_reg;
+            u32        src_id   = 0u;
+            u32        dst_iid  = invalid_id;
+            u32        src_iid  = invalid_id;
+            bool       is_fp    = false;
+            bool       is_d     = true;
         };
-        std::vector<cp_t> gp_reg_copies;
-        std::vector<cp_t> fp_reg_copies;
-        std::vector<cp_t> write_to_mem;
-        std::vector<cp_t> load_to_reg;
 
+        auto classify_loc = [&](const vreg_loc_t& l, bool is_fp, loc_kind_t& k, u32& id) {
+            if (l.kind == alloc_kind_t::phys_reg) {
+                k  = is_fp ? loc_kind_t::fp_reg : loc_kind_t::gp_reg;
+                id = l.reg;
+            } else if (l.kind == alloc_kind_t::spill) {
+                k  = loc_kind_t::spill;
+                id = l.stack_off;
+            } else if (l.kind == alloc_kind_t::mem_wide) {
+                k  = loc_kind_t::wide;
+                id = l.stack_off;
+            } else {
+                k  = loc_kind_t::remat;
+                id = 0u;
+            }
+        };
+
+        std::vector<pcopy_t> copies;
         for (u32 pid : m_fn.blocks[target_bb].insts) {
             const inst_t& pins = m_fn.insts[pid];
             if (pins.op != op_t::phi)
@@ -1141,7 +1348,7 @@ private:
                 continue;
 
             u32 src_id = invalid_id;
-            for (const phi_incoming_t& inc : pins.phi_in) {
+            for (const phi_incoming_t& inc : m_fn.phi_in(pins)) {
                 if (inc.block_id == pred_bb) {
                     src_id = inc.val_id;
                     break;
@@ -1150,116 +1357,132 @@ private:
             if (src_id == invalid_id)
                 continue;
 
-            const vreg_loc_t& sloc  = m_ra.locs[src_id];
-            bool              is_fp = is_float_ty(pins.ty);
-            bool              is_d  = (pins.ty == val_ty_t::f64);
-
-            if (dloc.kind == alloc_kind_t::phys_reg && sloc.kind == alloc_kind_t::phys_reg) {
-                if (dloc.reg != sloc.reg) {
-                    cp_t c{pid, src_id, dloc.reg, sloc.reg, is_fp, is_d};
-                    if (is_fp) fp_reg_copies.push_back(c);
-                    else       gp_reg_copies.push_back(c);
-                }
-            } else if (dloc.kind == alloc_kind_t::phys_reg) {
-                load_to_reg.push_back(cp_t{pid, src_id, dloc.reg, 255u, is_fp, is_d});
-            } else {
-                write_to_mem.push_back(cp_t{pid, src_id, 255u, 255u, is_fp, is_d});
-            }
-        }
-
-        // Resolve write_to_mem copies in parallel-copy order (handles chains & cycles of spill/i128 slots!).
-        struct mem_copy_t {
-            u32  dst_iid    = invalid_id;
-            u32  src_iid    = invalid_id;
-            bool src_in_tmp = false;
-            bool is_fp      = false;
-            bool is_d       = true;
-            u32  dst_off    = 0u;
-            u32  src_off    = invalid_id;
-        };
-        std::vector<mem_copy_t> mcopies;
-        mcopies.reserve(write_to_mem.size());
-        for (const cp_t& c : write_to_mem) {
-            const vreg_loc_t& dloc = m_ra.locs[c.dst_iid];
-            const vreg_loc_t& sloc = m_ra.locs[c.src_iid];
-            u32               soff = (sloc.kind == alloc_kind_t::spill || sloc.kind == alloc_kind_t::mem_wide)
-                                         ? sloc.stack_off
-                                         : invalid_id;
-            if (soff == dloc.stack_off)
+            bool    is_fp = is_float_ty(pins.ty);
+            bool    is_d  = (pins.ty == val_ty_t::f64);
+            pcopy_t c;
+            c.dst_iid = pid;
+            c.src_iid = src_id;
+            c.is_fp   = is_fp;
+            c.is_d    = is_d;
+            classify_loc(dloc, is_fp, c.dst_kind, c.dst_id);
+            classify_loc(m_ra.locs[src_id], is_fp, c.src_kind, c.src_id);
+            if (c.dst_kind == loc_kind_t::remat)
                 continue;
-            mcopies.push_back(mem_copy_t{c.dst_iid, c.src_iid, false, c.is_fp, c.is_d, dloc.stack_off, soff});
+            if (c.dst_kind == c.src_kind && c.dst_id == c.src_id)
+                continue;
+            copies.push_back(c);
         }
 
-        while (!mcopies.empty()) {
+        auto emit_one = [&](const pcopy_t& c) {
+            if (c.dst_kind == loc_kind_t::gp_reg) {
+                u8 d = static_cast<u8>(c.dst_id);
+                if (c.src_kind == loc_kind_t::gp_reg)       e_mov_rr(d, static_cast<u8>(c.src_id), true);
+                else if (c.src_kind == loc_kind_t::tmp_gp)  e_mov_rr(d, k_r10, true);
+                else if (c.src_kind == loc_kind_t::tmp_mem) e_ldr_gp(d, k_rbp, m_abi_tmp_rbp_off, 8u);
+                else if (c.src_kind == loc_kind_t::spill)   e_ldr_gp(d, k_rbp, m_spill_rbp_base + static_cast<i32>(c.src_id), 8u);
+                else {
+                    u8 r = load_gp_val(c.src_iid, d);
+                    if (r != d) e_mov_rr(d, r, true);
+                }
+            } else if (c.dst_kind == loc_kind_t::fp_reg) {
+                u8  d  = static_cast<u8>(c.dst_id);
+                u32 sz = c.is_d ? 8u : 4u;
+                if (c.src_kind == loc_kind_t::fp_reg)       e_mov_xmm_rr(d, static_cast<u8>(c.src_id), c.is_d);
+                else if (c.src_kind == loc_kind_t::tmp_fp)  e_mov_xmm_rr(d, k_xmm14, c.is_d);
+                else if (c.src_kind == loc_kind_t::tmp_mem) e_ldr_xmm(d, k_rbp, m_abi_tmp_rbp_off, sz);
+                else if (c.src_kind == loc_kind_t::spill)   e_ldr_xmm(d, k_rbp, m_spill_rbp_base + static_cast<i32>(c.src_id), sz);
+                else {
+                    u8 r = load_fp_val(c.src_iid, d);
+                    if (r != d) e_mov_xmm_rr(d, r, c.is_d);
+                }
+            } else if (c.dst_kind == loc_kind_t::spill) {
+                if (c.is_fp) {
+                    u32 sz = c.is_d ? 8u : 4u;
+                    u8  r  = k_xmm14;
+                    if (c.src_kind == loc_kind_t::fp_reg)       r = static_cast<u8>(c.src_id);
+                    else if (c.src_kind == loc_kind_t::tmp_fp)  r = k_xmm14;
+                    else if (c.src_kind == loc_kind_t::tmp_mem) e_ldr_xmm(k_xmm14, k_rbp, m_abi_tmp_rbp_off, sz);
+                    else if (c.src_kind == loc_kind_t::spill)   e_ldr_xmm(k_xmm14, k_rbp, m_spill_rbp_base + static_cast<i32>(c.src_id), sz);
+                    else                                        r = load_fp_val(c.src_iid, k_xmm14);
+                    e_str_xmm(r, k_rbp, m_spill_rbp_base + static_cast<i32>(c.dst_id), sz);
+                } else {
+                    u8 r = k_r10;
+                    if (c.src_kind == loc_kind_t::gp_reg)       r = static_cast<u8>(c.src_id);
+                    else if (c.src_kind == loc_kind_t::tmp_gp)  r = k_r10;
+                    else if (c.src_kind == loc_kind_t::tmp_mem) e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
+                    else if (c.src_kind == loc_kind_t::spill)   e_ldr_gp(k_r10, k_rbp, m_spill_rbp_base + static_cast<i32>(c.src_id), 8u);
+                    else                                        r = load_gp_val(c.src_iid, k_r10);
+                    e_str_gp(r, k_rbp, m_spill_rbp_base + static_cast<i32>(c.dst_id), 8u);
+                }
+            } else if (c.dst_kind == loc_kind_t::wide) {
+                if (m_fn.insts[c.dst_iid].ty == val_ty_t::i128) {
+                    if (c.src_kind == loc_kind_t::tmp_mem) {
+                        e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
+                        e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
+                    } else {
+                        load_i128(c.src_iid, k_r10, k_r11);
+                    }
+                    store_i128(c.dst_iid, k_r10, k_r11);
+                }
+            }
+        };
+
+        while (!copies.empty()) {
             bool progress = false;
-            for (std::size_t i = 0u; i < mcopies.size(); ++i) {
-                u32  doff = mcopies[i].dst_off;
+            for (std::size_t i = 0u; i < copies.size(); ++i) {
                 bool used = false;
-                for (std::size_t j = 0u; j < mcopies.size(); ++j) {
-                    if (j != i && !mcopies[j].src_in_tmp && mcopies[j].src_off == doff) {
+                for (std::size_t j = 0u; j < copies.size(); ++j) {
+                    if (j != i && copies[j].src_kind == copies[i].dst_kind && copies[j].src_id == copies[i].dst_id) {
                         used = true;
                         break;
                     }
                 }
                 if (!used) {
-                    const mem_copy_t& mc   = mcopies[i];
-                    const vreg_loc_t& dloc = m_ra.locs[mc.dst_iid];
-                    if (dloc.kind == alloc_kind_t::mem_wide) {
-                        if (m_fn.insts[mc.dst_iid].ty == val_ty_t::i128) {
-                            if (mc.src_in_tmp) {
-                                e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
-                                e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-                            } else {
-                                load_i128(mc.src_iid, k_r10, k_r11);
-                            }
-                            store_i128(mc.dst_iid, k_r10, k_r11);
-                        }
-                    } else if (mc.is_fp) {
-                        u32 sz = mc.is_d ? 8u : 4u;
-                        u8  r  = mc.src_in_tmp ? (e_ldr_xmm(k_xmm14, k_rbp, m_abi_tmp_rbp_off, sz), k_xmm14)
-                                               : load_fp_val(mc.src_iid, k_xmm14);
-                        e_str_xmm(r, k_rbp, m_spill_rbp_base + static_cast<i32>(dloc.stack_off), sz);
-                    } else {
-                        u8 r = mc.src_in_tmp ? (e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u), k_r10)
-                                             : load_gp_val(mc.src_iid, k_r10);
-                        e_str_gp(r, k_rbp, m_spill_rbp_base + static_cast<i32>(dloc.stack_off), 8u);
-                    }
-                    mcopies.erase(mcopies.begin() + static_cast<std::ptrdiff_t>(i));
+                    emit_one(copies[i]);
+                    copies.erase(copies.begin() + static_cast<std::ptrdiff_t>(i));
                     progress = true;
                     break;
                 }
             }
             if (!progress) {
-                const mem_copy_t& cyc  = mcopies[0];
-                const vreg_loc_t& dloc = m_ra.locs[cyc.dst_iid];
-                u32               doff = cyc.dst_off;
-                if (dloc.kind == alloc_kind_t::mem_wide) {
-                    e_ldr_gp(k_r10, k_rbp, m_spill_rbp_base + static_cast<i32>(doff), 8u);
-                    e_ldr_gp(k_r11, k_rbp, m_spill_rbp_base + static_cast<i32>(doff) + 8, 8u);
-                    e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
-                    e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
+                bool has_mem = false;
+                for (const pcopy_t& c : copies) {
+                    if (c.dst_kind == loc_kind_t::spill || c.dst_kind == loc_kind_t::wide
+                        || c.src_kind == loc_kind_t::spill || c.src_kind == loc_kind_t::wide) {
+                        has_mem = true;
+                        break;
+                    }
+                }
+                const pcopy_t cyc      = copies[0];
+                loc_kind_t    tmp_kind = loc_kind_t::tmp_mem;
+                if (!has_mem && cyc.dst_kind == loc_kind_t::gp_reg) {
+                    e_mov_rr(k_r10, static_cast<u8>(cyc.dst_id), true);
+                    tmp_kind = loc_kind_t::tmp_gp;
+                } else if (!has_mem && cyc.dst_kind == loc_kind_t::fp_reg) {
+                    e_mov_xmm_rr(k_xmm14, static_cast<u8>(cyc.dst_id), cyc.is_d);
+                    tmp_kind = loc_kind_t::tmp_fp;
                 } else {
-                    e_ldr_gp(k_r10, k_rbp, m_spill_rbp_base + static_cast<i32>(doff), 8u);
-                    e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
+                    if (cyc.dst_kind == loc_kind_t::gp_reg) {
+                        e_str_gp(static_cast<u8>(cyc.dst_id), k_rbp, m_abi_tmp_rbp_off, 8u);
+                    } else if (cyc.dst_kind == loc_kind_t::fp_reg) {
+                        e_str_xmm(static_cast<u8>(cyc.dst_id), k_rbp, m_abi_tmp_rbp_off, cyc.is_d ? 8u : 4u);
+                    } else if (cyc.dst_kind == loc_kind_t::spill) {
+                        e_ldr_gp(k_r10, k_rbp, m_spill_rbp_base + static_cast<i32>(cyc.dst_id), 8u);
+                        e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
+                    } else if (cyc.dst_kind == loc_kind_t::wide) {
+                        e_ldr_gp(k_r10, k_rbp, m_spill_rbp_base + static_cast<i32>(cyc.dst_id), 8u);
+                        e_ldr_gp(k_r11, k_rbp, m_spill_rbp_base + static_cast<i32>(cyc.dst_id) + 8, 8u);
+                        e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
+                        e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
+                    }
+                    tmp_kind = loc_kind_t::tmp_mem;
                 }
-                for (mem_copy_t& mc : mcopies) {
-                    if (!mc.src_in_tmp && mc.src_off == doff)
-                        mc.src_in_tmp = true;
+                for (pcopy_t& c : copies) {
+                    if (c.src_kind == cyc.dst_kind && c.src_id == cyc.dst_id) {
+                        c.src_kind = tmp_kind;
+                        c.src_id   = 0u;
+                    }
                 }
-            }
-        }
-
-        emit_parallel_reg_moves(gp_reg_copies, false);
-        emit_parallel_reg_moves(fp_reg_copies, true);
-
-        for (const cp_t& c : load_to_reg) {
-            const vreg_loc_t& dloc = m_ra.locs[c.dst_iid];
-            if (c.is_fp) {
-                u8 r = load_fp_val(c.src_iid, dloc.reg);
-                if (r != dloc.reg) e_mov_xmm_rr(dloc.reg, r, c.is_d);
-            } else {
-                u8 r = load_gp_val(c.src_iid, dloc.reg);
-                if (r != dloc.reg) e_mov_rr(dloc.reg, r, true);
             }
         }
     }
@@ -1277,7 +1500,7 @@ private:
             u32 lp_id  = b.insts[0];
             u32 sel_id = invalid_id;
             for (u32 iid : b.insts) {
-                if (m_fn.insts[iid].op == op_t::eh_selector && m_fn.insts[iid].ops[0] == lp_id) {
+                if (m_fn.insts[iid].op == op_t::eh_selector && m_fn.inst_op(m_fn.insts[iid], 0) == lp_id) {
                     sel_id = iid;
                     break;
                 }
@@ -1298,9 +1521,14 @@ private:
             emit_parallel_reg_moves(lmoves, false);
         }
 
-        for (u32 iid : b.insts) {
+        for (std::size_t idx = 0u; idx < b.insts.size(); ++idx) {
+            u32 iid = b.insts[idx];
             if (already_emitted.count(iid) != 0u)
                 continue;
+            if (is_tail_callable(b, idx)) {
+                emit_tail_call(iid);
+                break;
+            }
             emit_inst(bi, iid, next_bb);
         }
     }
@@ -1319,10 +1547,10 @@ private:
             bool is_d = (ins.ty == val_ty_t::f64);
             u8   d    = (loc.kind == alloc_kind_t::phys_reg) ? loc.reg : k_xmm14;
             if (is_d) {
-                e_mov_imm64(k_r11, std::bit_cast<u64>(ins.imm_f64));
+                e_mov_imm64(k_r11, std::bit_cast<u64>(ins.imm_f64()));
                 e_mov_gp_to_xmm(d, k_r11, true);
             } else {
-                float f = static_cast<float>(ins.imm_f64);
+                float f = static_cast<float>(ins.imm_f64());
                 e_mov_imm64(k_r11, std::bit_cast<u32>(f));
                 e_mov_gp_to_xmm(d, k_r11, false);
             }
@@ -1331,10 +1559,14 @@ private:
         }
         if (ins.op == op_t::global_addr) {
             if (loc.kind == alloc_kind_t::none) return;
-            const global_t& g       = m_mod.globals[ins.target_id];
-            bool            use_got = (g.linkage != linkage_t::internal);
-            u8              d       = (loc.kind == alloc_kind_t::phys_reg) ? loc.reg : k_r10;
-            e_load_sym_addr(d, sym_ref_kind_t::global, ins.target_id, use_got);
+            const global_t& g = m_mod.globals[ins.target_id];
+            u8              d = (loc.kind == alloc_kind_t::phys_reg) ? loc.reg : k_r10;
+            if (g.tls != tls_model_t::none) {
+                e_load_tls_addr(d, ins.target_id);
+            } else {
+                bool use_got = (g.linkage != linkage_t::internal);
+                e_load_sym_addr(d, sym_ref_kind_t::global, ins.target_id, use_got);
+            }
             commit_gp_dst(iid, d);
             return;
         }
@@ -1349,7 +1581,7 @@ private:
         }
 
         if (ins.ty == val_ty_t::i128
-            || (!ins.ops.empty() && m_fn.insts[ins.ops[0]].ty == val_ty_t::i128
+            || (ins.op_count() != 0u && m_fn.insts[m_fn.inst_op(ins, 0)].ty == val_ty_t::i128
                 && ins.op != op_t::store && ins.op != op_t::call && ins.op != op_t::invoke)) {
             if (emit_i128_inst(iid))
                 return;
@@ -1364,8 +1596,8 @@ private:
         case op_t::xor_op: {
             if (loc.kind == alloc_kind_t::none) break;
             bool is64 = (ins.ty == val_ty_t::i64 || ins.ty == val_ty_t::ptr);
-            u8   lhs  = load_gp_val(ins.ops[0], k_r10);
-            u8   rhs  = load_gp_val(ins.ops[1], k_r11);
+            u8   lhs  = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            u8   rhs  = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
             e_mov_rr(k_r10, lhs, is64);
             if (ins.op == op_t::mul) {
                 e_imul_rr(k_r10, rhs, is64);
@@ -1393,8 +1625,8 @@ private:
             e_str_gp(k_rax, k_rbp, m_abi_tmp_rbp_off, 8u);
             e_str_gp(k_rdx, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
 
-            u8 lhs = load_gp_val(ins.ops[0], k_r10);
-            u8 rhs = load_gp_val(ins.ops[1], k_r11);
+            u8 lhs = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            u8 rhs = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
             if (lhs != k_r10) e_mov_rr(k_r10, lhs, true);
             if (rhs != k_r11) e_mov_rr(k_r11, rhs, true);
 
@@ -1429,17 +1661,17 @@ private:
             if (loc.kind == alloc_kind_t::none) break;
             bool is64 = (ins.ty == val_ty_t::i64);
             u8   ext  = (ins.op == op_t::shl) ? 4u : (ins.op == op_t::lshr ? 5u : 7u);
-            u8   lhs  = load_gp_val(ins.ops[0], k_r10);
+            u8   lhs  = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_mov_rr(k_r10, lhs, is64);
             if (!is64 && (ins.ty == val_ty_t::i1 || ins.ty == val_ty_t::i8 || ins.ty == val_ty_t::i16)) {
                 if (ins.op == op_t::lshr)      normalize_int(k_r10, k_r10, ins.ty, false);
                 else if (ins.op == op_t::ashr) normalize_int(k_r10, k_r10, ins.ty, true);
             }
-            const inst_t& amt = m_fn.insts[ins.ops[1]];
+            const inst_t& amt = m_fn.insts[m_fn.inst_op(ins, 1)];
             if (amt.op == op_t::const_int) {
-                e_shift_imm(ext, k_r10, static_cast<u8>(amt.imm_u64 & 63u), is64);
+                e_shift_imm(ext, k_r10, static_cast<u8>(amt.imm_u64() & 63u), is64);
             } else {
-                u8 rhs = load_gp_val(ins.ops[1], k_r11);
+                u8 rhs = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
                 if (rhs != k_r11) e_mov_rr(k_r11, rhs, true);
                 e_xchg_rr(k_rcx, k_r11);
                 e_shift_cl(ext, k_r10, is64);
@@ -1455,8 +1687,8 @@ private:
         case op_t::fdiv: {
             if (loc.kind == alloc_kind_t::none) break;
             bool is_d = (ins.ty == val_ty_t::f64);
-            u8   lhs  = load_fp_val(ins.ops[0], k_xmm14);
-            u8   rhs  = load_fp_val(ins.ops[1], k_xmm15);
+            u8   lhs  = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
+            u8   rhs  = load_fp_val(m_fn.inst_op(ins, 1), k_xmm15);
             e_mov_xmm_rr(k_xmm14, lhs, is_d);
             u8 op = (ins.op == op_t::fadd) ? 0x58u
                   : (ins.op == op_t::fsub) ? 0x5cu
@@ -1469,7 +1701,7 @@ private:
         case op_t::fneg: {
             if (loc.kind == alloc_kind_t::none) break;
             bool is_d = (ins.ty == val_ty_t::f64);
-            u8   src  = load_fp_val(ins.ops[0], k_xmm14);
+            u8   src  = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
             e_mov_xmm_to_gp(k_r10, src, is_d);
             e_mov_imm64(k_r11, is_d ? 0x8000000000000000ULL : 0x80000000ULL);
             e_alu_rr(0x31u, k_r10, k_r11, is_d); // xor sign bit
@@ -1489,12 +1721,12 @@ private:
         case op_t::icmp_ugt:
         case op_t::icmp_uge: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t oty    = m_fn.insts[ins.ops[0]].ty;
+            val_ty_t oty    = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             bool     is64   = (oty == val_ty_t::i64 || oty == val_ty_t::ptr);
             bool     is_sgn = (ins.op == op_t::icmp_slt || ins.op == op_t::icmp_sle
                                || ins.op == op_t::icmp_sgt || ins.op == op_t::icmp_sge);
-            u8       lhs    = load_gp_val(ins.ops[0], k_r10);
-            u8       rhs    = load_gp_val(ins.ops[1], k_r11);
+            u8       lhs    = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            u8       rhs    = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
             if (oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16) {
                 normalize_int(k_r10, lhs, oty, is_sgn);
                 normalize_int(k_r11, rhs, oty, is_sgn);
@@ -1528,9 +1760,9 @@ private:
         case op_t::fcmp_ogt:
         case op_t::fcmp_oge: {
             if (loc.kind == alloc_kind_t::none) break;
-            bool is_d = (m_fn.insts[ins.ops[0]].ty == val_ty_t::f64);
-            u8   lhs  = load_fp_val(ins.ops[0], k_xmm14);
-            u8   rhs  = load_fp_val(ins.ops[1], k_xmm15);
+            bool is_d = (m_fn.insts[m_fn.inst_op(ins, 0)].ty == val_ty_t::f64);
+            u8   lhs  = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
+            u8   rhs  = load_fp_val(m_fn.inst_op(ins, 1), k_xmm15);
             if (ins.op == op_t::fcmp_olt) {
                 e_ucomis(rhs, lhs, is_d);
                 e_setcc(xcc_a, k_r10);
@@ -1560,7 +1792,7 @@ private:
 
         case op_t::trunc: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8 src = load_gp_val(ins.ops[0], k_r10);
+            u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             switch (ins.ty) {
             case val_ty_t::i1:  e_mov_rr(k_r10, src, false); e_and_bit0(k_r10); break;
             case val_ty_t::i8:  e_movzx_b(k_r10, src); break;
@@ -1574,8 +1806,8 @@ private:
 
         case op_t::zext: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty = m_fn.insts[ins.ops[0]].ty;
-            u8       src = load_gp_val(ins.ops[0], k_r10);
+            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
+            u8       src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             switch (sty) {
             case val_ty_t::i1:  e_mov_rr(k_r10, src, false); e_and_bit0(k_r10); break;
             case val_ty_t::i8:  e_movzx_b(k_r10, src); break;
@@ -1589,8 +1821,8 @@ private:
 
         case op_t::sext: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty = m_fn.insts[ins.ops[0]].ty;
-            u8       src = load_gp_val(ins.ops[0], k_r10);
+            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
+            u8       src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             switch (sty) {
             case val_ty_t::i1:
                 e_mov_rr(k_r10, src, true);
@@ -1608,7 +1840,7 @@ private:
 
         case op_t::fptrunc: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8 src = load_fp_val(ins.ops[0], k_xmm14);
+            u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
             e_cvtsd2ss(k_xmm14, src);
             commit_fp_dst(iid, k_xmm14, false);
             break;
@@ -1616,7 +1848,7 @@ private:
 
         case op_t::fpext: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8 src = load_fp_val(ins.ops[0], k_xmm14);
+            u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
             e_cvtss2sd(k_xmm14, src);
             commit_fp_dst(iid, k_xmm14, true);
             break;
@@ -1624,9 +1856,9 @@ private:
 
         case op_t::sitofp: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty  = m_fn.insts[ins.ops[0]].ty;
+            val_ty_t sty  = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             bool     is_d = (ins.ty == val_ty_t::f64);
-            u8       src  = load_gp_val(ins.ops[0], k_r10);
+            u8       src  = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             bool     is64 = (sty == val_ty_t::i64);
             if (!is64 && sty != val_ty_t::i32) {
                 normalize_int(k_r10, src, sty, true);
@@ -1639,9 +1871,9 @@ private:
 
         case op_t::uitofp: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty  = m_fn.insts[ins.ops[0]].ty;
+            val_ty_t sty  = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             bool     is_d = (ins.ty == val_ty_t::f64);
-            u8       src  = load_gp_val(ins.ops[0], k_r10);
+            u8       src  = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             if (sty != val_ty_t::i64) {
                 // Zero-extend to 64-bit signed int, then cvtsi2sd/ss!
                 if (sty == val_ty_t::i32) e_mov_rr(k_r10, src, false);
@@ -1676,9 +1908,9 @@ private:
 
         case op_t::fptosi: {
             if (loc.kind == alloc_kind_t::none) break;
-            bool src_d = (m_fn.insts[ins.ops[0]].ty == val_ty_t::f64);
+            bool src_d = (m_fn.insts[m_fn.inst_op(ins, 0)].ty == val_ty_t::f64);
             bool dst64 = (ins.ty == val_ty_t::i64);
-            u8   src   = load_fp_val(ins.ops[0], k_xmm14);
+            u8   src   = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
             e_cvtts2si(k_r10, src, dst64, src_d);
             commit_gp_dst(iid, k_r10);
             break;
@@ -1686,8 +1918,8 @@ private:
 
         case op_t::fptoui: {
             if (loc.kind == alloc_kind_t::none) break;
-            bool src_d = (m_fn.insts[ins.ops[0]].ty == val_ty_t::f64);
-            u8   src   = load_fp_val(ins.ops[0], k_xmm14);
+            bool src_d = (m_fn.insts[m_fn.inst_op(ins, 0)].ty == val_ty_t::f64);
+            u8   src   = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
             if (ins.ty != val_ty_t::i64) {
                 e_cvtts2si(k_r10, src, true, src_d);
             } else {
@@ -1719,9 +1951,9 @@ private:
         case op_t::ptrtoint:
         case op_t::inttoptr: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8 src = load_gp_val(ins.ops[0], k_r10);
-            if (ins.op == op_t::inttoptr && m_fn.insts[ins.ops[0]].ty != val_ty_t::i64)
-                normalize_int(k_r10, src, m_fn.insts[ins.ops[0]].ty, false);
+            u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            if (ins.op == op_t::inttoptr && m_fn.insts[m_fn.inst_op(ins, 0)].ty != val_ty_t::i64)
+                normalize_int(k_r10, src, m_fn.insts[m_fn.inst_op(ins, 0)].ty, false);
             else
                 e_mov_rr(k_r10, src, true);
             commit_gp_dst(iid, k_r10);
@@ -1730,20 +1962,20 @@ private:
 
         case op_t::bitcast: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty = m_fn.insts[ins.ops[0]].ty;
+            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             if (is_float_ty(sty) && !is_float_ty(ins.ty)) {
-                u8 src = load_fp_val(ins.ops[0], k_xmm14);
+                u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
                 e_mov_xmm_to_gp(k_r10, src, sty == val_ty_t::f64);
                 commit_gp_dst(iid, k_r10);
             } else if (!is_float_ty(sty) && is_float_ty(ins.ty)) {
-                u8 src = load_gp_val(ins.ops[0], k_r10);
+                u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
                 e_mov_gp_to_xmm(k_xmm14, src, ins.ty == val_ty_t::f64);
                 commit_fp_dst(iid, k_xmm14, ins.ty == val_ty_t::f64);
             } else if (is_float_ty(sty) && is_float_ty(ins.ty)) {
-                u8 src = load_fp_val(ins.ops[0], k_xmm14);
+                u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
                 commit_fp_dst(iid, src, ins.ty == val_ty_t::f64);
             } else {
-                u8 src = load_gp_val(ins.ops[0], k_r10);
+                u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
                 commit_gp_dst(iid, src);
             }
             break;
@@ -1753,7 +1985,7 @@ private:
         case op_t::atomic_load: {
             if (loc.kind == alloc_kind_t::none && !ins.is_volatile() && ins.op != op_t::atomic_load)
                 break;
-            u8 ptr = load_gp_val(ins.ops[0], k_r11);
+            u8 ptr = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
             if (is_float_ty(ins.ty)) {
                 bool is_d = (ins.ty == val_ty_t::f64);
                 e_ldr_xmm(k_xmm14, ptr, 0, is_d ? 8u : 4u);
@@ -1770,12 +2002,12 @@ private:
 
         case op_t::store:
         case op_t::atomic_store: {
-            val_ty_t vty = m_fn.insts[ins.ops[0]].ty;
-            u8       ptr = load_gp_val(ins.ops[1], k_r11);
+            val_ty_t vty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
+            u8       ptr = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
             if (vty == val_ty_t::i128) {
                 if (ptr != k_r11) e_mov_rr(k_r11, ptr, true);
                 e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u);
-                load_i128(ins.ops[0], k_r10, k_r11);
+                load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
                 e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
                 e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
                 e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u);
@@ -1784,11 +2016,11 @@ private:
                 e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
                 e_str_gp(k_r10, k_r11, 8, 8u);
             } else if (is_float_ty(vty)) {
-                u8 val = load_fp_val(ins.ops[0], k_xmm14);
+                u8 val = load_fp_val(m_fn.inst_op(ins, 0), k_xmm14);
                 e_str_xmm(val, ptr, 0, vty == val_ty_t::f64 ? 8u : 4u);
             } else {
                 u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
-                u8  val = load_gp_val(ins.ops[0], k_r10);
+                u8  val = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
                 if (vty == val_ty_t::i1) {
                     e_mov_rr(k_r10, val, false);
                     e_and_bit0(k_r10);
@@ -1796,19 +2028,19 @@ private:
                 }
                 e_str_gp(val, ptr, 0, sz);
             }
-            if (ins.op == op_t::atomic_store && ins.order == mem_order_t::seq_cst)
+            if (ins.op == op_t::atomic_store && ins.order() == mem_order_t::seq_cst)
                 e_mfence();
             break;
         }
 
         case op_t::gep_bytes: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8            base = load_gp_val(ins.ops[0], k_r10);
-            const inst_t& oins = m_fn.insts[ins.ops[1]];
+            u8            base = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            const inst_t& oins = m_fn.insts[m_fn.inst_op(ins, 1)];
             if (oins.op == op_t::const_int) {
-                i64 off = static_cast<i64>(oins.imm_u64);
+                i64 off = static_cast<i64>(oins.imm_u64());
                 if (oins.ty == val_ty_t::i32)
-                    off = static_cast<i32>(oins.imm_u64);
+                    off = static_cast<i32>(oins.imm_u64());
                 if (off >= -2147483648LL && off <= 2147483647LL) {
                     e_lea_mem(k_r10, base, static_cast<i32>(off));
                 } else {
@@ -1817,7 +2049,7 @@ private:
                     e_alu_rr(0x01u, k_r10, k_r11, true);
                 }
             } else {
-                u8 off = load_gp_val(ins.ops[1], k_r11);
+                u8 off = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
                 e_mov_rr(k_r10, base, true);
                 if (oins.ty == val_ty_t::i32) {
                     e_movsxd(k_r11, off);
@@ -1830,13 +2062,13 @@ private:
         }
 
         case op_t::memcpy_op: {
-            const inst_t& len_ins = m_fn.insts[ins.ops[2]];
-            if (len_ins.op == op_t::const_int && len_ins.imm_u64 <= 32u) {
-                u8 dst = load_gp_val(ins.ops[0], k_r10);
+            const inst_t& len_ins = m_fn.insts[m_fn.inst_op(ins, 2)];
+            if (len_ins.op == op_t::const_int && len_ins.imm_u64() <= 32u) {
+                u8 dst = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
                 e_str_gp(dst, k_rbp, m_abi_tmp_rbp_off, 8u);
-                u8 src = load_gp_val(ins.ops[1], k_r11);
+                u8 src = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
                 e_str_gp(src, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-                u64 n   = len_ins.imm_u64;
+                u64 n   = len_ins.imm_u64();
                 u64 off = 0u;
                 while (off + 8u <= n) {
                     e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
@@ -1853,26 +2085,26 @@ private:
                     ++off;
                 }
             } else {
-                stage_call_args_3(ins.ops[0], ins.ops[1], ins.ops[2]);
+                stage_call_args_3(m_fn.inst_op(ins, 0), m_fn.inst_op(ins, 1), m_fn.inst_op(ins, 2));
                 e_call_sym(sym_ref_kind_t::external_rt, 0u, "memcpy");
             }
             break;
         }
 
         case op_t::memset_op: {
-            const inst_t& len_ins = m_fn.insts[ins.ops[2]];
-            const inst_t& val_ins = m_fn.insts[ins.ops[1]];
-            if (len_ins.op == op_t::const_int && len_ins.imm_u64 <= 32u
-                && val_ins.op == op_t::const_int && (val_ins.imm_u64 & 0xffu) == 0u) {
-                u8 dst = load_gp_val(ins.ops[0], k_r11);
+            const inst_t& len_ins = m_fn.insts[m_fn.inst_op(ins, 2)];
+            const inst_t& val_ins = m_fn.insts[m_fn.inst_op(ins, 1)];
+            if (len_ins.op == op_t::const_int && len_ins.imm_u64() <= 32u
+                && val_ins.op == op_t::const_int && (val_ins.imm_u64() & 0xffu) == 0u) {
+                u8 dst = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
                 if (dst != k_r11) e_mov_rr(k_r11, dst, true);
                 e_mov_imm64(k_r10, 0u);
-                u64 n   = len_ins.imm_u64;
+                u64 n   = len_ins.imm_u64();
                 u64 off = 0u;
                 while (off + 8u <= n) { e_str_gp(k_r10, k_r11, static_cast<i32>(off), 8u); off += 8u; }
                 while (off < n)       { e_str_gp(k_r10, k_r11, static_cast<i32>(off), 1u); ++off; }
             } else {
-                stage_call_args_3(ins.ops[0], ins.ops[1], ins.ops[2]);
+                stage_call_args_3(m_fn.inst_op(ins, 0), m_fn.inst_op(ins, 1), m_fn.inst_op(ins, 2));
                 e_movzx_b(k_rsi, k_rsi);
                 e_call_sym(sym_ref_kind_t::external_rt, 0u, "memset");
             }
@@ -1882,22 +2114,22 @@ private:
         case op_t::atomic_rmw: {
             bool is64 = (ins.ty == val_ty_t::i64 || ins.ty == val_ty_t::ptr);
             u32  sz   = std::max<u32>(1u, val_ty_bytes(ins.ty));
-            u8   ptr  = load_gp_val(ins.ops[0], k_r11);
+            u8   ptr  = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
             e_str_gp(ptr, k_rbp, m_abi_tmp_rbp_off, 8u);
-            u8   arg  = load_gp_val(ins.ops[1], k_r10);
+            u8   arg  = load_gp_val(m_fn.inst_op(ins, 1), k_r10);
             e_str_gp(arg, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
             e_str_gp(k_rax, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
 
             e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u);
-            if (ins.rmw == rmw_op_t::xchg) {
+            if (ins.rmw() == rmw_op_t::xchg) {
                 e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
                 if (sz == 2u) eb(0x66u);
                 rex(is64, k_r10, 0u, k_r11, sz == 1u);
                 eb(sz == 1u ? 0x86u : 0x87u); // xchg [r11], r10 (implicitly locked)
                 modrm_mem(k_r10, k_r11, 0);
-            } else if (ins.rmw == rmw_op_t::add || ins.rmw == rmw_op_t::sub) {
+            } else if (ins.rmw() == rmw_op_t::add || ins.rmw() == rmw_op_t::sub) {
                 e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-                if (ins.rmw == rmw_op_t::sub) {
+                if (ins.rmw() == rmw_op_t::sub) {
                     rex(is64, 0u, 0u, k_r10);
                     eb(0xf7u);
                     modrm_rr(3u, k_r10); // neg r10
@@ -1915,7 +2147,7 @@ private:
                 e_mov_rr(k_r10, k_rax, true);
                 e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 24, 8u); // save old
                 e_ldr_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-                u8 opc = (ins.rmw == rmw_op_t::and_op) ? 0x21u : (ins.rmw == rmw_op_t::or_op ? 0x09u : 0x31u);
+                u8 opc = (ins.rmw() == rmw_op_t::and_op) ? 0x21u : (ins.rmw() == rmw_op_t::or_op ? 0x09u : 0x31u);
                 e_alu_rr(opc, k_r10, k_rax, is64);
                 eb(0xf0u); // lock cmpxchg [r11], r10
                 if (sz == 2u) eb(0x66u);
@@ -1934,15 +2166,15 @@ private:
         }
 
         case op_t::atomic_cas: {
-            val_ty_t ety  = m_fn.insts[ins.ops[1]].ty;
+            val_ty_t ety  = m_fn.insts[m_fn.inst_op(ins, 1)].ty;
             bool     is64 = (ety == val_ty_t::i64 || ety == val_ty_t::ptr);
             u32      sz   = std::max<u32>(1u, val_ty_bytes(ety));
             e_str_gp(k_rax, k_rbp, m_abi_tmp_rbp_off + 24, 8u);
-            u8 ptr = load_gp_val(ins.ops[0], k_r10);
+            u8 ptr = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_str_gp(ptr, k_rbp, m_abi_tmp_rbp_off, 8u);
-            u8 expv = load_gp_val(ins.ops[1], k_r10);
+            u8 expv = load_gp_val(m_fn.inst_op(ins, 1), k_r10);
             e_str_gp(expv, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-            u8 desv = load_gp_val(ins.ops[2], k_r10);
+            u8 desv = load_gp_val(m_fn.inst_op(ins, 2), k_r10);
             e_str_gp(desv, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
 
             e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u);
@@ -1974,7 +2206,7 @@ private:
         case op_t::va_start: {
             // SysV AMD64 struct __va_list_tag (24 bytes):
             //   0: i32 gp_offset, 4: i32 fp_offset, 8: ptr overflow_arg_area, 16: ptr reg_save_area
-            u8 ap = load_gp_val(ins.ops[0], k_r11);
+            u8 ap = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
             if (ap != k_r11) e_mov_rr(k_r11, ap, true);
             e_mov_imm64(k_r10, std::min<u32>(6u, m_abi_layout.gp_used) * 8u);
             e_str_gp(k_r10, k_r11, 0, 4u);
@@ -1988,9 +2220,9 @@ private:
         }
 
         case op_t::va_copy: {
-            u8 dst = load_gp_val(ins.ops[0], k_r10);
+            u8 dst = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_str_gp(dst, k_rbp, m_abi_tmp_rbp_off, 8u);
-            u8 src = load_gp_val(ins.ops[1], k_r11);
+            u8 src = load_gp_val(m_fn.inst_op(ins, 1), k_r11);
             e_str_gp(src, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
             for (i32 off = 0; off < 24; off += 8) {
                 e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
@@ -2006,33 +2238,33 @@ private:
 
         case op_t::select: {
             if (loc.kind == alloc_kind_t::none) break;
-            u8 cond = load_gp_val(ins.ops[0], k_r10);
+            u8 cond = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_test_bit0(cond);
             eb(0x0fu); eb(0x84u); // jz false_lbl
             u32 jz_off = cur_off();
             ed(0u);
             if (is_float_ty(ins.ty)) {
                 bool is_d = (ins.ty == val_ty_t::f64);
-                u8   tv   = load_fp_val(ins.ops[1], k_xmm14);
+                u8   tv   = load_fp_val(m_fn.inst_op(ins, 1), k_xmm14);
                 if (tv != k_xmm14) e_mov_xmm_rr(k_xmm14, tv, is_d);
                 eb(0xe9u);
                 u32 jmp_off = cur_off();
                 ed(0u);
                 u32 f_off = cur_off();
-                u8  fv    = load_fp_val(ins.ops[2], k_xmm14);
+                u8  fv    = load_fp_val(m_fn.inst_op(ins, 2), k_xmm14);
                 if (fv != k_xmm14) e_mov_xmm_rr(k_xmm14, fv, is_d);
                 u32 e_off = cur_off();
                 patch32(jz_off, static_cast<u32>(f_off - (jz_off + 4u)));
                 patch32(jmp_off, static_cast<u32>(e_off - (jmp_off + 4u)));
                 commit_fp_dst(iid, k_xmm14, is_d);
             } else {
-                u8 tv = load_gp_val(ins.ops[1], k_r10);
+                u8 tv = load_gp_val(m_fn.inst_op(ins, 1), k_r10);
                 if (tv != k_r10) e_mov_rr(k_r10, tv, true);
                 eb(0xe9u);
                 u32 jmp_off = cur_off();
                 ed(0u);
                 u32 f_off = cur_off();
-                u8  fv    = load_gp_val(ins.ops[2], k_r10);
+                u8  fv    = load_gp_val(m_fn.inst_op(ins, 2), k_r10);
                 if (fv != k_r10) e_mov_rr(k_r10, fv, true);
                 u32 e_off = cur_off();
                 patch32(jz_off, static_cast<u32>(f_off - (jz_off + 4u)));
@@ -2048,47 +2280,47 @@ private:
             break;
 
         case op_t::resume: {
-            u8 exn = load_gp_val(ins.ops[0], k_rdi);
+            u8 exn = load_gp_val(m_fn.inst_op(ins, 0), k_rdi);
             if (exn != k_rdi) e_mov_rr(k_rdi, exn, true);
             e_call_sym(sym_ref_kind_t::external_rt, 0u, "_Unwind_Resume");
             break;
         }
 
         case op_t::br:
-            emit_phi_copies(bi, ins.bb_true);
-            if (ins.bb_true != next_bb)
-                e_jmp_block(ins.bb_true);
+            emit_phi_copies(bi, ins.bb_true());
+            if (ins.bb_true() != next_bb)
+                e_jmp_block(ins.bb_true());
             break;
 
         case op_t::cond_br: {
-            u8 cond = load_gp_val(ins.ops[0], k_r10);
+            u8 cond = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_test_bit0(cond);
-            if (ins.bb_false == next_bb) {
-                e_jcc_block(xcc_ne, ins.bb_true);
-            } else if (ins.bb_true == next_bb) {
-                e_jcc_block(xcc_e, ins.bb_false);
+            if (ins.bb_false() == next_bb) {
+                e_jcc_block(xcc_ne, ins.bb_true());
+            } else if (ins.bb_true() == next_bb) {
+                e_jcc_block(xcc_e, ins.bb_false());
             } else {
-                e_jcc_block(xcc_ne, ins.bb_true);
-                e_jmp_block(ins.bb_false);
+                e_jcc_block(xcc_ne, ins.bb_true());
+                e_jmp_block(ins.bb_false());
             }
             break;
         }
 
         case op_t::switch_op: {
-            val_ty_t vty  = m_fn.insts[ins.ops[0]].ty;
+            val_ty_t vty  = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             bool     is64 = (vty == val_ty_t::i64);
-            u8       val  = load_gp_val(ins.ops[0], k_r10);
+            u8       val  = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             if (!is64 && vty != val_ty_t::i32) {
                 normalize_int(k_r10, val, vty, true);
                 val = k_r10;
             }
-            for (const switch_case_t& sc : ins.cases) {
+            for (const switch_case_t& sc : m_fn.switch_cases(ins)) {
                 e_mov_imm64(k_r11, static_cast<u64>(sc.value));
                 e_alu_rr(0x39u, val, k_r11, is64);
                 e_jcc_block(xcc_e, sc.block_id);
             }
-            if (ins.bb_true != next_bb)
-                e_jmp_block(ins.bb_true);
+            if (ins.bb_true() != next_bb)
+                e_jmp_block(ins.bb_true());
             break;
         }
 
@@ -2109,7 +2341,7 @@ private:
         const inst_t& ins = m_fn.insts[iid];
         switch (ins.op) {
         case op_t::load: {
-            u8 ptr = load_gp_val(ins.ops[0], k_r11);
+            u8 ptr = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
             if (ptr != k_r11) e_mov_rr(k_r11, ptr, true);
             e_ldr_gp(k_r10, k_r11, 0, 8u);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
@@ -2119,8 +2351,8 @@ private:
             return true;
         }
         case op_t::zext: {
-            u8       src = load_gp_val(ins.ops[0], k_r10);
-            val_ty_t sty = m_fn.insts[ins.ops[0]].ty;
+            u8       src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             if (sty == val_ty_t::i32)      e_mov_rr(k_r10, src, false);
             else if (sty == val_ty_t::i64) e_mov_rr(k_r10, src, true);
             else                           normalize_int(k_r10, src, sty, false);
@@ -2129,8 +2361,8 @@ private:
             return true;
         }
         case op_t::sext: {
-            u8       src = load_gp_val(ins.ops[0], k_r10);
-            val_ty_t sty = m_fn.insts[ins.ops[0]].ty;
+            u8       src = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
+            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
             if (sty == val_ty_t::i1) {
                 e_mov_rr(k_r10, src, true);
                 e_shift_imm(4u, k_r10, 63u, true);
@@ -2145,7 +2377,7 @@ private:
             return true;
         }
         case op_t::trunc: {
-            load_i128(ins.ops[0], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
             switch (ins.ty) {
             case val_ty_t::i1:  e_and_bit0(k_r10); break;
             case val_ty_t::i8:  e_movzx_b(k_r10, k_r10); break;
@@ -2161,10 +2393,10 @@ private:
         case op_t::and_op:
         case op_t::or_op:
         case op_t::xor_op: {
-            load_i128(ins.ops[0], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-            load_i128(ins.ops[1], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 1), k_r10, k_r11);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
             e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u); // a_lo
             if (ins.op == op_t::add) {
@@ -2196,10 +2428,10 @@ private:
         case op_t::mul: {
             e_str_gp(k_rax, k_rbp, m_abi_tmp_rbp_off + 32, 8u);
             e_str_gp(k_rdx, k_rbp, m_abi_tmp_rbp_off + 40, 8u);
-            load_i128(ins.ops[0], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);      // a_lo
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);  // a_hi
-            load_i128(ins.ops[1], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 1), k_r10, k_r11);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off + 16, 8u); // b_lo
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 24, 8u); // b_hi
 
@@ -2227,8 +2459,8 @@ private:
         case op_t::udiv:
         case op_t::srem:
         case op_t::urem: {
-            load_i128(ins.ops[0], k_rdi, k_rsi);
-            load_i128(ins.ops[1], k_rdx, k_rcx);
+            load_i128(m_fn.inst_op(ins, 0), k_rdi, k_rsi);
+            load_i128(m_fn.inst_op(ins, 1), k_rdx, k_rcx);
             const char* fn_name = (ins.op == op_t::sdiv) ? "__divti3"
                                 : (ins.op == op_t::udiv) ? "__udivti3"
                                 : (ins.op == op_t::srem) ? "__modti3" : "__umodti3";
@@ -2238,10 +2470,10 @@ private:
         }
         case op_t::icmp_eq:
         case op_t::icmp_ne: {
-            load_i128(ins.ops[0], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-            load_i128(ins.ops[1], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 1), k_r10, k_r11);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
             e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u);
             e_alu_rr(0x31u, k_r10, k_r11, true); // lo ^ lo
@@ -2269,10 +2501,10 @@ private:
                            || ins.op == op_t::icmp_sle || ins.op == op_t::icmp_ule);
             bool inv    = (ins.op == op_t::icmp_sge || ins.op == op_t::icmp_uge
                            || ins.op == op_t::icmp_sle || ins.op == op_t::icmp_ule);
-            load_i128(ins.ops[swap ? 1u : 0u], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, swap ? 1u : 0u), k_r10, k_r11);
             e_str_gp(k_r10, k_rbp, m_abi_tmp_rbp_off, 8u);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 8, 8u);
-            load_i128(ins.ops[swap ? 0u : 1u], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, swap ? 0u : 1u), k_r10, k_r11);
             e_str_gp(k_r11, k_rbp, m_abi_tmp_rbp_off + 16, 8u);
             e_ldr_gp(k_r11, k_rbp, m_abi_tmp_rbp_off, 8u); // lhs_lo
             e_alu_rr(0x39u, k_r11, k_r10, true);           // cmp lhs_lo, rhs_lo (sets CF)
@@ -2289,14 +2521,14 @@ private:
         case op_t::lshr:
         case op_t::ashr: {
             e_str_gp(k_rcx, k_rbp, m_abi_tmp_rbp_off + 32, 8u);
-            load_i128(ins.ops[1], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 1), k_r10, k_r11);
             e_mov_rr(k_rcx, k_r10, true);
             // cl &= 127
             rex(false, 0u, 0u, k_rcx);
             eb(0x83u);
             modrm_rr(4u, k_rcx);
             eb(127u);
-            load_i128(ins.ops[0], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 0), k_r10, k_r11);
             // test cl, 64 -> jnz ge64
             eb(0xf6u); modrm_rr(0u, k_rcx); eb(64u);
             eb(0x0fu); eb(0x85u);
@@ -2337,17 +2569,17 @@ private:
             return true;
         }
         case op_t::select: {
-            u8 cond = load_gp_val(ins.ops[0], k_r10);
+            u8 cond = load_gp_val(m_fn.inst_op(ins, 0), k_r10);
             e_test_bit0(cond);
             eb(0x0fu); eb(0x84u);
             u32 jz_off = cur_off();
             ed(0u);
-            load_i128(ins.ops[1], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 1), k_r10, k_r11);
             eb(0xe9u);
             u32 jmp_off = cur_off();
             ed(0u);
             u32 f_off = cur_off();
-            load_i128(ins.ops[2], k_r10, k_r11);
+            load_i128(m_fn.inst_op(ins, 2), k_r10, k_r11);
             u32 e_off = cur_off();
             patch32(jz_off, static_cast<u32>(f_off - (jz_off + 4u)));
             patch32(jmp_off, static_cast<u32>(e_off - (jmp_off + 4u)));
@@ -2381,11 +2613,11 @@ private:
         std::size_t arg_off   = 0u;
         u32         callee_id = invalid_id;
         if (ins.target_id == invalid_id)
-            callee_id = ins.ops[arg_off++];
+            callee_id = m_fn.inst_op(ins, arg_off++);
 
         u32 ret_dst_id = invalid_id;
         if (csig.ret.kind == abi_kind_t::sret || csig.ret.kind == abi_kind_t::coerce)
-            ret_dst_id = ins.ops[arg_off++];
+            ret_dst_id = m_fn.inst_op(ins, arg_off++);
 
         std::vector<u32>       arg_val_ids;
         std::vector<abi_arg_t> arg_abis;
@@ -2396,12 +2628,12 @@ private:
         for (const abi_arg_t& pa : csig.params) {
             if (pa.kind == abi_kind_t::ignore)
                 continue;
-            arg_val_ids.push_back(ins.ops[arg_off++]);
+            arg_val_ids.push_back(m_fn.inst_op(ins, arg_off++));
             arg_abis.push_back(pa);
         }
         std::vector<val_ty_t> vararg_tys;
-        while (arg_off < ins.ops.size()) {
-            u32      vid = ins.ops[arg_off++];
+        while (arg_off < ins.op_count()) {
+            u32      vid = m_fn.inst_op(ins, arg_off++);
             val_ty_t vt  = m_fn.insts[vid].ty;
             vararg_tys.push_back(vt);
             arg_val_ids.push_back(vid);
@@ -2577,12 +2809,13 @@ private:
             eh_call_site_t cs;
             cs.start_off = call_start;
             cs.length    = call_end - call_start;
-            cs.lpad_off  = ins.bb_false;
-            const block_t& lp_blk = m_fn.blocks[ins.bb_false];
+            cs.lpad_off  = ins.bb_false();
+            const block_t& lp_blk = m_fn.blocks[ins.bb_false()];
             if (!lp_blk.insts.empty() && m_fn.insts[lp_blk.insts[0]].op == op_t::landingpad) {
                 const inst_t& lp = m_fn.insts[lp_blk.insts[0]];
-                cs.has_cleanup   = lp.lp_cleanup;
-                cs.catch_globals = lp.catch_globals;
+                cs.has_cleanup   = lp.lp_cleanup();
+                auto lp_cg = m_fn.catch_globals(lp);
+                cs.catch_globals.assign(lp_cg.begin(), lp_cg.end());
             }
             m_out.call_sites.push_back(std::move(cs));
         }
@@ -2622,10 +2855,81 @@ private:
         }
 
         if (is_inv) {
-            emit_phi_copies(bi, ins.bb_true);
-            if (ins.bb_true != next_bb)
-                e_jmp_block(ins.bb_true);
+            emit_phi_copies(bi, ins.bb_true());
+            if (ins.bb_true() != next_bb)
+                e_jmp_block(ins.bb_true());
         }
+    }
+
+    void emit_tail_call(u32 iid) {
+        const inst_t&    ins  = m_fn.insts[iid];
+        const abi_sig_t& csig = ins.sig_id != invalid_id ? m_mod.sigs[ins.sig_id] : m_mod.funcs[ins.target_id].sig;
+        x64_abi_layout_t cl   = layout_x64_sig(csig);
+
+        std::vector<abi_arg_t> arg_abis;
+        arg_abis.reserve(cl.params.size());
+        for (const abi_arg_t& pa : csig.params) {
+            if (pa.kind != abi_kind_t::ignore)
+                arg_abis.push_back(pa);
+        }
+
+        struct mv_t {
+            u8   dst_reg = 0u;
+            u8   src_reg = 0u;
+            bool is_d    = true;
+        };
+        std::vector<mv_t>        gp_assigns;
+        std::vector<mv_t>        fp_assigns;
+        std::vector<std::size_t> def_gp;
+        std::vector<std::size_t> def_fp;
+
+        for (std::size_t i = 0u; i < cl.params.size(); ++i) {
+            const x64_param_loc_t& pl  = cl.params[i];
+            u32                    vid = m_fn.inst_op(ins, i);
+            const vreg_loc_t&      vl  = m_ra.locs[vid];
+            if (pl.kind == x64_param_loc_t::kind_t::gp_reg) {
+                if (vl.kind == alloc_kind_t::phys_reg)
+                    gp_assigns.push_back(mv_t{pl.reg0, vl.reg, true});
+                else
+                    def_gp.push_back(i);
+            } else if (pl.kind == x64_param_loc_t::kind_t::fp_reg) {
+                bool is_d = (pl.elem_ty == val_ty_t::f64);
+                if (vl.kind == alloc_kind_t::phys_reg)
+                    fp_assigns.push_back(mv_t{pl.reg0, vl.reg, is_d});
+                else
+                    def_fp.push_back(i);
+            }
+        }
+
+        emit_parallel_reg_moves(gp_assigns, false);
+        emit_parallel_reg_moves(fp_assigns, true);
+
+        for (std::size_t i = 0u; i < cl.params.size(); ++i) {
+            const x64_param_loc_t& pl  = cl.params[i];
+            const abi_arg_t&       abi = arg_abis[i];
+            if (pl.kind == x64_param_loc_t::kind_t::gp_reg
+                && m_ra.locs[m_fn.inst_op(ins, i)].kind == alloc_kind_t::phys_reg) {
+                if (abi.zext)      normalize_int(pl.reg0, pl.reg0, pl.elem_ty, false);
+                else if (abi.sext) normalize_int(pl.reg0, pl.reg0, pl.elem_ty, true);
+            }
+        }
+        for (std::size_t i : def_gp) {
+            const x64_param_loc_t& pl  = cl.params[i];
+            const abi_arg_t&       abi = arg_abis[i];
+            u8                     r   = load_gp_val(m_fn.inst_op(ins, i), pl.reg0);
+            if (r != pl.reg0) e_mov_rr(pl.reg0, r, true);
+            if (abi.zext)      normalize_int(pl.reg0, pl.reg0, pl.elem_ty, false);
+            else if (abi.sext) normalize_int(pl.reg0, pl.reg0, pl.elem_ty, true);
+        }
+        for (std::size_t i : def_fp) {
+            const x64_param_loc_t& pl   = cl.params[i];
+            bool                   is_d = (pl.elem_ty == val_ty_t::f64);
+            u8                     r    = load_fp_val(m_fn.inst_op(ins, i), pl.reg0);
+            if (r != pl.reg0) e_mov_xmm_rr(pl.reg0, r, is_d);
+        }
+
+        emit_epilogue_no_ret();
+        e_jmp_sym(sym_ref_kind_t::func, ins.target_id);
     }
 
     void emit_ret(const inst_t& ins) {
@@ -2633,20 +2937,20 @@ private:
         if (ret.kind == abi_kind_t::sret) {
             // SysV AMD64 §3.2.3: return the hidden sret pointer in %rax.
             e_ldr_gp(k_rax, k_rbp, m_sret_save_off, 8u);
-        } else if (ret.kind == abi_kind_t::direct && !ins.ops.empty()) {
+        } else if (ret.kind == abi_kind_t::direct && ins.op_count() != 0u) {
             if (ret.direct_ty == val_ty_t::i128) {
-                load_i128(ins.ops[0], k_rax, k_rdx);
+                load_i128(m_fn.inst_op(ins, 0), k_rax, k_rdx);
             } else if (is_float_ty(ret.direct_ty)) {
-                u8 r = load_fp_val(ins.ops[0], 0u);
+                u8 r = load_fp_val(m_fn.inst_op(ins, 0), 0u);
                 if (r != 0u) e_mov_xmm_rr(0u, r, ret.direct_ty == val_ty_t::f64);
             } else {
-                u8 r = load_gp_val(ins.ops[0], k_rax);
+                u8 r = load_gp_val(m_fn.inst_op(ins, 0), k_rax);
                 if (r != k_rax) e_mov_rr(k_rax, r, true);
                 if (ret.zext)      normalize_int(k_rax, k_rax, ret.direct_ty, false);
                 else if (ret.sext) normalize_int(k_rax, k_rax, ret.direct_ty, true);
             }
-        } else if (ret.kind == abi_kind_t::coerce && !ins.ops.empty()) {
-            u8 src = load_gp_val(ins.ops[0], k_r11);
+        } else if (ret.kind == abi_kind_t::coerce && ins.op_count() != 0u) {
+            u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_r11);
             if (src != k_r11) e_mov_rr(k_r11, src, true);
             u32 gp_i = 0u;
             u32 fp_i = 0u;
@@ -2723,6 +3027,9 @@ private:
     i32                         m_abi_tmp_rbp_off = 0;
     u32                         m_out_args_size   = 0u;
     u32                         m_frame_below_rbp = 0u;
+    bool                        m_has_alloca       = false;
+    bool                        m_has_coerce_param = false;
+    bool                        m_is_frameless     = false;
 
     std::vector<u32>            m_block_offsets;
     std::vector<branch_fixup_t> m_fixups;

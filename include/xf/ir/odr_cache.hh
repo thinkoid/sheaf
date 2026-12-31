@@ -26,29 +26,7 @@ struct odr_key_hash_t {
     std::size_t operator()(const odr_key_t& k) const noexcept;
 };
 
-// Heap-allocated, thread-independent instruction & function snapshots (never touching thread-local slab_pool_t).
-struct odr_inst_t {
-    u32                         id         = invalid_id;
-    op_t                        op         = op_t::unreachable;
-    val_ty_t                    ty         = val_ty_t::void_ty;
-    u16                         flags      = 0u;
-    u32                         align      = 0u;
-    u32                         block_id   = invalid_id;
-    mem_order_t                 order      = mem_order_t::seq_cst;
-    rmw_op_t                    rmw        = rmw_op_t::add;
-    std::vector<u32>            ops;
-    u64                         imm_u64    = 0u;
-    double                      imm_f64    = 0.0;
-    u32                         target_id  = invalid_id;
-    u32                         bb_true    = invalid_id;
-    u32                         bb_false   = invalid_id;
-    u32                         sig_id     = invalid_id;
-    std::vector<phi_incoming_t> phi_in;
-    std::vector<switch_case_t>  cases;
-    std::vector<u32>            catch_globals;
-    bool                        lp_cleanup = false;
-};
-
+// Heap-allocated, thread-independent function snapshots (inst_t is trivially copyable and slab-free).
 struct odr_abi_arg_t {
     abi_kind_t            kind      = abi_kind_t::ignore;
     val_ty_t              direct_ty = val_ty_t::void_ty;
@@ -67,17 +45,47 @@ struct odr_abi_sig_t {
 };
 
 struct odr_func_t {
-    std::string             name;
-    linkage_t               linkage        = linkage_t::external;
-    visibility_t            visibility     = visibility_t::default_vis;
-    std::string             comdat;
-    std::string             section;
-    bool                    is_declaration = false;
-    bool                    dso_local      = true;
-    u32                     personality_fn = invalid_id;
-    odr_abi_sig_t           sig;
-    std::vector<block_t>    blocks;
-    std::vector<odr_inst_t> insts;
+    std::string                 name;
+    linkage_t                   linkage        = linkage_t::external;
+    visibility_t                visibility     = visibility_t::default_vis;
+    std::string                 comdat;
+    std::string                 section;
+    bool                        is_declaration = false;
+    bool                        dso_local      = true;
+    u32                         personality_fn = invalid_id;
+    odr_abi_sig_t               sig;
+    std::vector<block_t>        blocks;
+    std::vector<inst_t>         insts;
+    std::vector<u32>            op_pool;
+    std::vector<phi_incoming_t> phi_pool;
+    std::vector<switch_case_t>  switch_pool;
+    std::vector<u32>            catch_pool;
+
+    std::span<const u32> inst_ops(const inst_t& ins) const noexcept {
+        if (!ins.has_pooled_ops())
+            return std::span<const u32>(ins.inline_ops, ins.inline_len);
+        return std::span<const u32>(op_pool.data() + ins.inline_ops[0], ins.inline_ops[1]);
+    }
+    std::span<const phi_incoming_t> phi_in(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const phi_incoming_t>(phi_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+    std::span<const switch_case_t> switch_cases(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const switch_case_t>(switch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+    std::span<const u32> catch_globals(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const u32>(catch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+    std::span<u32> catch_globals(inst_t& ins) noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<u32>(catch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
 };
 
 struct odr_func_ref_t {
@@ -114,10 +122,72 @@ struct odr_stats_t {
     u64 ir_hits     = 0u;
     u64 ir_misses   = 0u;
     u64 published   = 0u;
+    u64 cg_entries  = 0u;
+    u64 cg_hits     = 0u;
+    u64 cg_misses   = 0u;
+};
+
+struct odr_compiled_key_t {
+    std::string canonical_sym;
+    u64         ir_hash_lo    = 0u;
+    u64         ir_hash_hi    = 0u;
+    u32         codegen_flags = 0u; // (arch << 0) | (opt_level << 8) | (pic << 16) | (emit_asm << 17)
+
+    bool operator==(const odr_compiled_key_t& o) const noexcept = default;
+};
+
+struct odr_compiled_key_hash_t {
+    std::size_t operator()(const odr_compiled_key_t& k) const noexcept;
+};
+
+struct odr_compiled_reloc_t {
+    u64         offset   = 0u;
+    u8          kind     = 0u;
+    u8          sym_kind = 0u;
+    u32         sym_id   = 0u;
+    std::string ext_name;
+    i64         addend   = 0;
+};
+
+struct odr_compiled_cfi_t {
+    u32 code_off = 0u;
+    u8  op       = 0u;
+    u32 reg      = 0u;
+    i32 offset   = 0;
+};
+
+struct odr_compiled_eh_site_t {
+    u32              start_off   = 0u;
+    u32              length      = 0u;
+    u32              lpad_off    = 0u;
+    bool             has_cleanup = false;
+    std::vector<u32> catch_globals;
+};
+
+struct odr_compiled_rodata_t {
+    u32             align = 8u;
+    std::vector<u8> bytes;
+};
+
+// Module-independent compiled machine-code snapshot of one LinkOnceOdr / WeakOdr function.
+struct odr_compiled_entry_t {
+    odr_compiled_key_t                  key;
+    std::vector<u8>                     code;
+    std::vector<odr_compiled_reloc_t>   relocs;
+    std::vector<odr_compiled_cfi_t>     cfi;
+    std::vector<odr_compiled_eh_site_t> call_sites;
+    std::vector<u32>                    eh_type_table;
+    std::vector<odr_compiled_rodata_t>  const_pool;
+    std::string                         asm_text;
+    std::vector<odr_func_ref_t>         ref_funcs;
+    std::vector<odr_global_ref_t>       ref_globals;
 };
 
 class odr_cache_t {
 public:
+    bool empty() const noexcept { return m_published.load(std::memory_order_relaxed) == 0u && m_loaded.load(std::memory_order_relaxed) == 0u; }
+    bool compiled_empty() const noexcept { return m_cg_published.load(std::memory_order_relaxed) == 0u; }
+
     bool contains(u64 def_hash, std::string_view canonical_sym,
                   u64 lookup_digest, u64 dialect_flags) const;
 
@@ -135,6 +205,11 @@ public:
     void record_sema_skip() noexcept { m_sema_skips.fetch_add(1u, std::memory_order_relaxed); }
     void record_ir_hit() noexcept { m_ir_hits.fetch_add(1u, std::memory_order_relaxed); }
     void record_ir_miss() noexcept { m_ir_misses.fetch_add(1u, std::memory_order_relaxed); }
+    void record_cg_hit() noexcept { m_cg_hits.fetch_add(1u, std::memory_order_relaxed); }
+    void record_cg_miss() noexcept { m_cg_misses.fetch_add(1u, std::memory_order_relaxed); }
+
+    std::shared_ptr<const odr_compiled_entry_t> lookup_compiled(const odr_compiled_key_t& key) const;
+    void                                        publish_compiled(std::vector<std::shared_ptr<odr_compiled_entry_t>>&& entries);
 
     // Persistent binary shard I/O for cross-invocation ODR sharing (`--odr-cache-dir`).
     std::size_t load_file(const std::string& path);
@@ -148,10 +223,16 @@ private:
     mutable std::shared_mutex                                             m_mu;
     std::unordered_map<odr_key_t, std::shared_ptr<const odr_entry_t>, odr_key_hash_t> m_entries;
     std::unordered_map<std::string, std::shared_ptr<const odr_entry_t>>               m_by_sym;
+    mutable std::shared_mutex                                             m_cg_mu;
+    std::unordered_map<odr_compiled_key_t, std::shared_ptr<const odr_compiled_entry_t>, odr_compiled_key_hash_t> m_compiled;
     std::atomic<u64>                                                      m_sema_skips{0u};
     std::atomic<u64>                                                      m_ir_hits{0u};
     std::atomic<u64>                                                      m_ir_misses{0u};
     std::atomic<u64>                                                      m_published{0u};
+    std::atomic<u64>                                                      m_loaded{0u};
+    std::atomic<u64>                                                      m_cg_published{0u};
+    std::atomic<u64>                                                      m_cg_hits{0u};
+    std::atomic<u64>                                                      m_cg_misses{0u};
 };
 
 // Deterministic symbol-resolved dump of a function (used by XF_VERIFY_MEMO to cross-check

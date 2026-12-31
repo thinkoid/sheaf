@@ -9,35 +9,46 @@ namespace xf::backend::detail {
 
 namespace {
 
-std::vector<u32> fn_block_succs(const func_t& fn, u32 bid) {
-    std::vector<u32> succs;
-    const block_t&   b = fn.blocks[bid];
+template <typename Fn>
+void for_each_succ(const func_t& fn, u32 bid, Fn&& cb) {
+    const block_t& b = fn.blocks[bid];
     if (b.insts.empty())
-        return succs;
+        return;
 
     const inst_t& term = fn.insts[b.insts.back()];
     switch (term.op) {
     case op_t::br:
-        succs.push_back(term.bb_true);
+        cb(term.bb_true());
         break;
     case op_t::cond_br:
     case op_t::invoke:
-        succs.push_back(term.bb_true);
-        if (term.bb_false != term.bb_true)
-            succs.push_back(term.bb_false);
+        cb(term.bb_true());
+        if (term.bb_false() != term.bb_true())
+            cb(term.bb_false());
         break;
-    case op_t::switch_op:
-        succs.push_back(term.bb_true);
-        for (const auto& c : term.cases) {
-            if (std::find(succs.begin(), succs.end(), c.block_id) == succs.end())
-                succs.push_back(c.block_id);
+    case op_t::switch_op: {
+        u32 def_bb = term.bb_true();
+        cb(def_bb);
+        auto cases = fn.switch_cases(term);
+        for (std::size_t i = 0u; i < cases.size(); ++i) {
+            u32 tgt = cases[i].block_id;
+            if (tgt == def_bb)
+                continue;
+            bool dup = false;
+            for (std::size_t j = 0u; j < i; ++j) {
+                if (cases[j].block_id == tgt) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup)
+                cb(tgt);
         }
         break;
+    }
     default:
         break;
     }
-
-    return succs;
 }
 
 bool is_remat_inst(const inst_t& ins) noexcept {
@@ -84,6 +95,7 @@ struct interval_t {
     u8          hint_reg      = 255u; // Preferred physical reg (255 = none)
     u32         coal_partner  = invalid_id;
     u32         use_count     = 0u;
+    u64         weight        = 1u;   // Loop-nesting-weighted def+use frequency
 };
 
 // Bitset helper for backward dataflow liveness.
@@ -135,7 +147,7 @@ std::vector<u32> build_eh_type_table(const func_t& fn) {
         for (u32 iid : b.insts) {
             const inst_t& ins = fn.insts[iid];
             if (ins.op == op_t::landingpad) {
-                for (u32 cg : ins.catch_globals)
+                for (u32 cg : fn.catch_globals(ins))
                     add_unique(cg);
             } else if (ins.op == op_t::eh_typeid) {
                 add_unique(ins.target_id);
@@ -165,54 +177,110 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
         return res;
 
     // 1. Compute RPO block layout, keeping landingpads at the end for cold-path locality.
-    std::vector<std::vector<u32>> succs(nb);
-    for (u32 bi = 0u; bi < nb; ++bi)
-        succs[bi] = fn_block_succs(fn, bi);
+    if (nb == 1u) {
+        res.block_order.push_back(0u);
+    } else {
+        std::vector<u32> postorder;
+        postorder.reserve(nb);
+        std::vector<u8> vis(nb, 0u);
+        auto            dfs = [&](auto&& self, u32 b) -> void {
+            vis[b] = 1u;
+            // Visit normal edge before unwind edge so unwind/landingpad blocks sink toward the end.
+            for_each_succ(fn, b, [&](u32 s) {
+                if (s < nb && !vis[s])
+                    self(self, s);
+            });
+            postorder.push_back(b);
+        };
+        dfs(dfs, 0u);
 
-    std::vector<u32> postorder;
-    std::vector<u8>  vis(nb, 0u);
-    auto             dfs = [&](auto&& self, u32 b) -> void {
-        vis[b] = 1u;
-        // Visit normal edge before unwind edge so unwind/landingpad blocks sink toward the end.
-        for (u32 s : succs[b]) {
-            if (s < nb && !vis[s])
-                self(self, s);
+        std::vector<u32> rpo(postorder.rbegin(), postorder.rend());
+        // Stable-partition landingpad blocks after regular blocks while keeping b0 first.
+        std::vector<u32> hot_blocks;
+        std::vector<u32> cold_blocks;
+        hot_blocks.reserve(rpo.size());
+        for (u32 b : rpo) {
+            bool is_lp = (b != 0u && !fn.blocks[b].insts.empty()
+                          && fn.insts[fn.blocks[b].insts.front()].op == op_t::landingpad);
+            if (is_lp)
+                cold_blocks.push_back(b);
+            else
+                hot_blocks.push_back(b);
         }
-        postorder.push_back(b);
-    };
-    dfs(dfs, 0u);
-
-    std::vector<u32> rpo(postorder.rbegin(), postorder.rend());
-    // Stable-partition landingpad blocks after regular blocks while keeping b0 first.
-    std::vector<u32> hot_blocks;
-    std::vector<u32> cold_blocks;
-    hot_blocks.reserve(rpo.size());
-    for (u32 b : rpo) {
-        bool is_lp = (b != 0u && !fn.blocks[b].insts.empty()
-                      && fn.insts[fn.blocks[b].insts.front()].op == op_t::landingpad);
-        if (is_lp)
-            cold_blocks.push_back(b);
-        else
-            hot_blocks.push_back(b);
+        res.block_order = std::move(hot_blocks);
+        res.block_order.insert(res.block_order.end(), cold_blocks.begin(), cold_blocks.end());
     }
-    res.block_order = std::move(hot_blocks);
-    res.block_order.insert(res.block_order.end(), cold_blocks.begin(), cold_blocks.end());
 
-    // 2. Classify instructions and assign wide/remat locations immediately.
+    // 2. Compute loop nesting depth per block (for loop-weighted spill heuristics) and use counts.
+    std::vector<u8> loop_depth(nb, 0u);
+    if (nb > 1u && enable_opt) {
+        std::vector<u32>              rpo_pos(nb, invalid_id);
+        std::vector<std::vector<u32>> preds(nb);
+        for (u32 i = 0u; i < res.block_order.size(); ++i)
+            rpo_pos[res.block_order[i]] = i;
+        for (u32 b : res.block_order) {
+            for_each_succ(fn, b, [&](u32 s) {
+                if (s < nb && rpo_pos[s] != invalid_id)
+                    preds[s].push_back(b);
+            });
+        }
+        std::vector<u32> in_loop_stamp(nb, 0u);
+        std::vector<u32> work;
+        u32              stamp = 0u;
+        for (u32 b : res.block_order) {
+            for_each_succ(fn, b, [&](u32 h) {
+                if (h < nb && rpo_pos[h] != invalid_id && rpo_pos[h] <= rpo_pos[b]) {
+                    ++stamp;
+                    in_loop_stamp[h] = stamp;
+                    if (loop_depth[h] < 4u)
+                        ++loop_depth[h];
+                    work.clear();
+                    if (b != h) {
+                        in_loop_stamp[b] = stamp;
+                        if (loop_depth[b] < 4u)
+                            ++loop_depth[b];
+                        work.push_back(b);
+                    }
+                    while (!work.empty()) {
+                        u32 cur = work.back();
+                        work.pop_back();
+                        for (u32 p : preds[cur]) {
+                            if (in_loop_stamp[p] != stamp && rpo_pos[p] > rpo_pos[h]) {
+                                in_loop_stamp[p] = stamp;
+                                if (loop_depth[p] < 4u)
+                                    ++loop_depth[p];
+                                work.push_back(p);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    static constexpr u64 k_depth_weight[5] = {1u, 10u, 100u, 1000u, 10000u};
+
     std::vector<u8>  needs_alloc(ni, 0u);
     std::vector<u32> use_counts(ni, 0u);
+    std::vector<u64> use_weights(ni, 0u);
 
     for (u32 b : res.block_order) {
+        u64 bw = k_depth_weight[loop_depth[b]];
         for (u32 iid : fn.blocks[b].insts) {
             const inst_t& ins = fn.insts[iid];
-            for (u32 op : ins.ops) {
-                if (op < ni)
+            use_weights[iid] += bw;
+            for (u32 op : fn.inst_ops(ins)) {
+                if (op < ni) {
                     ++use_counts[op];
+                    use_weights[op] += bw;
+                }
             }
             if (ins.op == op_t::phi) {
-                for (const phi_incoming_t& inc : ins.phi_in) {
-                    if (inc.val_id < ni)
+                for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                    if (inc.val_id < ni) {
                         ++use_counts[inc.val_id];
+                        use_weights[inc.val_id] += bw;
+                    }
                 }
             }
         }
@@ -290,53 +358,7 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
         return res;
     }
 
-    std::vector<bitset_t> use_set(nb, bitset_t(nvars));
-    std::vector<bitset_t> def_set(nb, bitset_t(nvars));
-    std::vector<bitset_t> phi_out(nb, bitset_t(nvars)); // Phi incoming values live at exit of pred.
-    std::vector<bitset_t> live_in(nb, bitset_t(nvars));
-    std::vector<bitset_t> live_out(nb, bitset_t(nvars));
-
-    for (u32 b : res.block_order) {
-        for (u32 iid : fn.blocks[b].insts) {
-            const inst_t& ins = fn.insts[iid];
-            if (ins.op == op_t::phi) {
-                if (inst_to_var[iid] != invalid_id)
-                    def_set[b].set(inst_to_var[iid]);
-                for (const phi_incoming_t& inc : ins.phi_in) {
-                    if (inc.block_id < nb && inc.val_id < ni && inst_to_var[inc.val_id] != invalid_id)
-                        phi_out[inc.block_id].set(inst_to_var[inc.val_id]);
-                }
-                continue;
-            }
-            for (u32 op : ins.ops) {
-                if (op < ni && inst_to_var[op] != invalid_id) {
-                    u32 v = inst_to_var[op];
-                    if (!def_set[b].test(v))
-                        use_set[b].set(v);
-                }
-            }
-            if (inst_to_var[iid] != invalid_id)
-                def_set[b].set(inst_to_var[iid]);
-        }
-    }
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (auto it = res.block_order.rbegin(); it != res.block_order.rend(); ++it) {
-            u32 b = *it;
-            if (live_out[b].or_with(phi_out[b]))
-                changed = true;
-            for (u32 s : succs[b]) {
-                if (s < nb && live_out[b].or_with(live_in[s]))
-                    changed = true;
-            }
-            if (live_in[b].assign_union_diff(use_set[b], live_out[b], def_set[b]))
-                changed = true;
-        }
-    }
-
-    // 5. Build live intervals and collect ABI + phi coalescing hints.
+    // 4. Build live intervals (fast path for single-block functions; backward dataflow for multi-block).
     std::vector<interval_t> ivs(nvars);
     for (u32 v = 0u; v < nvars; ++v) {
         u32 iid          = var_to_inst[v];
@@ -345,53 +367,113 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
         ivs[v].start     = inst_pos[iid];
         ivs[v].end       = inst_pos[iid] + 1u;
         ivs[v].use_count = use_counts[iid];
+        ivs[v].weight    = std::max<u64>(1u, use_weights[iid]);
         if (fn.insts[iid].op == op_t::phi || fn.insts[iid].op == op_t::eh_selector)
             ivs[v].start = block_start[fn.insts[iid].block_id];
         else if (fn.insts[iid].op == op_t::param)
             ivs[v].start = 0u;
     }
 
-    // Extend intervals over all uses and live_in / live_out blocks.
-    for (u32 b : res.block_order) {
-        for (u32 iid : fn.blocks[b].insts) {
+    if (nb == 1u) {
+        for (u32 iid : fn.blocks[0u].insts) {
             const inst_t& ins = fn.insts[iid];
-            if (ins.op == op_t::phi) {
-                for (const phi_incoming_t& inc : ins.phi_in) {
-                    if (inc.val_id < ni && inst_to_var[inc.val_id] != invalid_id) {
-                        u32 v      = inst_to_var[inc.val_id];
-                        ivs[v].end = std::max(ivs[v].end, block_end[inc.block_id]);
-                        if (inst_to_var[iid] != invalid_id) {
-                            u32 pv = inst_to_var[iid];
-                            if (ivs[pv].coal_partner == invalid_id)
-                                ivs[pv].coal_partner = v;
-                            if (ivs[v].coal_partner == invalid_id)
-                                ivs[v].coal_partner = pv;
-                        }
-                    }
-                }
-                continue;
-            }
-            u32 p = inst_pos[iid];
-            for (u32 op : ins.ops) {
+            u32           p   = inst_pos[iid];
+            for (u32 op : fn.inst_ops(ins)) {
                 if (op < ni && inst_to_var[op] != invalid_id) {
                     u32 v      = inst_to_var[op];
                     ivs[v].end = std::max(ivs[v].end, p);
                 }
             }
         }
+    } else {
+        std::vector<bitset_t> use_set(nb, bitset_t(nvars));
+        std::vector<bitset_t> def_set(nb, bitset_t(nvars));
+        std::vector<bitset_t> phi_out(nb, bitset_t(nvars)); // Phi incoming values live at exit of pred.
+        std::vector<bitset_t> live_in(nb, bitset_t(nvars));
+        std::vector<bitset_t> live_out(nb, bitset_t(nvars));
 
-        // Extend by live_in / live_out across every block (covers all loop back-edges).
-        for (u32 w = 0u; w < live_in[b].words.size(); ++w) {
-            u64 bits = live_in[b].words[w] | live_out[b].words[w];
-            while (bits != 0u) {
-                u32 bit = static_cast<u32>(__builtin_ctzll(bits));
-                bits &= bits - 1u;
-                u32 v = (w << 6) + bit;
-                if (v < nvars) {
-                    if (live_in[b].test(v))
-                        ivs[v].start = std::min(ivs[v].start, block_start[b]);
-                    if (live_out[b].test(v))
-                        ivs[v].end = std::max(ivs[v].end, block_end[b]);
+        for (u32 b : res.block_order) {
+            for (u32 iid : fn.blocks[b].insts) {
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op == op_t::phi) {
+                    if (inst_to_var[iid] != invalid_id)
+                        def_set[b].set(inst_to_var[iid]);
+                    for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                        if (inc.block_id < nb && inc.val_id < ni && inst_to_var[inc.val_id] != invalid_id)
+                            phi_out[inc.block_id].set(inst_to_var[inc.val_id]);
+                    }
+                    continue;
+                }
+                for (u32 op : fn.inst_ops(ins)) {
+                    if (op < ni && inst_to_var[op] != invalid_id) {
+                        u32 v = inst_to_var[op];
+                        if (!def_set[b].test(v))
+                            use_set[b].set(v);
+                    }
+                }
+                if (inst_to_var[iid] != invalid_id)
+                    def_set[b].set(inst_to_var[iid]);
+            }
+        }
+
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto it = res.block_order.rbegin(); it != res.block_order.rend(); ++it) {
+                u32 b = *it;
+                if (live_out[b].or_with(phi_out[b]))
+                    changed = true;
+                for_each_succ(fn, b, [&](u32 s) {
+                    if (s < nb && live_out[b].or_with(live_in[s]))
+                        changed = true;
+                });
+                if (live_in[b].assign_union_diff(use_set[b], live_out[b], def_set[b]))
+                    changed = true;
+            }
+        }
+
+        // Extend intervals over all uses and live_in / live_out blocks.
+        for (u32 b : res.block_order) {
+            for (u32 iid : fn.blocks[b].insts) {
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op == op_t::phi) {
+                    for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                        if (inc.val_id < ni && inst_to_var[inc.val_id] != invalid_id) {
+                            u32 v      = inst_to_var[inc.val_id];
+                            ivs[v].end = std::max(ivs[v].end, block_end[inc.block_id]);
+                            if (inst_to_var[iid] != invalid_id) {
+                                u32 pv = inst_to_var[iid];
+                                if (ivs[pv].coal_partner == invalid_id)
+                                    ivs[pv].coal_partner = v;
+                                if (ivs[v].coal_partner == invalid_id)
+                                    ivs[v].coal_partner = pv;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                u32 p = inst_pos[iid];
+                for (u32 op : fn.inst_ops(ins)) {
+                    if (op < ni && inst_to_var[op] != invalid_id) {
+                        u32 v      = inst_to_var[op];
+                        ivs[v].end = std::max(ivs[v].end, p);
+                    }
+                }
+            }
+
+            // Extend by live_in / live_out across every block (covers all loop back-edges).
+            for (u32 w = 0u; w < live_in[b].words.size(); ++w) {
+                u64 bits = live_in[b].words[w] | live_out[b].words[w];
+                while (bits != 0u) {
+                    u32 bit = static_cast<u32>(__builtin_ctzll(bits));
+                    bits &= bits - 1u;
+                    u32 v = (w << 6) + bit;
+                    if (v < nvars) {
+                        if (live_in[b].test(v))
+                            ivs[v].start = std::min(ivs[v].start, block_start[b]);
+                        if (live_out[b].test(v))
+                            ivs[v].end = std::max(ivs[v].end, block_end[b]);
+                    }
                 }
             }
         }
@@ -459,8 +541,8 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
             if (fn.blocks[b].insts.empty())
                 continue;
             const inst_t& term = fn.insts[fn.blocks[b].insts.back()];
-            if (term.op == op_t::ret && !term.ops.empty()) {
-                u32 rv = term.ops[0];
+            if (term.op == op_t::ret && term.op_count() > 0u) {
+                u32 rv = fn.inst_op(term, 0u);
                 if (rv < ni && inst_to_var[rv] != invalid_id) {
                     interval_t& iv = ivs[inst_to_var[rv]];
                     if (iv.hint_reg == 255u && !iv.crosses_call)
@@ -594,14 +676,20 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
                 res.locs[cur.vreg].reg  = chosen;
                 active.push_back(active_t{v, cur.end, chosen});
             } else {
-                // Evict the longest-remaining eligible active interval if it ends further than cur.
+                // Evict the lowest loop-weighted eligible active interval (tie-break by longest remaining).
                 std::size_t victim = active.size();
                 for (std::size_t i = 0u; i < active.size(); ++i) {
                     if (cur.crosses_call && (callee_bitmask & (1u << active[i].reg)) == 0u)
                         continue;
-                    if (active[i].end > cur.end) {
-                        if (victim == active.size() || active[i].end > active[victim].end)
+                    u64 vw = ivs[active[i].var_idx].weight;
+                    if (vw < cur.weight || (vw == cur.weight && active[i].end > cur.end)) {
+                        if (victim == active.size()) {
                             victim = i;
+                        } else {
+                            u64 bw = ivs[active[victim].var_idx].weight;
+                            if (vw < bw || (vw == bw && active[i].end > active[victim].end))
+                                victim = i;
+                        }
                     }
                 }
 

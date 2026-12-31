@@ -1,12 +1,59 @@
 #include "xf/support/arena.hh"
 
 #include <cstdlib>
+#include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 
 namespace xf {
 
 namespace {
+
+// Bounded thread-safe free list of 2 MiB hugepage-aligned chunks recycled across TUs.
+constexpr std::size_t g_chunk_pool_max = 192u; // up to 384 MiB across worker threads
+
+std::mutex               g_chunk_pool_mu;
+arena_t::chunk_header_t* g_chunk_pool_head  = nullptr;
+std::size_t              g_chunk_pool_count = 0u;
+
+arena_t::chunk_header_t* pop_pooled_chunk() noexcept {
+    std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
+    arena_t::chunk_header_t*    c = g_chunk_pool_head;
+    if (c != nullptr) {
+        g_chunk_pool_head = c->next;
+        --g_chunk_pool_count;
+        c->next = nullptr;
+    }
+
+    return c;
+}
+
+void push_pooled_chunks(arena_t::chunk_header_t* head) noexcept {
+    arena_t::chunk_header_t* overflow = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
+        while (head != nullptr) {
+            arena_t::chunk_header_t* next = head->next;
+            if (!head->oversized && head->mapped_size == arena_chunk_size
+                && g_chunk_pool_count < g_chunk_pool_max) {
+                head->next        = g_chunk_pool_head;
+                g_chunk_pool_head = head;
+                ++g_chunk_pool_count;
+            } else {
+                head->next = overflow;
+                overflow   = head;
+            }
+            head = next;
+        }
+    }
+
+    while (overflow != nullptr) {
+        arena_t::chunk_header_t* next   = overflow->next;
+        std::size_t              mapped = overflow->mapped_size;
+        ::munmap(overflow, mapped);
+        overflow = next;
+    }
+}
 
 std::size_t os_page_size() noexcept {
     static const std::size_t ps = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
@@ -117,6 +164,16 @@ arena_t::chunk_header_t* arena_t::map_chunk(std::size_t min_bytes, bool oversize
     void*       mem    = nullptr;
 
     if (!oversized && m_chunk_size == arena_chunk_size && min_bytes <= arena_chunk_size) {
+        if (chunk_header_t* pooled = pop_pooled_chunk()) {
+            pooled->next        = nullptr;
+            pooled->mapped_size = arena_chunk_size;
+            pooled->usable_size = arena_chunk_size;
+            pooled->oversized   = false;
+            m_bytes_mapped     += arena_chunk_size;
+            ++m_chunk_count;
+
+            return pooled;
+        }
         mapped = arena_chunk_size;
         mem    = map_hugepage_aligned(mapped);
     } else {
@@ -198,16 +255,15 @@ void arena_t::reset() noexcept {
     }
 
     if (m_head != nullptr) {
-        chunk_header_t* c = m_head->next;
-        m_head->next      = nullptr;
+        chunk_header_t* extra = m_head->next;
+        m_head->next          = nullptr;
 
-        while (c != nullptr) {
-            chunk_header_t* next = c->next;
-            m_bytes_mapped      -= c->mapped_size;
+        for (chunk_header_t* c = extra; c != nullptr; c = c->next) {
+            m_bytes_mapped -= c->mapped_size;
             --m_chunk_count;
-            unmap_chunk(c);
-            c = next;
         }
+        if (extra != nullptr)
+            push_pooled_chunks(extra);
 
         m_cur = reinterpret_cast<u8*>(m_head) + sizeof(chunk_header_t);
         m_end = reinterpret_cast<u8*>(m_head) + m_head->usable_size;
@@ -219,6 +275,32 @@ void arena_t::reset() noexcept {
     m_bytes_allocated = 0;
 }
 
+void arena_t::rewind_slow(mark_t m) noexcept {
+    while (m_oversized != m.oversized) {
+        chunk_header_t* next = m_oversized->next;
+        m_bytes_mapped      -= m_oversized->mapped_size;
+        --m_chunk_count;
+        unmap_chunk(m_oversized);
+        m_oversized = next;
+    }
+
+    chunk_header_t* reclaim_head = nullptr;
+    while (m_head != m.head) {
+        chunk_header_t* next = m_head->next;
+        m_bytes_mapped      -= m_head->mapped_size;
+        --m_chunk_count;
+        m_head->next = reclaim_head;
+        reclaim_head = m_head;
+        m_head       = next;
+    }
+    if (reclaim_head != nullptr)
+        push_pooled_chunks(reclaim_head);
+
+    m_cur             = m.cur;
+    m_end             = m.end;
+    m_bytes_allocated = m.bytes_allocated;
+}
+
 void arena_t::release() noexcept {
     while (m_oversized != nullptr) {
         chunk_header_t* next = m_oversized->next;
@@ -226,11 +308,10 @@ void arena_t::release() noexcept {
         m_oversized = next;
     }
 
-    while (m_head != nullptr) {
-        chunk_header_t* next = m_head->next;
-        unmap_chunk(m_head);
-        m_head = next;
-    }
+    chunk_header_t* chunks = m_head;
+    m_head                 = nullptr;
+    if (chunks != nullptr)
+        push_pooled_chunks(chunks);
 
     m_cur             = nullptr;
     m_end             = nullptr;

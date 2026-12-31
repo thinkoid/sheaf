@@ -1,6 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -19,19 +22,6 @@
 
 namespace xf {
 
-struct pp_config_t {
-    bool                                               cpp_mode              = true;
-    u32                                                cpp_std_ver           = 202302u;
-    bool                                               seed_host_predefines  = true;
-    bool                                               link_brackets         = true;
-    u32                                                expected_image_flags  = 0u;
-    std::vector<std::string>                           include_dirs;
-    std::vector<std::string>                           system_dirs;
-    std::vector<std::pair<std::string, std::string>>   defines;
-    std::vector<std::string>                           undefs;
-    const token_image_file_t*                          header_image          = nullptr;
-};
-
 struct macro_def_t {
     sym_id_t              name               = sym_invalid;
     bool                  is_func_like       = false;
@@ -43,6 +33,57 @@ struct macro_def_t {
     sym_id_t              va_param           = sym_invalid;
     std::vector<sym_id_t> params;
     std::vector<token_t>  body;
+};
+
+struct shared_pp_cache_t {
+    struct disk_resolve_t {
+        bool        found      = false;
+        std::string path;
+        std::string dir;
+        int         search_idx = -1;
+    };
+
+    struct macro_delta_t {
+        bool        is_undef = false;
+        sym_id_t    name     = sym_invalid;
+        macro_def_t def;
+    };
+
+    struct xfi_replay_t {
+        u64                        state_hash  = 0u;
+        sym_id_t                   header_sym  = sym_invalid;
+        u32                        base_lim    = 0u;
+        std::vector<std::string>   extra_syms;
+        std::vector<token_t>       tokens;
+        std::vector<macro_delta_t> macros;
+        std::vector<sym_id_t>      pragma_once;
+        std::vector<std::string>   pragma_once_paths;
+        u64                        image_hits  = 0u;
+        u64                        guard_skips = 0u;
+    };
+
+    bool                                                           enable_disk_cache = false;
+    std::mutex                                                     mu;
+    std::unordered_map<std::string, disk_resolve_t>                disk_resolve;
+    std::unordered_map<std::string, std::shared_ptr<const std::string>> file_texts;
+    std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>   xfi_replays;
+    std::atomic<u64>                                               xfi_replay_hits{0u};
+    std::atomic<u64>                                               xfi_replay_misses{0u};
+};
+
+struct pp_config_t {
+    bool                                               cpp_mode              = true;
+    u32                                                cpp_std_ver           = 202302u;
+    bool                                               seed_host_predefines  = true;
+    bool                                               link_brackets         = true;
+    u32                                                expected_image_flags  = 0u;
+    std::vector<std::string>                           include_dirs;
+    std::vector<std::string>                           system_dirs;
+    std::vector<std::pair<std::string, std::string>>   defines;
+    std::vector<std::string>                           undefs;
+    const token_image_file_t*                          header_image          = nullptr;
+    shared_pp_cache_t*                                 shared_cache          = nullptr;
+    u64                                                shared_state_seed     = 0u;
 };
 
 class preprocessor_t {
@@ -58,6 +99,7 @@ public:
     bool is_defined(sym_id_t sym) const noexcept;
 
     std::vector<token_t> preprocess_file(file_id_t root_file);
+    void                 preprocess_file_into(file_id_t root_file, std::vector<token_t>& out);
 
     u64 include_guard_skips() const noexcept { return m_guard_skips; }
     u64 header_cache_hits() const noexcept { return m_cache_hits; }
@@ -213,6 +255,12 @@ private:
     bool                                                 m_seeding_predefs    = false;
     bool                                                 m_stdlib_state_dirty = false;
     bool                                                 m_in_system_header   = false;
+    bool                                                 m_clean_prefix_ok    = false;
+    bool                                                 m_recording_replay   = false;
+    bool                                                 m_replay_tainted     = false;
+    bool                                                 m_replay_fatal       = false;
+    u64                                                  m_clean_state_hash   = 0u;
+    std::shared_ptr<shared_pp_cache_t::xfi_replay_t>     m_rec_replay;
 
     void mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept;
 };

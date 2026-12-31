@@ -426,6 +426,7 @@ enum decl_flag_t : u32 {
     df_lazy_active      = 1u << 26,
     df_odr_cached       = 1u << 27,
     df_constrained      = 1u << 28,
+    df_transient_tparam = 1u << 29,
 };
 
 enum class cxx_op_t : u8 {

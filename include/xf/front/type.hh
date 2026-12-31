@@ -431,14 +431,18 @@ public:
     bool same_type(const type_t* a, const type_t* b, bool ignore_top_quals = false) const noexcept;
     bool is_compatible_ptr(const type_t* dst, const type_t* src) const noexcept;
     bool char_is_signed() const noexcept { return m_char_signed; }
+    u64  persist_epoch() const noexcept { return m_persist_epoch; }
 
 private:
     type_t* make_builtin(type_kind_t k, u64 size, u32 align);
     void    build_field_hash(record_decl_t* rec);
 
     arena_t& m_arena;
-    bool     m_char_signed = false;
-    u32      m_next_anon_id = 1u;
+    bool     m_char_signed   = false;
+    u32      m_next_anon_id  = 1u;
+    u64      m_persist_epoch = 0u;
+    std::vector<type_t*> m_func_table;
+    std::size_t          m_func_count = 0u;
 
     type_t* m_error    = nullptr;
     type_t* m_void     = nullptr;

@@ -38,7 +38,8 @@ public:
     decl_t* instantiate_func_template(template_decl_t*                tmpl,
                                       std::span<const template_arg_t> args,
                                       span_t                          sp,
-                                      bool                            signature_only = false);
+                                      bool                            signature_only = false,
+                                      decl_t*                         fill_existing  = nullptr);
     bool    evaluate_concept(template_decl_t* concept_d, std::span<const template_arg_t> args, span_t sp);
     bool    evaluate_requires_clause(const token_t* base, u32 tok_len, u32 start, u32 end);
     decl_t* resolve_func_template_call(template_decl_t*                tmpl_head,
@@ -68,17 +69,28 @@ private:
         undo_log_t::tx_guard_t tx;
         std::size_t      saved_pos;
         u32              saved_gt;
+        u64              saved_epoch;
+        arena_t::mark_t  sema_mark;
+        arena_t::mark_t  ast_mark;
         bool             committed = false;
 
         explicit parse_tx_t(parser_t& parser) noexcept
             : p(parser),
               tx(parser.m_sema.undo().begin()),
               saved_pos(parser.m_pos),
-              saved_gt(parser.m_pending_gt) {}
+              saved_gt(parser.m_pending_gt),
+              saved_epoch(parser.m_sema.persist_epoch()),
+              sema_mark(parser.m_sema.tu().sema_arena.mark()),
+              ast_mark(parser.m_sema.tu().ast_arena.mark()) {}
         ~parse_tx_t() {
             if (!committed) {
+                tx.rollback();
                 p.m_pos        = saved_pos;
                 p.m_pending_gt = saved_gt;
+                if (p.m_sema.persist_epoch() == saved_epoch) {
+                    p.m_sema.tu().sema_arena.rewind(sema_mark);
+                    p.m_sema.tu().ast_arena.rewind(ast_mark);
+                }
             }
         }
         void commit() noexcept {

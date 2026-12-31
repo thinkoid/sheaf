@@ -335,6 +335,7 @@ type_t* type_system_t::qual_of(type_t* base, u8 add_quals) {
     q->rref_cache = nullptr;
     q->quals_next = u->quals_next;
     u->quals_next = q;
+    ++m_persist_epoch;
 
     return q;
 }
@@ -363,6 +364,7 @@ type_t* type_system_t::ptr_of(type_t* pointee) {
     p->pointee    = pointee;
 
     pointee->ptr_cache = p;
+    ++m_persist_epoch;
 
     return p;
 }
@@ -394,6 +396,7 @@ type_t* type_system_t::lref_of(type_t* referent) {
     r->pointee    = referent;
 
     referent->lref_cache = r;
+    ++m_persist_epoch;
 
     return r;
 }
@@ -425,6 +428,7 @@ type_t* type_system_t::rref_of(type_t* referent) {
     r->pointee    = referent;
 
     referent->rref_cache = r;
+    ++m_persist_epoch;
 
     return r;
 }
@@ -488,12 +492,41 @@ type_t* type_system_t::func_of(type_t*                  ret,
     if (ret == nullptr)
         ret = m_int;
 
+    u16 flags = static_cast<u16>((is_variadic ? static_cast<u16>(tyf_variadic) : u16{0})
+                                 | (is_knr ? static_cast<u16>(tyf_knr_func) : u16{0})
+                                 | extra_flags);
+
+    u64 h = hash_u64(reinterpret_cast<u64>(ret))
+          ^ hash_u64((static_cast<u64>(flags) << 32) | static_cast<u64>(params.size()));
+    for (type_t* pt : params)
+        h = hash_u64(h ^ reinterpret_cast<u64>(pt));
+
+    if (!m_func_table.empty()) {
+        std::size_t mask = m_func_table.size() - 1u;
+        std::size_t idx  = static_cast<std::size_t>(h) & mask;
+        for (;;) {
+            type_t* cand = m_func_table[idx];
+            if (cand == nullptr)
+                break;
+            if (cand->fn.ret == ret && cand->flags == flags && cand->fn.param_count == params.size()) {
+                bool eq = true;
+                for (u32 i = 0u; i < cand->fn.param_count; ++i) {
+                    if (cand->fn.params[i] != params[i]) {
+                        eq = false;
+                        break;
+                    }
+                }
+                if (eq)
+                    return cand;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
     auto* f           = m_arena.make<type_t>();
     f->kind           = type_kind_t::func_ty;
     f->quals          = qual_none;
-    f->flags          = static_cast<u16>((is_variadic ? static_cast<u16>(tyf_variadic) : u16{0})
-                                         | (is_knr ? static_cast<u16>(tyf_knr_func) : u16{0})
-                                         | extra_flags);
+    f->flags          = flags;
     f->size           = 0u;
     f->align          = 1u;
     f->unq            = f;
@@ -510,6 +543,33 @@ type_t* type_system_t::func_of(type_t*                  ret,
     } else {
         f->fn.params = nullptr;
     }
+
+    if (m_func_table.empty() || (m_func_count + 1u) * 2u > m_func_table.size()) {
+        std::size_t          ncap = m_func_table.empty() ? 256u : m_func_table.size() * 2u;
+        std::vector<type_t*> ntab(ncap, nullptr);
+        std::size_t          nmask = ncap - 1u;
+        for (type_t* old : m_func_table) {
+            if (old == nullptr)
+                continue;
+            u64 oh = hash_u64(reinterpret_cast<u64>(old->fn.ret))
+                   ^ hash_u64((static_cast<u64>(old->flags) << 32) | static_cast<u64>(old->fn.param_count));
+            for (u32 i = 0u; i < old->fn.param_count; ++i)
+                oh = hash_u64(oh ^ reinterpret_cast<u64>(old->fn.params[i]));
+            std::size_t oi = static_cast<std::size_t>(oh) & nmask;
+            while (ntab[oi] != nullptr)
+                oi = (oi + 1u) & nmask;
+            ntab[oi] = old;
+        }
+        m_func_table = std::move(ntab);
+    }
+
+    std::size_t mask = m_func_table.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    while (m_func_table[idx] != nullptr)
+        idx = (idx + 1u) & mask;
+    m_func_table[idx] = f;
+    ++m_func_count;
+    ++m_persist_epoch;
 
     return f;
 }
@@ -1480,6 +1540,7 @@ void type_system_t::build_field_hash(record_decl_t* rec) {
 
     rec->field_hash      = table;
     rec->field_hash_mask = mask;
+    ++m_persist_epoch;
 }
 
 void type_system_t::build_method_index(record_decl_t* rec) {
@@ -1503,6 +1564,7 @@ void type_system_t::build_method_index(record_decl_t* rec) {
 
     rec->method_hash      = table;
     rec->method_hash_mask = mask;
+    ++m_persist_epoch;
 }
 
 void type_system_t::lookup_methods(record_decl_t* rec, sym_id_t name, std::vector<decl_t*>& out) {

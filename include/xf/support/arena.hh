@@ -91,11 +91,6 @@ public:
     void reset() noexcept;
     void release() noexcept;
 
-    std::size_t bytes_allocated() const noexcept { return m_bytes_allocated; }
-    std::size_t bytes_mapped() const noexcept { return m_bytes_mapped; }
-    std::size_t chunk_count() const noexcept { return m_chunk_count; }
-
-private:
     struct alignas(64) chunk_header_t {
         chunk_header_t* next;
         std::size_t     mapped_size;
@@ -105,7 +100,35 @@ private:
 
     static_assert(sizeof(chunk_header_t) == 64);
 
+    struct mark_t {
+        chunk_header_t* head            = nullptr;
+        chunk_header_t* oversized       = nullptr;
+        u8*             cur             = nullptr;
+        u8*             end             = nullptr;
+        std::size_t     bytes_allocated = 0;
+    };
+
+    mark_t mark() const noexcept {
+        return mark_t{m_head, m_oversized, m_cur, m_end, m_bytes_allocated};
+    }
+
+    void rewind(mark_t m) noexcept {
+        if (m_head == m.head && m_oversized == m.oversized) {
+            m_cur             = m.cur;
+            m_end             = m.end;
+            m_bytes_allocated = m.bytes_allocated;
+            return;
+        }
+        rewind_slow(m);
+    }
+
+    std::size_t bytes_allocated() const noexcept { return m_bytes_allocated; }
+    std::size_t bytes_mapped() const noexcept { return m_bytes_mapped; }
+    std::size_t chunk_count() const noexcept { return m_chunk_count; }
+
+private:
     void* alloc_slow(std::size_t size, std::size_t align) noexcept;
+    void  rewind_slow(mark_t m) noexcept;
     chunk_header_t* map_chunk(std::size_t min_bytes, bool oversized) noexcept;
     void unmap_chunk(chunk_header_t* c) noexcept;
 

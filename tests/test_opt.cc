@@ -46,61 +46,61 @@ void test_sroa_mem2reg_and_const_fold() {
     inst_t px; px.op = op_t::param; px.ty = val_ty_t::i32; px.target_id = 0u;
     u32 vx = fn.append_inst(b0, px);
 
-    inst_t al; al.op = op_t::alloca_op; al.ty = val_ty_t::ptr; al.imm_u64 = 8u; al.align = 4u;
+    inst_t al; al.op = op_t::alloca_op; al.ty = val_ty_t::ptr; al.set_imm_u64(8u); al.align = 4u;
     u32 va = fn.append_inst(b0, al);
 
-    inst_t c4; c4.op = op_t::const_int; c4.ty = val_ty_t::i64; c4.imm_u64 = 4u;
+    inst_t c4; c4.op = op_t::const_int; c4.ty = val_ty_t::i64; c4.set_imm_u64(4u);
     u32 v_off4 = fn.append_inst(b0, c4);
 
-    inst_t gp; gp.op = op_t::gep_bytes; gp.ty = val_ty_t::ptr; gp.ops.push_back(va); gp.ops.push_back(v_off4);
+    inst_t gp; gp.op = op_t::gep_bytes; gp.ty = val_ty_t::ptr; gp.set_inline_ops(va, v_off4);
     u32 vp1 = fn.append_inst(b0, gp);
 
-    inst_t st0; st0.op = op_t::store; st0.align = 4u; st0.ops.push_back(vx); st0.ops.push_back(va);
+    inst_t st0; st0.op = op_t::store; st0.align = 4u; st0.set_inline_ops(vx, va);
     fn.append_inst(b0, st0);
 
-    inst_t k8; k8.op = op_t::const_int; k8.ty = val_ty_t::i32; k8.imm_u64 = 8u;
+    inst_t k8; k8.op = op_t::const_int; k8.ty = val_ty_t::i32; k8.set_imm_u64(8u);
     u32 v8 = fn.append_inst(b0, k8);
 
-    inst_t st1; st1.op = op_t::store; st1.align = 4u; st1.ops.push_back(v8); st1.ops.push_back(vp1);
+    inst_t st1; st1.op = op_t::store; st1.align = 4u; st1.set_inline_ops(v8, vp1);
     fn.append_inst(b0, st1);
 
-    inst_t k0; k0.op = op_t::const_int; k0.ty = val_ty_t::i32; k0.imm_u64 = 0u;
+    inst_t k0; k0.op = op_t::const_int; k0.ty = val_ty_t::i32; k0.set_imm_u64(0u);
     u32 v0 = fn.append_inst(b0, k0);
 
-    inst_t cmp; cmp.op = op_t::icmp_sgt; cmp.ty = val_ty_t::i1; cmp.ops.push_back(vx); cmp.ops.push_back(v0);
+    inst_t cmp; cmp.op = op_t::icmp_sgt; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vx, v0);
     u32 vcmp = fn.append_inst(b0, cmp);
 
-    inst_t cb; cb.op = op_t::cond_br; cb.bb_true = b1; cb.bb_false = b2; cb.ops.push_back(vcmp);
+    inst_t cb; cb.op = op_t::cond_br; cb.set_bbs(b1, b2); cb.add_inline_op(vcmp);
     fn.append_inst(b0, cb);
 
     // then: a = x * 8 (strength reduced to shl 3)
-    inst_t mul; mul.op = op_t::mul; mul.ty = val_ty_t::i32; mul.ops.push_back(vx); mul.ops.push_back(v8);
+    inst_t mul; mul.op = op_t::mul; mul.ty = val_ty_t::i32; mul.set_inline_ops(vx, v8);
     u32 vmul = fn.append_inst(b1, mul);
-    inst_t st2; st2.op = op_t::store; st2.align = 4u; st2.ops.push_back(vmul); st2.ops.push_back(va);
+    inst_t st2; st2.op = op_t::store; st2.align = 4u; st2.set_inline_ops(vmul, va);
     fn.append_inst(b1, st2);
-    inst_t br1; br1.op = op_t::br; br1.bb_true = b3;
+    inst_t br1; br1.op = op_t::br; br1.set_bb_true(b3);
     fn.append_inst(b1, br1);
 
     // else: b = 10 + 20 (folded to 30)
-    inst_t k10; k10.op = op_t::const_int; k10.ty = val_ty_t::i32; k10.imm_u64 = 10u;
+    inst_t k10; k10.op = op_t::const_int; k10.ty = val_ty_t::i32; k10.set_imm_u64(10u);
     u32 v10 = fn.append_inst(b2, k10);
-    inst_t k20; k20.op = op_t::const_int; k20.ty = val_ty_t::i32; k20.imm_u64 = 20u;
+    inst_t k20; k20.op = op_t::const_int; k20.ty = val_ty_t::i32; k20.set_imm_u64(20u);
     u32 v20 = fn.append_inst(b2, k20);
-    inst_t add; add.op = op_t::add; add.ty = val_ty_t::i32; add.ops.push_back(v10); add.ops.push_back(v20);
+    inst_t add; add.op = op_t::add; add.ty = val_ty_t::i32; add.set_inline_ops(v10, v20);
     u32 v30 = fn.append_inst(b2, add);
-    inst_t st3; st3.op = op_t::store; st3.align = 4u; st3.ops.push_back(v30); st3.ops.push_back(vp1);
+    inst_t st3; st3.op = op_t::store; st3.align = 4u; st3.set_inline_ops(v30, vp1);
     fn.append_inst(b2, st3);
-    inst_t br2; br2.op = op_t::br; br2.bb_true = b3;
+    inst_t br2; br2.op = op_t::br; br2.set_bb_true(b3);
     fn.append_inst(b2, br2);
 
     // merge: return a + b
-    inst_t lda; lda.op = op_t::load; lda.ty = val_ty_t::i32; lda.align = 4u; lda.ops.push_back(va);
+    inst_t lda; lda.op = op_t::load; lda.ty = val_ty_t::i32; lda.align = 4u; lda.add_inline_op(va);
     u32 vla = fn.append_inst(b3, lda);
-    inst_t ldb; ldb.op = op_t::load; ldb.ty = val_ty_t::i32; ldb.align = 4u; ldb.ops.push_back(vp1);
+    inst_t ldb; ldb.op = op_t::load; ldb.ty = val_ty_t::i32; ldb.align = 4u; ldb.add_inline_op(vp1);
     u32 vlb = fn.append_inst(b3, ldb);
-    inst_t sum; sum.op = op_t::add; sum.ty = val_ty_t::i32; sum.ops.push_back(vla); sum.ops.push_back(vlb);
+    inst_t sum; sum.op = op_t::add; sum.ty = val_ty_t::i32; sum.set_inline_ops(vla, vlb);
     u32 vsum = fn.append_inst(b3, sum);
-    inst_t ret; ret.op = op_t::ret; ret.ops.push_back(vsum);
+    inst_t ret; ret.op = op_t::ret; ret.add_inline_op(vsum);
     fn.append_inst(b3, ret);
 
     mod.add_func(std::move(fn));
@@ -141,11 +141,11 @@ void test_gvn_dse_licm_and_inline() {
         u32 b0 = helper.add_block("entry");
         inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
         u32 vp = helper.append_inst(b0, p);
-        inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i32; c.imm_u64 = 7u;
+        inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i32; c.set_imm_u64(7u);
         u32 vc = helper.append_inst(b0, c);
-        inst_t a; a.op = op_t::add; a.ty = val_ty_t::i32; a.ops.push_back(vp); a.ops.push_back(vc);
+        inst_t a; a.op = op_t::add; a.ty = val_ty_t::i32; a.set_inline_ops(vp, vc);
         u32 va = helper.append_inst(b0, a);
-        inst_t r; r.op = op_t::ret; r.ops.push_back(va);
+        inst_t r; r.op = op_t::ret; r.add_inline_op(va);
         helper.append_inst(b0, r);
     }
     u32 helper_fid = mod.add_func(std::move(helper));
@@ -161,15 +161,15 @@ void test_gvn_dse_licm_and_inline() {
 
         inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
         u32 vn = caller.append_inst(b_ent, p);
-        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i32; c0.imm_u64 = 0u;
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i32; c0.set_imm_u64(0u);
         u32 v0 = caller.append_inst(b_ent, c0);
-        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i32; c1.imm_u64 = 1u;
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i32; c1.set_imm_u64(1u);
         u32 v1 = caller.append_inst(b_ent, c1);
-        inst_t c3; c3.op = op_t::const_int; c3.ty = val_ty_t::i32; c3.imm_u64 = 3u;
+        inst_t c3; c3.op = op_t::const_int; c3.ty = val_ty_t::i32; c3.set_imm_u64(3u);
         u32 v3 = caller.append_inst(b_ent, c3);
 
         // Call helper(n) in entry -> should inline!
-        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = helper_fid; cl.ops.push_back(vn);
+        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = helper_fid; cl.add_inline_op(vn);
         u32 vn7 = caller.append_inst(b_ent, cl);
 
         // Escaping/volatile-like alloca to test DSE (two back-to-back stores to same ptr).
@@ -177,12 +177,12 @@ void test_gvn_dse_licm_and_inline() {
         u32 gid = mod.add_global(g);
         inst_t ga; ga.op = op_t::global_addr; ga.ty = val_ty_t::ptr; ga.target_id = gid;
         u32 vgp = caller.append_inst(b_ent, ga);
-        inst_t s1; s1.op = op_t::store; s1.align = 4u; s1.ops.push_back(v1); s1.ops.push_back(vgp);
+        inst_t s1; s1.op = op_t::store; s1.align = 4u; s1.set_inline_ops(v1, vgp);
         caller.append_inst(b_ent, s1);
-        inst_t s2; s2.op = op_t::store; s2.align = 4u; s2.ops.push_back(vn7); s2.ops.push_back(vgp);
+        inst_t s2; s2.op = op_t::store; s2.align = 4u; s2.set_inline_ops(vn7, vgp);
         caller.append_inst(b_ent, s2);
 
-        inst_t br0; br0.op = op_t::br; br0.bb_true = b_loop;
+        inst_t br0; br0.op = op_t::br; br0.set_bb_true(b_loop);
         caller.append_inst(b_ent, br0);
 
         // loop:
@@ -192,29 +192,29 @@ void test_gvn_dse_licm_and_inline() {
         u32 vs = caller.append_inst(b_loop, phi_s);
 
         // Loop-invariant computation + duplicate GVN expression: (vn7 * 3) computed twice!
-        inst_t inv1; inv1.op = op_t::mul; inv1.ty = val_ty_t::i32; inv1.ops.push_back(vn7); inv1.ops.push_back(v3);
+        inst_t inv1; inv1.op = op_t::mul; inv1.ty = val_ty_t::i32; inv1.set_inline_ops(vn7, v3);
         u32 vinv1 = caller.append_inst(b_loop, inv1);
-        inst_t inv2; inv2.op = op_t::mul; inv2.ty = val_ty_t::i32; inv2.ops.push_back(v3); inv2.ops.push_back(vn7);
+        inst_t inv2; inv2.op = op_t::mul; inv2.ty = val_ty_t::i32; inv2.set_inline_ops(v3, vn7);
         u32 vinv2 = caller.append_inst(b_loop, inv2);
 
-        inst_t a1; a1.op = op_t::add; a1.ty = val_ty_t::i32; a1.ops.push_back(vs); a1.ops.push_back(vinv1);
+        inst_t a1; a1.op = op_t::add; a1.ty = val_ty_t::i32; a1.set_inline_ops(vs, vinv1);
         u32 va1 = caller.append_inst(b_loop, a1);
-        inst_t a2; a2.op = op_t::add; a2.ty = val_ty_t::i32; a2.ops.push_back(va1); a2.ops.push_back(vinv2);
+        inst_t a2; a2.op = op_t::add; a2.ty = val_ty_t::i32; a2.set_inline_ops(va1, vinv2);
         u32 vns = caller.append_inst(b_loop, a2);
 
-        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i32; ni.ops.push_back(vi); ni.ops.push_back(v1);
+        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i32; ni.set_inline_ops(vi, v1);
         u32 vni = caller.append_inst(b_loop, ni);
 
-        inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.ops.push_back(vni); cmp.ops.push_back(vn);
+        inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vni, vn);
         u32 vc = caller.append_inst(b_loop, cmp);
 
-        inst_t cbr; cbr.op = op_t::cond_br; cbr.bb_true = b_loop; cbr.bb_false = b_exit; cbr.ops.push_back(vc);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_loop, b_exit); cbr.add_inline_op(vc);
         caller.append_inst(b_loop, cbr);
 
-        caller.insts[vi].phi_in = {{b_ent, v0}, {b_loop, vni}};
-        caller.insts[vs].phi_in = {{b_ent, v0}, {b_loop, vns}};
+        caller.set_phi_in(caller.insts[vi], {{b_ent, v0}, {b_loop, vni}});
+        caller.set_phi_in(caller.insts[vs], {{b_ent, v0}, {b_loop, vns}});
 
-        inst_t ret; ret.op = op_t::ret; ret.ops.push_back(vns);
+        inst_t ret; ret.op = op_t::ret; ret.add_inline_op(vns);
         caller.append_inst(b_exit, ret);
     }
     mod.add_func(std::move(caller));
@@ -242,11 +242,11 @@ void test_parallel_and_va_arg_lowering() {
             u32 b0  = fn.add_block("entry");
             inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
             u32 vp = fn.append_inst(b0, p);
-            inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i32; c.imm_u64 = i;
+            inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i32; c.set_imm_u64(i);
             u32 vc = fn.append_inst(b0, c);
-            inst_t a; a.op = op_t::add; a.ty = val_ty_t::i32; a.ops.push_back(vp); a.ops.push_back(vc);
+            inst_t a; a.op = op_t::add; a.ty = val_ty_t::i32; a.set_inline_ops(vp, vc);
             u32 va = fn.append_inst(b0, a);
-            inst_t r; r.op = op_t::ret; r.ops.push_back(va);
+            inst_t r; r.op = op_t::ret; r.add_inline_op(va);
             fn.append_inst(b0, r);
             mod.add_func(std::move(fn));
         }
@@ -258,15 +258,15 @@ void test_parallel_and_va_arg_lowering() {
         vfn.sig.is_variadic = true;
         {
             u32 b0 = vfn.add_block("entry");
-            inst_t ap; ap.op = op_t::alloca_op; ap.ty = val_ty_t::ptr; ap.imm_u64 = 32u; ap.align = 8u;
+            inst_t ap; ap.op = op_t::alloca_op; ap.ty = val_ty_t::ptr; ap.set_imm_u64(32u); ap.align = 8u;
             u32 vap = vfn.append_inst(b0, ap);
-            inst_t vs; vs.op = op_t::va_start; vs.ops.push_back(vap);
+            inst_t vs; vs.op = op_t::va_start; vs.add_inline_op(vap);
             vfn.append_inst(b0, vs);
-            inst_t va; va.op = op_t::va_arg; va.ty = val_ty_t::i32; va.ops.push_back(vap);
+            inst_t va; va.op = op_t::va_arg; va.ty = val_ty_t::i32; va.add_inline_op(vap);
             u32 vres = vfn.append_inst(b0, va);
-            inst_t ve; ve.op = op_t::va_end; ve.ops.push_back(vap);
+            inst_t ve; ve.op = op_t::va_end; ve.add_inline_op(vap);
             vfn.append_inst(b0, ve);
-            inst_t r; r.op = op_t::ret; r.ops.push_back(vres);
+            inst_t r; r.op = op_t::ret; r.add_inline_op(vres);
             vfn.append_inst(b0, r);
         }
         mod.add_func(std::move(vfn));

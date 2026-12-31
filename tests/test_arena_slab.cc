@@ -70,11 +70,28 @@ void test_arena_basic() {
     assert(a.chunk_count() == 1);
     assert(a.bytes_mapped() == xf::arena_chunk_size);
 
-    // Release unmaps everything.
+    // Release unmaps everything (or returns standard chunks to pool).
     a.release();
     assert(a.bytes_allocated() == 0);
     assert(a.chunk_count() == 0);
     assert(a.bytes_mapped() == 0);
+
+    // Mark/rewind across multiple chunks and oversized allocations.
+    auto* keep = a.make<xf::u64>(0xdeadbeefULL);
+    auto  m1   = a.mark();
+    std::size_t bytes_at_m1  = a.bytes_allocated();
+    std::size_t chunks_at_m1 = a.chunk_count();
+    for (int i = 0; i < 4000; ++i)
+        (void)a.alloc(1024u, 16u);
+    (void)a.alloc(3u * 1024u * 1024u, 64u);
+    assert(a.chunk_count() > chunks_at_m1);
+    a.rewind(m1);
+    assert(a.bytes_allocated() == bytes_at_m1);
+    assert(a.chunk_count() == chunks_at_m1);
+    assert(*keep == 0xdeadbeefULL);
+    auto* next = a.make<xf::u64>(0xcafebabeULL);
+    assert(*keep == 0xdeadbeefULL && *next == 0xcafebabeULL);
+    a.release();
 }
 
 void test_arena_move() {

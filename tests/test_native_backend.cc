@@ -153,24 +153,24 @@ module_t make_stress_module(arch_t arch) {
     // Create 20 live values across ext_ping(va).
     std::vector<u32> live_vals;
     for (u64 k = 1u; k <= 20u; ++k) {
-        inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i64; c.imm_u64 = k * 3u;
+        inst_t c; c.op = op_t::const_int; c.ty = val_ty_t::i64; c.set_imm_u64(k * 3u);
         u32 vc = fn.append_inst(b0, c);
-        inst_t add; add.op = op_t::add; add.ty = val_ty_t::i64; add.ops.push_back(va); add.ops.push_back(vc);
+        inst_t add; add.op = op_t::add; add.ty = val_ty_t::i64; add.set_inline_ops(va, vc);
         live_vals.push_back(fn.append_inst(b0, add));
     }
 
-    inst_t call; call.op = op_t::call; call.ty = val_ty_t::i64; call.target_id = ext_fid; call.ops.push_back(va);
+    inst_t call; call.op = op_t::call; call.ty = val_ty_t::i64; call.target_id = ext_fid; call.add_inline_op(va);
     u32 acc = fn.append_inst(b0, call);
     for (u32 v : live_vals) {
-        inst_t add; add.op = op_t::add; add.ty = val_ty_t::i64; add.ops.push_back(acc); add.ops.push_back(v);
+        inst_t add; add.op = op_t::add; add.ty = val_ty_t::i64; add.set_inline_ops(acc, v);
         acc = fn.append_inst(b0, add);
     }
 
-    inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i64; c0.imm_u64 = 0u;
+    inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i64; c0.set_imm_u64(0u);
     u32 v0 = fn.append_inst(b0, c0);
-    inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i64; c1.imm_u64 = 1u;
+    inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i64; c1.set_imm_u64(1u);
     u32 v1 = fn.append_inst(b0, c1);
-    inst_t br0; br0.op = op_t::br; br0.bb_true = b1;
+    inst_t br0; br0.op = op_t::br; br0.set_bb_true(b1);
     fn.append_inst(b0, br0);
 
     // Loop with phi swap cycle (px := py, py := px).
@@ -181,20 +181,20 @@ module_t make_stress_module(arch_t arch) {
     inst_t py; py.op = op_t::phi; py.ty = val_ty_t::i64;
     u32 vy = fn.append_inst(b1, py);
 
-    inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i64; ni.ops.push_back(vi); ni.ops.push_back(v1);
+    inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i64; ni.set_inline_ops(vi, v1);
     u32 vni = fn.append_inst(b1, ni);
-    inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.ops.push_back(vni); cmp.ops.push_back(vb);
+    inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vni, vb);
     u32 vcmp = fn.append_inst(b1, cmp);
-    inst_t cbr; cbr.op = op_t::cond_br; cbr.bb_true = b1; cbr.bb_false = b2; cbr.ops.push_back(vcmp);
+    inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b1, b2); cbr.add_inline_op(vcmp);
     fn.append_inst(b1, cbr);
 
-    fn.insts[vi].phi_in = {{b0, v0}, {b1, vni}};
-    fn.insts[vx].phi_in = {{b0, acc}, {b1, vy}};
-    fn.insts[vy].phi_in = {{b0, vb}, {b1, vx}};
+    fn.set_phi_in(fn.insts[vi], {{b0, v0}, {b1, vni}});
+    fn.set_phi_in(fn.insts[vx], {{b0, acc}, {b1, vy}});
+    fn.set_phi_in(fn.insts[vy], {{b0, vb}, {b1, vx}});
 
-    inst_t sub; sub.op = op_t::sub; sub.ty = val_ty_t::i64; sub.ops.push_back(vx); sub.ops.push_back(vy);
+    inst_t sub; sub.op = op_t::sub; sub.ty = val_ty_t::i64; sub.set_inline_ops(vx, vy);
     u32 vres = fn.append_inst(b2, sub);
-    inst_t ret; ret.op = op_t::ret; ret.ops.push_back(vres);
+    inst_t ret; ret.op = op_t::ret; ret.add_inline_op(vres);
     fn.append_inst(b2, ret);
 
     mod.add_func(std::move(fn));

@@ -4,6 +4,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -314,6 +317,10 @@ std::string default_output_in(std::string_view input, std::string_view ext, cons
     return p.filename().string();
 }
 
+bool odr_probe_is_empty(void* ctx) {
+    return static_cast<xf::ir::odr_cache_t*>(ctx)->empty();
+}
+
 bool odr_probe_contains(void* ctx, xf::u64 def_hash, std::string_view canonical_sym,
                         xf::u64 lookup_digest, xf::u64 dialect_flags) {
     return static_cast<xf::ir::odr_cache_t*>(ctx)->contains(def_hash, canonical_sym, lookup_digest, dialect_flags);
@@ -325,6 +332,7 @@ void odr_probe_on_skip(void* ctx) {
 
 struct daemon_state_t {
     xf::ir::odr_cache_t                                                      odr_cache;
+    xf::shared_pp_cache_t                                                    pp_cache;
     std::mutex                                                               img_mu;
     std::unordered_map<std::string, std::shared_ptr<xf::token_image_file_t>> images;
 };
@@ -810,6 +818,11 @@ int run_compile(const std::vector<std::string>& args,
 
     xf::ir::odr_cache_t  local_odr_cache;
     xf::ir::odr_cache_t& shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
+    xf::shared_pp_cache_t  local_pp_cache;
+    local_pp_cache.enable_disk_cache       = (src_jobs.size() > 1u);
+    xf::shared_pp_cache_t* shared_pp_cache = (daemon_ctx != nullptr)
+                                                 ? &daemon_ctx->pp_cache
+                                                 : (src_jobs.size() > 1u ? &local_pp_cache : nullptr);
     bool                 use_odr_cache    = (!no_odr_cache && mode != driver_mode_t::preprocess
                                              && (src_jobs.size() > 1u || daemon_ctx != nullptr
                                                  || !odr_cache_dir.empty()));
@@ -1005,6 +1018,13 @@ int run_compile(const std::vector<std::string>& args,
                     pp_cfg.expected_image_flags = xf::xfi_df_cpp;
             }
         }
+        if (shared_pp_cache != nullptr && mode != driver_mode_t::preprocess) {
+            pp_cfg.shared_cache = shared_pp_cache;
+            if (has_image) {
+                pp_cfg.shared_state_seed = xf::hash_u64(
+                    base_cli_digest ^ base_dialect_flags ^ img_ptr->stdlib_hash());
+            }
+        }
 
         pt.start(self_rusage_who);
         auto loaded = tu_sm.load_file(input_path);
@@ -1019,13 +1039,19 @@ int run_compile(const std::vector<std::string>& args,
         for (const std::string& spec : raw_defines)
             pp.define_from_cli(spec);
 
-        std::vector<xf::token_t> toks = pp.preprocess_file(*loaded);
+        thread_local std::vector<xf::token_t> toks;
+        pp.preprocess_file_into(*loaded, toks);
         pt.stop(lex_wall_ns, lex_user_ns, self_rusage_who);
         if (print_pp_stats) {
             (*stat_stream) << "image_hits=" << pp.image_overlay_hits()
                            << " image_fallbacks=" << pp.image_fallback_count()
                            << " guard_skips=" << pp.include_guard_skips()
-                           << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0) << '\n';
+                           << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0);
+            if (shared_pp_cache != nullptr) {
+                (*stat_stream) << " xfi_replay_hits=" << shared_pp_cache->xfi_replay_hits.load()
+                               << " xfi_replay_misses=" << shared_pp_cache->xfi_replay_misses.load();
+            }
+            (*stat_stream) << '\n';
         }
         if (tu_diag.has_errors()) {
             finish(1);
@@ -1054,6 +1080,7 @@ int run_compile(const std::vector<std::string>& args,
         if (tu_odr_ok) {
             sema.set_odr_probe(xf::odr_probe_t{
                 &shared_odr_cache,
+                &odr_probe_is_empty,
                 &odr_probe_contains,
                 &odr_probe_on_skip,
                 tu_lookup_digest,
@@ -1207,6 +1234,8 @@ int run_compile(const std::vector<std::string>& args,
         nopts.debug_info = emit_debug_info;
         nopts.threads    = (effective_jobs > 1u) ? 1u : 0u;
         nopts.emit_asm   = (mode == driver_mode_t::compile_asm);
+        if (tu_odr_ok)
+            nopts.odr_cache = &shared_odr_cache;
 
         xf::backend::native_result_t nres = xf::backend::compile_native(mod, nopts);
         pt.stop(back_wall_ns, back_user_ns, self_rusage_who);
@@ -1314,7 +1343,10 @@ int run_compile(const std::vector<std::string>& args,
               << " odr_sema_skips=" << ost.sema_skips
               << " odr_ir_hits=" << ost.ir_hits
               << " odr_ir_misses=" << ost.ir_misses
-              << " odr_published=" << ost.published << '\n';
+              << " odr_published=" << ost.published
+              << " odr_cg_entries=" << ost.cg_entries
+              << " odr_cg_hits=" << ost.cg_hits
+              << " odr_cg_misses=" << ost.cg_misses << '\n';
     }
 
     if (mode != driver_mode_t::link)
@@ -1529,6 +1561,12 @@ int run_daemon_client(const std::string& sock_path, const std::vector<std::strin
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(__GLIBC__)
+    // Keep per-TU token/IR vectors in glibc heap arenas across batch/daemon TUs
+    // instead of repeatedly mmap/page-fault/munmap'ing >128 KiB buffers.
+    ::mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+    ::mallopt(M_TRIM_THRESHOLD, -1);
+#endif
     std::string              daemon_listen;
     std::string              daemon_stop;
     std::string              daemon_use;

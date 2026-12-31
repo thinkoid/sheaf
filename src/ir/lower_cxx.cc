@@ -131,7 +131,8 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
     auto        it    = m_func_by_name.find(name);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
-        if ((d->fn.body != nullptr || d->is_defaulted()) && m_mod.funcs[fid].is_declaration) {
+        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
+        if (has_def && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
                 m_pending_funcs.push_back(pending_func_t{d, pkind});
@@ -145,7 +146,7 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
     func_t fn;
     fn.name           = name;
     fn.sig            = std::move(sig);
-    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted());
+    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0);
 
     bool in_anon = false;
     if (d->parent_rec != nullptr) {
@@ -172,8 +173,10 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if ((d->fn.body != nullptr || d->is_defaulted()) && !m_lowered_funcs.contains(fid))
+    if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
+        && !m_lowered_funcs.contains(fid)) {
         m_pending_funcs.push_back(pending_func_t{d, pkind});
+    }
 
     return fid;
 }
@@ -187,7 +190,8 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
     auto        it    = m_func_by_name.find(name);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
-        if ((d->fn.body != nullptr || d->is_defaulted()) && m_mod.funcs[fid].is_declaration) {
+        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
+        if (has_def && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
                 m_pending_funcs.push_back(pending_func_t{d, pkind});
@@ -201,7 +205,7 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
     func_t fn;
     fn.name           = name;
     fn.sig            = std::move(sig);
-    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted());
+    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0);
 
     bool in_anon = false;
     if (d->parent_rec != nullptr) {
@@ -228,8 +232,10 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if ((d->fn.body != nullptr || d->is_defaulted()) && !m_lowered_funcs.contains(fid))
+    if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
+        && !m_lowered_funcs.contains(fid)) {
         m_pending_funcs.push_back(pending_func_t{d, pkind});
+    }
 
     return fid;
 }
@@ -464,14 +470,14 @@ u32 lowerer_t::ensure_nv_thunk(const vslot_t& slot) {
     if (sig.ret.kind == abi_kind_t::coerce) {
         ret_slot = emit_entry_alloca(sig.ret.size, sig.ret.align);
         ci.ty    = val_ty_t::void_ty;
-        ci.ops.push_back(ret_slot);
+        add_op(ci, ret_slot);
     } else if (sig.ret.kind == abi_kind_t::direct) {
         ci.ty = sig.ret.direct_ty;
     } else {
         ci.ty = val_ty_t::void_ty;
     }
     for (u32 a : fwd_args)
-        ci.ops.push_back(a);
+        add_op(ci, a);
 
     u32 res = emit(std::move(ci));
 
@@ -482,9 +488,9 @@ u32 lowerer_t::ensure_nv_thunk(const vslot_t& slot) {
         inst_t sel;
         sel.op = op_t::select;
         sel.ty = val_ty_t::ptr;
-        sel.ops.push_back(is_null);
-        sel.ops.push_back(res);
-        sel.ops.push_back(adj_ret);
+        add_op(sel, is_null);
+        add_op(sel, res);
+        add_op(sel, adj_ret);
         res = emit(std::move(sel));
     }
 
@@ -492,9 +498,9 @@ u32 lowerer_t::ensure_nv_thunk(const vslot_t& slot) {
     ri.op = op_t::ret;
     ri.ty = val_ty_t::void_ty;
     if (sig.ret.kind == abi_kind_t::direct)
-        ri.ops.push_back(res);
+        add_op(ri, res);
     else if (sig.ret.kind == abi_kind_t::coerce)
-        ri.ops.push_back(ret_slot);
+        add_op(ri, ret_slot);
     emit(std::move(ri));
 
     m_cur_fn = saved_fn;
@@ -574,14 +580,14 @@ u32 lowerer_t::ensure_v_thunk(const vslot_t& slot) {
     if (sig.ret.kind == abi_kind_t::coerce) {
         ret_slot = emit_entry_alloca(sig.ret.size, sig.ret.align);
         ci.ty    = val_ty_t::void_ty;
-        ci.ops.push_back(ret_slot);
+        add_op(ci, ret_slot);
     } else if (sig.ret.kind == abi_kind_t::direct) {
         ci.ty = sig.ret.direct_ty;
     } else {
         ci.ty = val_ty_t::void_ty;
     }
     for (u32 a : fwd_args)
-        ci.ops.push_back(a);
+        add_op(ci, a);
 
     u32 res = emit(std::move(ci));
 
@@ -591,9 +597,9 @@ u32 lowerer_t::ensure_v_thunk(const vslot_t& slot) {
         inst_t sel;
         sel.op = op_t::select;
         sel.ty = val_ty_t::ptr;
-        sel.ops.push_back(is_null);
-        sel.ops.push_back(res);
-        sel.ops.push_back(adj_ret);
+        add_op(sel, is_null);
+        add_op(sel, res);
+        add_op(sel, adj_ret);
         res = emit(std::move(sel));
     }
 
@@ -601,9 +607,9 @@ u32 lowerer_t::ensure_v_thunk(const vslot_t& slot) {
     ri.op = op_t::ret;
     ri.ty = val_ty_t::void_ty;
     if (sig.ret.kind == abi_kind_t::direct)
-        ri.ops.push_back(res);
+        add_op(ri, res);
     else if (sig.ret.kind == abi_kind_t::coerce)
-        ri.ops.push_back(ret_slot);
+        add_op(ri, ret_slot);
     emit(std::move(ri));
 
     m_cur_fn = saved_fn;
@@ -961,9 +967,9 @@ void lowerer_t::emit_global_ctors() {
             call.op        = op_t::call;
             call.ty        = val_ty_t::i32;
             call.target_id = atexit_fid;
-            call.ops.push_back(dptr);
-            call.ops.push_back(gaddr);
-            call.ops.push_back(dso_p);
+            add_op(call, dptr);
+            add_op(call, gaddr);
+            add_op(call, dso_p);
             emit(std::move(call));
         }
     }
@@ -992,7 +998,7 @@ void lowerer_t::run_cleanup_item(const cleanup_item_t& item) {
             ci.op        = op_t::call;
             ci.ty        = val_ty_t::void_ty;
             ci.target_id = fid;
-            ci.ops.push_back(item.obj_ptr);
+            add_op(ci, item.obj_ptr);
             emit(std::move(ci)); // destructors are implicitly noexcept during cleanup
         }
         break;
@@ -1013,7 +1019,7 @@ void lowerer_t::run_cleanup_item(const cleanup_item_t& item) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::void_ty;
         ci.target_id = fid;
-        ci.ops.push_back(item.obj_ptr);
+        add_op(ci, item.obj_ptr);
         emit(std::move(ci));
         break;
     }
@@ -1024,7 +1030,7 @@ void lowerer_t::run_cleanup_item(const cleanup_item_t& item) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::void_ty;
         ci.target_id = fid;
-        ci.ops.push_back(item.obj_ptr);
+        add_op(ci, item.obj_ptr);
         emit(std::move(ci));
         break;
     }
@@ -1074,17 +1080,20 @@ u32 lowerer_t::create_landingpad_bb() {
     m_cur_bb     = lp_bb;
 
     inst_t lp;
-    lp.op         = op_t::landingpad;
-    lp.ty         = val_ty_t::ptr;
-    lp.lp_cleanup = !m_cleanups.empty();
+    lp.op = op_t::landingpad;
+    lp.ty = val_ty_t::ptr;
+    lp.set_lp_cleanup(!m_cleanups.empty());
 
     // Add catch clauses from enclosing try frames (innermost to outermost).
+    std::vector<u32> lp_catches;
     for (std::size_t i = m_eh_frames.size(); i > 0u; --i) {
         for (u32 cg : m_eh_frames[i - 1u].catch_globals)
-            lp.catch_globals.push_back(cg);
+            lp_catches.push_back(cg);
     }
-    if (lp.catch_globals.empty())
-        lp.lp_cleanup = true;
+    if (lp_catches.empty())
+        lp.set_lp_cleanup(true);
+    else
+        cur_fn().set_catch_globals(lp, lp_catches);
 
     u32 exn_ptr = emit(std::move(lp));
     u32 sel_i32 = emit_unop(op_t::eh_selector, val_ty_t::i32, exn_ptr);
@@ -1102,8 +1111,8 @@ u32 lowerer_t::create_landingpad_bb() {
         inst_t res;
         res.op = op_t::resume;
         res.ty = val_ty_t::void_ty;
-        res.ops.push_back(exn);
-        res.ops.push_back(sel);
+        add_op(res, exn);
+        add_op(res, sel);
         emit(std::move(res));
     }
 
@@ -1120,8 +1129,8 @@ u32 lowerer_t::emit_call_or_invoke(inst_t call_ins, bool can_throw) {
     u32 norm_bb = cur_fn().add_block("inv_ok");
 
     call_ins.op       = op_t::invoke;
-    call_ins.bb_true  = norm_bb;
-    call_ins.bb_false = lpad_bb;
+    call_ins.set_bb_true(norm_bb);
+    call_ins.set_bb_false(lpad_bb);
     u32 res           = emit(std::move(call_ins));
 
     m_cur_bb = norm_bb;
@@ -1266,8 +1275,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 ci.op        = op_t::call;
                 ci.ty        = val_ty_t::void_ty;
                 ci.target_id = cid;
-                ci.ops.push_back(bptr);
-                ci.ops.push_back(sb);
+                add_op(ci, bptr);
+                add_op(ci, sb);
                 emit_call_or_invoke(std::move(ci));
             } else if (vb->default_ctor != nullptr) {
                 lower_construct_at(bptr, vb->default_ctor, {}, true);
@@ -1320,10 +1329,10 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 ci.op        = op_t::call;
                 ci.ty        = val_ty_t::void_ty;
                 ci.target_id = cid;
-                ci.ops.push_back(bptr);
+                add_op(ci, bptr);
                 if (sub_vtt != invalid_id)
-                    ci.ops.push_back(sub_vtt);
-                ci.ops.push_back(sb);
+                    add_op(ci, sub_vtt);
+                add_op(ci, sb);
                 emit_call_or_invoke(std::move(ci));
             } else if (!b->is_empty && b->size > 0u) {
                 emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, b->size), b->align);
@@ -1427,8 +1436,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 cc.op        = op_t::call;
                 cc.ty        = val_ty_t::void_ty;
                 cc.target_id = cid;
-                cc.ops.push_back(fptr);
-                cc.ops.push_back(sf);
+                add_op(cc, fptr);
+                add_op(cc, sf);
                 emit_call_or_invoke(std::move(cc));
             } else if (!(f.type->is_record() && f.type->record != nullptr && f.type->record->is_empty)) {
                 emit_memcpy(fptr, sf, emit_const_int(val_ty_t::i64, std::max<u64>(1u, f.type->size)), f.type->align);
@@ -1493,7 +1502,7 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
         c1.op        = op_t::call;
         c1.ty        = val_ty_t::void_ty;
         c1.target_id = d1;
-        c1.ops.push_back(m_this_val);
+        add_op(c1, m_this_val);
         emit(std::move(c1));
 
         u32    del = ensure_rt_func("_ZdlPv", make_rt_sig(val_ty_t::void_ty, {val_ty_t::ptr}));
@@ -1501,7 +1510,7 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
         c2.op        = op_t::call;
         c2.ty        = val_ty_t::void_ty;
         c2.target_id = del;
-        c2.ops.push_back(m_this_val);
+        add_op(c2, m_this_val);
         emit(std::move(c2));
 
         finish_fn_blocks();
@@ -1515,14 +1524,14 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
         c1.op        = op_t::call;
         c1.ty        = val_ty_t::void_ty;
         c1.target_id = d2;
-        c1.ops.push_back(m_this_val);
+        add_op(c1, m_this_val);
         if (rec->has_virtual_bases) {
             u32    ztt_gid = ensure_vtt(rec);
             inst_t ga;
             ga.op        = op_t::global_addr;
             ga.ty        = val_ty_t::ptr;
             ga.target_id = ztt_gid;
-            c1.ops.push_back(emit(std::move(ga)));
+            add_op(c1, emit(std::move(ga)));
         }
         emit(std::move(c1));
 
@@ -1535,7 +1544,7 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
                 c2.op        = op_t::call;
                 c2.ty        = val_ty_t::void_ty;
                 c2.target_id = vd2;
-                c2.ops.push_back(bptr);
+                add_op(c2, bptr);
                 emit(std::move(c2));
             }
         }
@@ -1588,7 +1597,7 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
                 ci.op        = op_t::call;
                 ci.ty        = val_ty_t::void_ty;
                 ci.target_id = df;
-                ci.ops.push_back(fp);
+                add_op(ci, fp);
                 emit(std::move(ci));
             }
         }
@@ -1606,12 +1615,12 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::void_ty;
         ci.target_id = bd2;
-        ci.ops.push_back(bp);
+        add_op(ci, bp);
         if (bs.base->has_virtual_bases) {
             u32 sub_vtt = m_vtt_val != invalid_id
                               ? emit_gep_bytes(m_vtt_val, emit_const_int(val_ty_t::i64, 8u))
                               : emit_null_ptr();
-            ci.ops.push_back(sub_vtt);
+            add_op(ci, sub_vtt);
         }
         emit(std::move(ci));
     }
@@ -1649,9 +1658,9 @@ u32 lowerer_t::lower_construct_at(u32                      dst_ptr,
     ci.op        = op_t::call;
     ci.ty        = val_ty_t::void_ty;
     ci.target_id = cid;
-    ci.ops.push_back(dst_ptr);
+    add_op(ci, dst_ptr);
     if (has_vtt)
-        ci.ops.push_back(vtt_ptr != invalid_id ? vtt_ptr : emit_null_ptr());
+        add_op(ci, vtt_ptr != invalid_id ? vtt_ptr : emit_null_ptr());
 
     u32 sig_off    = has_vtt ? 2u : 1u;
     u32 total_args = std::max<u32>(static_cast<u32>(args.size()), ctor->type->fn.param_count);
@@ -1664,19 +1673,28 @@ u32 lowerer_t::lower_construct_at(u32                      dst_ptr,
         type_t*          pty = (i < ctor->type->fn.param_count) ? ctor->type->fn.params[i] : arg->type;
         const abi_arg_t& pa  = sig.params[i + sig_off];
         if (pty->is_reference()) {
-            ci.ops.push_back(lower_ref_init_addr(arg, pty));
+            add_op(ci, lower_ref_init_addr(arg, pty));
         } else if (pa.kind == abi_kind_t::direct) {
             u32 v = lower_expr(arg);
-            ci.ops.push_back(emit_cast(v, arg->type, pty));
+            add_op(ci, emit_cast(v, arg->type, pty));
+        } else if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
+            u32 tmp = emit_entry_alloca(pa.size, pa.align);
+            if (m_tu.cpp_mode && pty->is_record() && pty->record != nullptr
+                && (!pty->record->is_trivially_copyable || !pty->record->is_trivially_destructible)) {
+                lower_local_init(tmp, pty, arg);
+                push_obj_cleanup(tmp, pty->record, false, true);
+            } else {
+                u32 src_p = lower_expr(arg);
+                if (pty->is_member_func_ptr())
+                    src_p = emit_cast(src_p, arg->type, pty);
+                emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
+            }
+            add_op(ci, tmp);
         } else {
             u32 src_p = lower_expr(arg);
-            if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
-                u32 tmp = emit_entry_alloca(pa.size, pa.align);
-                emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
-                ci.ops.push_back(tmp);
-            } else {
-                ci.ops.push_back(src_p);
-            }
+            if (pty->is_member_func_ptr())
+                src_p = emit_cast(src_p, arg->type, pty);
+            add_op(ci, src_p);
         }
     }
 
@@ -1706,9 +1724,9 @@ u32 lowerer_t::lower_derived_to_base_ptr(u32            ptr_val,
         inst_t sel;
         sel.op = op_t::select;
         sel.ty = val_ty_t::ptr;
-        sel.ops.push_back(is_null);
-        sel.ops.push_back(emit_null_ptr());
-        sel.ops.push_back(adj);
+        add_op(sel, is_null);
+        add_op(sel, emit_null_ptr());
+        add_op(sel, adj);
         return emit(std::move(sel));
     }
 
@@ -1915,9 +1933,9 @@ u32 lowerer_t::try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::
             inst_t sel;
             sel.op = op_t::select;
             sel.ty = val_ty_t::i64;
-            sel.ops.push_back(is_long);
-            sel.ops.push_back(long_sz);
-            sel.ops.push_back(short_sz);
+            add_op(sel, is_long);
+            add_op(sel, long_sz);
+            add_op(sel, short_sz);
             return emit(std::move(sel));
         };
         auto emit_str_data = [&]() -> u32 {
@@ -1928,9 +1946,9 @@ u32 lowerer_t::try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::
             inst_t sel;
             sel.op = op_t::select;
             sel.ty = val_ty_t::ptr;
-            sel.ops.push_back(is_long);
-            sel.ops.push_back(long_p);
-            sel.ops.push_back(short_p);
+            add_op(sel, is_long);
+            add_op(sel, long_p);
+            add_op(sel, short_p);
             return emit(std::move(sel));
         };
 
@@ -2036,9 +2054,9 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
             vcall.sig_id    = sid;
             vcall.target_id = ensure_func(m);
             vcall.ty        = sig.ret.kind == abi_kind_t::direct ? sig.ret.direct_ty : val_ty_t::void_ty;
-            vcall.ops.push_back(this_ptr);
+            add_op(vcall, this_ptr);
             for (u32 av : arg_vals)
-                vcall.ops.push_back(av);
+                add_op(vcall, av);
             u32 slow_v  = emit_call_or_invoke(std::move(vcall), (m->type->flags & tyf_noexcept) == 0);
             u32 eq_cond = emit_binop(op_t::icmp_eq, val_ty_t::i1, fast_v, slow_v);
             u32 ok_bb   = cur_fn().add_block("std_fast_ok");
@@ -2074,7 +2092,7 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
         u32 slot_p   = slot_off == 0u ? vptr : emit_gep_bytes(vptr, emit_const_int(val_ty_t::i64, slot_off));
         u32 fn_ptr   = emit_load(val_ty_t::ptr, slot_p, 8u);
         call_ins.target_id = invalid_id;
-        call_ins.ops.push_back(fn_ptr);
+        add_op(call_ins, fn_ptr);
     } else if (m->is_dtor()) {
         call_ins.target_id = ensure_dtor(m, dtor_kind_t::complete);
     } else {
@@ -2087,7 +2105,7 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
                           ? ret_slot_override
                           : emit_entry_alloca(sig.ret.size, sig.ret.align);
         call_ins.ty = val_ty_t::void_ty;
-        call_ins.ops.push_back(ret_slot);
+        add_op(call_ins, ret_slot);
     } else if (sig.ret.kind == abi_kind_t::direct) {
         call_ins.ty = sig.ret.direct_ty;
     } else {
@@ -2095,10 +2113,10 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
     }
 
     if (!is_static)
-        call_ins.ops.push_back(this_ptr);
+        add_op(call_ins, this_ptr);
 
     for (u32 av : arg_vals)
-        call_ins.ops.push_back(av);
+        add_op(call_ins, av);
 
     bool can_throw = (m->type->flags & tyf_noexcept) == 0;
     u32  res       = emit_call_or_invoke(std::move(call_ins), can_throw);
@@ -2163,29 +2181,41 @@ u32 lowerer_t::lower_member_ptr_call(const expr_t*            mpop,
     ci.op        = op_t::call;
     ci.sig_id    = sid;
     ci.target_id = invalid_id;
-    ci.ops.push_back(callee_p);
+    add_op(ci, callee_p);
 
     u32 ret_slot = invalid_id;
     if (sig.ret.kind == abi_kind_t::sret || sig.ret.kind == abi_kind_t::coerce) {
         ret_slot = emit_entry_alloca(sig.ret.size, sig.ret.align);
         ci.ty    = val_ty_t::void_ty;
-        ci.ops.push_back(ret_slot);
+        add_op(ci, ret_slot);
     } else if (sig.ret.kind == abi_kind_t::direct) {
         ci.ty = sig.ret.direct_ty;
     } else {
         ci.ty = val_ty_t::void_ty;
     }
 
-    ci.ops.push_back(adj_this);
+    add_op(ci, adj_this);
     for (std::size_t i = 0; i < args.size(); ++i) {
         type_t*          pty = (i < fn_ty->fn.param_count) ? fn_ty->fn.params[i] : args[i]->type;
         const abi_arg_t& pa  = sig.params[i + 1u];
-        if (pty->is_reference())
-            ci.ops.push_back(lower_ref_init_addr(args[i], pty));
-        else if (pa.kind == abi_kind_t::direct)
-            ci.ops.push_back(emit_cast(lower_expr(args[i]), args[i]->type, pty));
-        else
-            ci.ops.push_back(lower_expr(args[i]));
+        if (pty->is_reference()) {
+            add_op(ci, lower_ref_init_addr(args[i], pty));
+        } else if (pa.kind == abi_kind_t::direct) {
+            add_op(ci, emit_cast(lower_expr(args[i]), args[i]->type, pty));
+        } else if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
+            u32 tmp = emit_entry_alloca(pa.size, pa.align);
+            if (m_tu.cpp_mode && pty->is_record() && pty->record != nullptr
+                && (!pty->record->is_trivially_copyable || !pty->record->is_trivially_destructible)) {
+                lower_local_init(tmp, pty, args[i]);
+                push_obj_cleanup(tmp, pty->record, false, true);
+            } else {
+                u32 src_p = lower_expr(args[i]);
+                emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
+            }
+            add_op(ci, tmp);
+        } else {
+            add_op(ci, lower_expr(args[i]));
+        }
     }
 
     u32 res = emit_call_or_invoke(std::move(ci), (fn_ty->flags & tyf_noexcept) == 0);
@@ -2269,10 +2299,10 @@ u32 lowerer_t::lower_dynamic_cast(const expr_t* e) {
     ci.op        = op_t::call;
     ci.ty        = val_ty_t::ptr;
     ci.target_id = dc_fid;
-    ci.ops.push_back(src_ptr);
-    ci.ops.push_back(s_ti_p);
-    ci.ops.push_back(d_ti_p);
-    ci.ops.push_back(emit_const_int(val_ty_t::i64, static_cast<u64>(hint)));
+    add_op(ci, src_ptr);
+    add_op(ci, s_ti_p);
+    add_op(ci, d_ti_p);
+    add_op(ci, emit_const_int(val_ty_t::i64, static_cast<u64>(hint)));
     u32 res = emit(std::move(ci));
     emit_store(res, slot, 8u);
 
@@ -2353,7 +2383,7 @@ u32 lowerer_t::lower_new_expr(const expr_t* e) {
             ci.op        = op_t::call;
             ci.ty        = val_ty_t::ptr;
             ci.target_id = nw;
-            ci.ops.push_back(emit_const_int(val_ty_t::i64, es));
+            add_op(ci, emit_const_int(val_ty_t::i64, es));
             ptr = emit_call_or_invoke(std::move(ci), true);
         }
 
@@ -2378,7 +2408,7 @@ u32 lowerer_t::lower_new_expr(const expr_t* e) {
     ci.op        = op_t::call;
     ci.ty        = val_ty_t::ptr;
     ci.target_id = na;
-    ci.ops.push_back(bytes);
+    add_op(ci, bytes);
     u32 raw_p = emit_call_or_invoke(std::move(ci), true);
 
     u32 elem_base = raw_p;
@@ -2439,8 +2469,8 @@ u32 lowerer_t::lower_delete_expr(const expr_t* e) {
             ci.ty        = val_ty_t::void_ty;
             ci.sig_id    = sid;
             ci.target_id = invalid_id;
-            ci.ops.push_back(d0p);
-            ci.ops.push_back(ptr);
+            add_op(ci, d0p);
+            add_op(ci, ptr);
             emit(std::move(ci));
         } else {
             if (dtor != nullptr && dtor->parent_rec != nullptr && !dtor->parent_rec->is_trivially_destructible) {
@@ -2449,7 +2479,7 @@ u32 lowerer_t::lower_delete_expr(const expr_t* e) {
                 dc.op        = op_t::call;
                 dc.ty        = val_ty_t::void_ty;
                 dc.target_id = d1;
-                dc.ops.push_back(ptr);
+                add_op(dc, ptr);
                 emit(std::move(dc));
             }
             u32    del = ensure_rt_func("_ZdlPv", make_rt_sig(val_ty_t::void_ty, {val_ty_t::ptr}));
@@ -2457,7 +2487,7 @@ u32 lowerer_t::lower_delete_expr(const expr_t* e) {
             fc.op        = op_t::call;
             fc.ty        = val_ty_t::void_ty;
             fc.target_id = del;
-            fc.ops.push_back(ptr);
+            add_op(fc, ptr);
             emit(std::move(fc));
         }
     } else {
@@ -2488,7 +2518,7 @@ u32 lowerer_t::lower_delete_expr(const expr_t* e) {
             dc.op        = op_t::call;
             dc.ty        = val_ty_t::void_ty;
             dc.target_id = d1;
-            dc.ops.push_back(ep);
+            add_op(dc, ep);
             emit(std::move(dc));
             emit_br(cond_bb);
 
@@ -2500,7 +2530,7 @@ u32 lowerer_t::lower_delete_expr(const expr_t* e) {
         fc.op        = op_t::call;
         fc.ty        = val_ty_t::void_ty;
         fc.target_id = da;
-        fc.ops.push_back(free_p);
+        add_op(fc, free_p);
         emit(std::move(fc));
     }
 
@@ -2536,7 +2566,7 @@ u32 lowerer_t::lower_throw_expr(const expr_t* e) {
     ac.op        = op_t::call;
     ac.ty        = val_ty_t::ptr;
     ac.target_id = alloc_f;
-    ac.ops.push_back(emit_const_int(val_ty_t::i64, exn_sz));
+    add_op(ac, emit_const_int(val_ty_t::i64, exn_sz));
     u32 buf = emit(std::move(ac));
 
     // Guard exception buffer against throws during copy-construction of the exception object.
@@ -2573,9 +2603,9 @@ u32 lowerer_t::lower_throw_expr(const expr_t* e) {
     tc.op        = op_t::call;
     tc.ty        = val_ty_t::void_ty;
     tc.target_id = thr_f;
-    tc.ops.push_back(buf);
-    tc.ops.push_back(zti_p);
-    tc.ops.push_back(dtor_p);
+    add_op(tc, buf);
+    add_op(tc, zti_p);
+    add_op(tc, dtor_p);
     emit_call_or_invoke(std::move(tc), true);
 
     inst_t un;
@@ -2649,7 +2679,7 @@ void lowerer_t::lower_try_stmt(const stmt_t* s) {
         bc.op        = op_t::call;
         bc.ty        = val_ty_t::ptr;
         bc.target_id = begin_catch_f;
-        bc.ops.push_back(exn);
+        add_op(bc, exn);
         u32 caught_p = emit(std::move(bc));
 
         u32 prev_depth = m_scope_depth++;
@@ -2673,8 +2703,8 @@ void lowerer_t::lower_try_stmt(const stmt_t* s) {
                     cc.op        = op_t::call;
                     cc.ty        = val_ty_t::void_ty;
                     cc.target_id = ccid;
-                    cc.ops.push_back(slot);
-                    cc.ops.push_back(caught_p);
+                    add_op(cc, slot);
+                    add_op(cc, caught_p);
                     emit_call_or_invoke(std::move(cc));
                 } else {
                     emit_memcpy(slot, caught_p, emit_const_int(val_ty_t::i64, pty->size), pty->align);
@@ -2710,8 +2740,8 @@ void lowerer_t::lower_try_stmt(const stmt_t* s) {
         inst_t res;
         res.op = op_t::resume;
         res.ty = val_ty_t::void_ty;
-        res.ops.push_back(exn);
-        res.ops.push_back(sl);
+        add_op(res, exn);
+        add_op(res, sl);
         emit(std::move(res));
     }
 
@@ -2753,9 +2783,9 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
     inst_t al;
     al.op    = op_t::atomic_load;
     al.ty    = val_ty_t::i8;
-    al.order = mem_order_t::acquire;
+    al.set_order(mem_order_t::acquire);
     al.align = 8u;
-    al.ops.push_back(guard_p);
+    add_op(al, guard_p);
     u32 gbyte   = emit(std::move(al));
     u32 bit0    = emit_binop(op_t::and_op, val_ty_t::i8, gbyte, emit_const_int(val_ty_t::i8, 1u));
     u32 not_ini = emit_binop(op_t::icmp_eq, val_ty_t::i1, bit0, emit_const_int(val_ty_t::i8, 0u));
@@ -2772,7 +2802,7 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
     ac.op        = op_t::call;
     ac.ty        = val_ty_t::i32;
     ac.target_id = acq_fid;
-    ac.ops.push_back(guard_p);
+    add_op(ac, guard_p);
     u32 got      = emit(std::move(ac));
     u32 do_init  = emit_binop(op_t::icmp_ne, val_ty_t::i1, got, emit_const_int(val_ty_t::i32, 0u));
     emit_cond_br(do_init, init_bb, done_bb);
@@ -2820,9 +2850,9 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
         ax.op        = op_t::call;
         ax.ty        = val_ty_t::i32;
         ax.target_id = atexit_fid;
-        ax.ops.push_back(dptr);
-        ax.ops.push_back(vaddr);
-        ax.ops.push_back(dso_p);
+        add_op(ax, dptr);
+        add_op(ax, vaddr);
+        add_op(ax, dso_p);
         emit(std::move(ax));
     }
 
@@ -2831,10 +2861,100 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
     rc.op        = op_t::call;
     rc.ty        = val_ty_t::void_ty;
     rc.target_id = rel_fid;
-    rc.ops.push_back(guard_p);
+    add_op(rc, guard_p);
     emit(std::move(rc));
     emit_br(done_bb);
 
+    m_cur_bb = done_bb;
+}
+
+void lowerer_t::lower_local_tls_cxx(decl_t* d) {
+    std::string gname = mangle_decl(d, m_interner) + ".tls." + std::to_string(m_static_counter++);
+    global_t    g;
+    g.name      = gname;
+    g.linkage   = linkage_t::internal;
+    g.tls       = tls_model_t::local_exec;
+    g.is_const  = false;
+    g.byte_size = std::max<u64>(1u, d->type->size);
+    g.align     = d->align_override > 0 ? d->align_override : std::max<u32>(1u, d->type->align);
+    u32 gid     = m_mod.add_global(std::move(g));
+    m_global_map[d] = gid;
+
+    bool needs_dtor = d->type->is_record() && d->type->record != nullptr && !d->type->record->is_trivially_destructible;
+    if (d->init != nullptr && is_const_init_expr(d->type, d->init) && !needs_dtor) {
+        fill_global_init(gid, d->type, d->init);
+        return;
+    }
+    if (d->init == nullptr && !needs_dtor
+        && !(d->type->is_record() && d->type->record != nullptr && d->type->record->default_ctor != nullptr)) {
+        return;
+    }
+
+    // Per-thread 1-byte init guard in .tbss (no cross-thread synchronization needed!).
+    global_t gg;
+    gg.name      = gname + ".guard";
+    gg.linkage   = linkage_t::internal;
+    gg.tls       = tls_model_t::local_exec;
+    gg.byte_size = 1u;
+    gg.align     = 1u;
+    u32 ggid     = m_mod.add_global(std::move(gg));
+
+    inst_t gga;
+    gga.op        = op_t::global_addr;
+    gga.ty        = val_ty_t::ptr;
+    gga.target_id = ggid;
+    u32 guard_p   = emit(std::move(gga));
+
+    u32 gbyte   = emit_load(val_ty_t::i8, guard_p, 1u);
+    u32 not_ini = emit_binop(op_t::icmp_eq, val_ty_t::i1, gbyte, emit_const_int(val_ty_t::i8, 0u));
+
+    u32 init_bb = cur_fn().add_block("tls_init");
+    u32 done_bb = cur_fn().add_block("tls_done");
+    emit_cond_br(not_ini, init_bb, done_bb);
+
+    m_cur_bb = init_bb;
+    emit_store(emit_const_int(val_ty_t::i8, 1u), guard_p, 1u);
+
+    inst_t vga;
+    vga.op        = op_t::global_addr;
+    vga.ty        = val_ty_t::ptr;
+    vga.target_id = gid;
+    u32 vaddr     = emit(std::move(vga));
+
+    if (d->init != nullptr) {
+        lower_local_init(vaddr, d->type, d->init);
+        emit_temp_cleanups();
+    } else if (d->type->is_record() && d->type->record->default_ctor != nullptr) {
+        lower_construct_at(vaddr, d->type->record->default_ctor, {});
+    }
+
+    if (needs_dtor && d->type->record->dtor != nullptr) {
+        u32    atexit_fid = ensure_rt_func("__cxa_thread_atexit",
+                                           make_rt_sig(val_ty_t::i32, {val_ty_t::ptr, val_ty_t::ptr, val_ty_t::ptr}));
+        u32    dso_gid    = ensure_rt_global("__dso_handle", false, 1u, 1u, visibility_t::hidden_vis);
+        inst_t fa;
+        fa.op        = op_t::func_addr;
+        fa.ty        = val_ty_t::ptr;
+        fa.target_id = ensure_dtor(d->type->record->dtor, dtor_kind_t::complete);
+        u32 dptr     = emit(std::move(fa));
+
+        inst_t da;
+        da.op        = op_t::global_addr;
+        da.ty        = val_ty_t::ptr;
+        da.target_id = dso_gid;
+        u32 dso_p    = emit(std::move(da));
+
+        inst_t ax;
+        ax.op        = op_t::call;
+        ax.ty        = val_ty_t::i32;
+        ax.target_id = atexit_fid;
+        add_op(ax, dptr);
+        add_op(ax, vaddr);
+        add_op(ax, dso_p);
+        emit(std::move(ax));
+    }
+
+    emit_br(done_bb);
     m_cur_bb = done_bb;
 }
 
@@ -2920,9 +3040,9 @@ u32 lowerer_t::lower_cxx_expr(const expr_t* e) {
         inst_t sel;
         sel.op = op_t::select;
         sel.ty = val_ty_t::ptr;
-        sel.ops.push_back(is_null);
-        sel.ops.push_back(emit_null_ptr());
-        sel.ops.push_back(adj);
+        add_op(sel, is_null);
+        add_op(sel, emit_null_ptr());
+        add_op(sel, adj);
         return emit(std::move(sel));
     }
 

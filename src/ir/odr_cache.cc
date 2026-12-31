@@ -91,30 +91,11 @@ odr_func_t to_odr_func(const func_t& f) {
     r.personality_fn = f.personality_fn;
     r.sig            = to_odr_abi_sig(f.sig);
     r.blocks         = f.blocks;
-    r.insts.reserve(f.insts.size());
-    for (const inst_t& ins : f.insts) {
-        odr_inst_t oi;
-        oi.id            = ins.id;
-        oi.op            = ins.op;
-        oi.ty            = ins.ty;
-        oi.flags         = ins.flags;
-        oi.align         = ins.align;
-        oi.block_id      = ins.block_id;
-        oi.order         = ins.order;
-        oi.rmw           = ins.rmw;
-        oi.ops.assign(ins.ops.begin(), ins.ops.end());
-        oi.imm_u64       = ins.imm_u64;
-        oi.imm_f64       = ins.imm_f64;
-        oi.target_id     = ins.target_id;
-        oi.bb_true       = ins.bb_true;
-        oi.bb_false      = ins.bb_false;
-        oi.sig_id        = ins.sig_id;
-        oi.phi_in        = ins.phi_in;
-        oi.cases         = ins.cases;
-        oi.catch_globals = ins.catch_globals;
-        oi.lp_cleanup    = ins.lp_cleanup;
-        r.insts.push_back(std::move(oi));
-    }
+    r.insts          = f.insts;
+    r.op_pool        = f.op_pool;
+    r.phi_pool       = f.phi_pool;
+    r.switch_pool    = f.switch_pool;
+    r.catch_pool     = f.catch_pool;
     return r;
 }
 
@@ -135,17 +116,20 @@ std::string dump_func_impl(const FuncT&    fn,
     for (const block_t& bb : fn.blocks) {
         os << "bb" << bb.id << ":\n";
         for (u32 iid : bb.insts) {
-            const auto& ins = fn.insts[iid];
+            const inst_t& ins = fn.insts[iid];
             os << "  %" << ins.id << "=" << static_cast<u32>(ins.op)
                << ":" << static_cast<u32>(ins.ty)
-               << " f=" << ins.flags << " a=" << ins.align
-               << " o=" << static_cast<u32>(ins.order) << " r=" << static_cast<u32>(ins.rmw);
-            for (u32 opv : ins.ops)
+               << " f=" << static_cast<u32>(ins.flags) << " a=" << ins.align;
+            if (ins.op == op_t::atomic_load || ins.op == op_t::atomic_store
+                || ins.op == op_t::atomic_rmw || ins.op == op_t::atomic_cas || ins.op == op_t::fence) {
+                os << " o=" << static_cast<u32>(ins.order()) << " r=" << static_cast<u32>(ins.rmw());
+            }
+            for (u32 opv : fn.inst_ops(ins))
                 os << " %" << opv;
             if (ins.op == op_t::const_int || ins.op == op_t::alloca_op)
-                os << " i=" << ins.imm_u64;
+                os << " i=" << ins.imm_u64();
             if (ins.op == op_t::const_float)
-                os << " fp=" << ins.imm_f64;
+                os << " fp=" << ins.imm_f64();
             if (ins.op == op_t::param)
                 os << " p=" << ins.target_id;
             else if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
@@ -155,21 +139,27 @@ std::string dump_func_impl(const FuncT&    fn,
                        && ins.target_id != invalid_id) {
                 os << " gl@" << resolve_gl(ins.target_id);
             }
-            if (ins.sig_id != invalid_id) {
+            if ((ins.op == op_t::call || ins.op == op_t::invoke) && ins.sig_id != invalid_id) {
                 os << " sig=";
                 dump_abi_sig(os, resolve_sig(ins.sig_id));
             }
-            if (ins.bb_true != invalid_id)
-                os << " t=" << ins.bb_true;
-            if (ins.bb_false != invalid_id)
-                os << " f=" << ins.bb_false;
-            for (const phi_incoming_t& pi : ins.phi_in)
-                os << " [%" << pi.val_id << ",bb" << pi.block_id << "]";
-            for (const switch_case_t& sc : ins.cases)
-                os << " (" << sc.value << "->bb" << sc.block_id << ")";
+            if (ins.op == op_t::br || ins.op == op_t::cond_br || ins.op == op_t::invoke
+                || ins.op == op_t::switch_op) {
+                os << " t=" << ins.bb_true();
+            }
+            if (ins.op == op_t::cond_br || ins.op == op_t::invoke)
+                os << " f=" << ins.bb_false();
+            if (ins.op == op_t::phi) {
+                for (const phi_incoming_t& pi : fn.phi_in(ins))
+                    os << " [%" << pi.val_id << ",bb" << pi.block_id << "]";
+            }
+            if (ins.op == op_t::switch_op) {
+                for (const switch_case_t& sc : fn.switch_cases(ins))
+                    os << " (" << sc.value << "->bb" << sc.block_id << ")";
+            }
             if (ins.op == op_t::landingpad) {
-                os << " lp=" << (ins.lp_cleanup ? 1 : 0);
-                for (u32 cg : ins.catch_globals)
+                os << " lp=" << (ins.lp_cleanup() ? 1 : 0);
+                for (u32 cg : fn.catch_globals(ins))
                     os << " c@" << resolve_gl(cg);
             }
             os << "\n";
@@ -204,7 +194,7 @@ std::string odr_cache_t::make_sym_key(std::string_view sym, u64 lookup_digest, u
 
 bool odr_cache_t::contains(u64 def_hash, std::string_view canonical_sym,
                            u64 lookup_digest, u64 dialect_flags) const {
-    if (def_hash == 0u || canonical_sym.empty())
+    if (empty() || def_hash == 0u || canonical_sym.empty())
         return false;
 
     odr_key_t key{def_hash, std::string(canonical_sym), lookup_digest, dialect_flags};
@@ -214,7 +204,7 @@ bool odr_cache_t::contains(u64 def_hash, std::string_view canonical_sym,
 }
 
 std::shared_ptr<const odr_entry_t> odr_cache_t::lookup(const odr_key_t& key) const {
-    if (key.template_def_hash == 0u || key.canonical_sym.empty())
+    if (empty() || key.template_def_hash == 0u || key.canonical_sym.empty())
         return nullptr;
 
     std::shared_lock lk(m_mu);
@@ -272,11 +262,12 @@ void odr_cache_t::publish_from_module(const module_t&                           
             if (ins.op == op_t::global_addr || ins.op == op_t::eh_typeid) {
                 if (ins.target_id >= mod.globals.size()
                     || !mod.globals[ins.target_id].is_declaration
-                    || mod.globals[ins.target_id].linkage == linkage_t::internal) {
+                    || mod.globals[ins.target_id].linkage == linkage_t::internal
+                    || mod.globals[ins.target_id].tls != tls_model_t::none) {
                     ok = false;
                 }
             } else if (ins.op == op_t::landingpad) {
-                for (u32 cg : ins.catch_globals) {
+                for (u32 cg : fn.catch_globals(ins)) {
                     if (cg >= mod.globals.size()
                         || !mod.globals[cg].is_declaration
                         || mod.globals[cg].linkage == linkage_t::internal) {
@@ -408,7 +399,7 @@ void odr_cache_t::publish_from_module(const module_t&                           
         if (ent->func.personality_fn != invalid_id)
             ent->func.personality_fn = map_fn(ent->func.personality_fn);
 
-        for (odr_inst_t& ins : ent->func.insts) {
+        for (inst_t& ins : ent->func.insts) {
             if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
                 && ins.target_id != invalid_id) {
                 ins.target_id = map_fn(ins.target_id);
@@ -416,10 +407,10 @@ void odr_cache_t::publish_from_module(const module_t&                           
                        && ins.target_id != invalid_id) {
                 ins.target_id = map_gl(ins.target_id);
             } else if (ins.op == op_t::landingpad) {
-                for (u32& cg : ins.catch_globals)
+                for (u32& cg : ent->func.catch_globals(ins))
                     cg = map_gl(cg);
             }
-            if (ins.sig_id != invalid_id)
+            if ((ins.op == op_t::call || ins.op == op_t::invoke) && ins.sig_id != invalid_id)
                 ins.sig_id = map_sig(ins.sig_id);
         }
 
@@ -451,10 +442,16 @@ odr_stats_t odr_cache_t::stats() const noexcept {
         std::shared_lock lk(m_mu);
         st.entries = static_cast<u64>(m_entries.size());
     }
+    {
+        std::shared_lock lk(m_cg_mu);
+        st.cg_entries = static_cast<u64>(m_compiled.size());
+    }
     st.sema_skips = m_sema_skips.load(std::memory_order_relaxed);
     st.ir_hits    = m_ir_hits.load(std::memory_order_relaxed);
     st.ir_misses  = m_ir_misses.load(std::memory_order_relaxed);
     st.published  = m_published.load(std::memory_order_relaxed);
+    st.cg_hits    = m_cg_hits.load(std::memory_order_relaxed);
+    st.cg_misses  = m_cg_misses.load(std::memory_order_relaxed);
 
     return st;
 }
@@ -513,39 +510,19 @@ func_t odr_to_func(const odr_func_t& f, u32 fid) {
     r.personality_fn = f.personality_fn;
     r.sig            = odr_to_abi_sig(f.sig);
     r.blocks         = f.blocks;
-    r.insts.reserve(f.insts.size());
-    for (const odr_inst_t& oi : f.insts) {
-        inst_t ins;
-        ins.id            = oi.id;
-        ins.op            = oi.op;
-        ins.ty            = oi.ty;
-        ins.flags         = oi.flags;
-        ins.align         = oi.align;
-        ins.block_id      = oi.block_id;
-        ins.order         = oi.order;
-        ins.rmw           = oi.rmw;
-        for (u32 opv : oi.ops)
-            ins.ops.push_back(opv);
-        ins.imm_u64       = oi.imm_u64;
-        ins.imm_f64       = oi.imm_f64;
-        ins.target_id     = oi.target_id;
-        ins.bb_true       = oi.bb_true;
-        ins.bb_false      = oi.bb_false;
-        ins.sig_id        = oi.sig_id;
-        ins.phi_in        = oi.phi_in;
-        ins.cases         = oi.cases;
-        ins.catch_globals = oi.catch_globals;
-        ins.lp_cleanup    = oi.lp_cleanup;
-        r.insts.push_back(std::move(ins));
-    }
+    r.insts          = f.insts;
+    r.op_pool        = f.op_pool;
+    r.phi_pool       = f.phi_pool;
+    r.switch_pool    = f.switch_pool;
+    r.catch_pool     = f.catch_pool;
 
     return r;
 }
 
 namespace {
 
-constexpr char k_odr_magic[8] = {'X', 'F', 'O', 'D', 'R', 'C', '0', '1'};
-constexpr u32  k_odr_version  = 1u;
+constexpr char k_odr_magic[8] = {'X', 'F', 'O', 'D', 'R', 'C', '0', '2'};
+constexpr u32  k_odr_version  = 2u;
 
 struct odr_writer_t {
     std::vector<u8> buf;
@@ -732,38 +709,29 @@ bool odr_cache_t::save_file(const std::string& path) const {
         }
 
         w.w_u32(static_cast<u32>(f.insts.size()));
-        for (const odr_inst_t& ins : f.insts) {
-            w.w_u32(ins.id);
-            w.w_u8(static_cast<u8>(ins.op));
-            w.w_u8(static_cast<u8>(ins.ty));
-            w.w_u16(ins.flags);
-            w.w_u32(ins.align);
-            w.w_u32(ins.block_id);
-            w.w_u8(static_cast<u8>(ins.order));
-            w.w_u8(static_cast<u8>(ins.rmw));
-            w.w_u32(static_cast<u32>(ins.ops.size()));
-            for (u32 ov : ins.ops)
-                w.w_u32(ov);
-            w.w_u64(ins.imm_u64);
-            w.w_f64(ins.imm_f64);
-            w.w_u32(ins.target_id);
-            w.w_u32(ins.bb_true);
-            w.w_u32(ins.bb_false);
-            w.w_u32(ins.sig_id);
-            w.w_u32(static_cast<u32>(ins.phi_in.size()));
-            for (const phi_incoming_t& pi : ins.phi_in) {
-                w.w_u32(pi.val_id);
-                w.w_u32(pi.block_id);
-            }
-            w.w_u32(static_cast<u32>(ins.cases.size()));
-            for (const switch_case_t& sc : ins.cases) {
-                w.w_i64(sc.value);
-                w.w_u32(sc.block_id);
-            }
-            w.w_u32(static_cast<u32>(ins.catch_globals.size()));
-            for (u32 cg : ins.catch_globals)
-                w.w_u32(cg);
-            w.w_u8(ins.lp_cleanup ? 1u : 0u);
+        if (!f.insts.empty()) {
+            const u8* p = reinterpret_cast<const u8*>(f.insts.data());
+            w.buf.insert(w.buf.end(), p, p + f.insts.size() * sizeof(inst_t));
+        }
+        w.w_u32(static_cast<u32>(f.op_pool.size()));
+        if (!f.op_pool.empty()) {
+            const u8* p = reinterpret_cast<const u8*>(f.op_pool.data());
+            w.buf.insert(w.buf.end(), p, p + f.op_pool.size() * sizeof(u32));
+        }
+        w.w_u32(static_cast<u32>(f.phi_pool.size()));
+        if (!f.phi_pool.empty()) {
+            const u8* p = reinterpret_cast<const u8*>(f.phi_pool.data());
+            w.buf.insert(w.buf.end(), p, p + f.phi_pool.size() * sizeof(phi_incoming_t));
+        }
+        w.w_u32(static_cast<u32>(f.switch_pool.size()));
+        if (!f.switch_pool.empty()) {
+            const u8* p = reinterpret_cast<const u8*>(f.switch_pool.data());
+            w.buf.insert(w.buf.end(), p, p + f.switch_pool.size() * sizeof(switch_case_t));
+        }
+        w.w_u32(static_cast<u32>(f.catch_pool.size()));
+        if (!f.catch_pool.empty()) {
+            const u8* p = reinterpret_cast<const u8*>(f.catch_pool.data());
+            w.buf.insert(w.buf.end(), p, p + f.catch_pool.size() * sizeof(u32));
         }
 
         w.w_u32(static_cast<u32>(e.ref_funcs.size()));
@@ -866,49 +834,23 @@ std::size_t odr_cache_t::load_file(const std::string& path) {
             f.blocks.push_back(std::move(bb));
         }
 
-        u32 ins_n = r.r_u32();
-        f.insts.reserve(ins_n);
-        for (u32 ii = 0u; ii < ins_n && r.ok; ++ii) {
-            odr_inst_t ins;
-            ins.id       = r.r_u32();
-            ins.op       = static_cast<op_t>(r.r_u8());
-            ins.ty       = static_cast<val_ty_t>(r.r_u8());
-            ins.flags    = r.r_u16();
-            ins.align    = r.r_u32();
-            ins.block_id = r.r_u32();
-            ins.order    = static_cast<mem_order_t>(r.r_u8());
-            ins.rmw      = static_cast<rmw_op_t>(r.r_u8());
-            u32 on       = r.r_u32();
-            ins.ops.reserve(on);
-            for (u32 oi = 0u; oi < on && r.ok; ++oi)
-                ins.ops.push_back(r.r_u32());
-            ins.imm_u64   = r.r_u64();
-            ins.imm_f64   = r.r_f64();
-            ins.target_id = r.r_u32();
-            ins.bb_true   = r.r_u32();
-            ins.bb_false  = r.r_u32();
-            ins.sig_id    = r.r_u32();
-            u32 phn       = r.r_u32();
-            ins.phi_in.reserve(phn);
-            for (u32 pi = 0u; pi < phn && r.ok; ++pi) {
-                u32 vid = r.r_u32();
-                u32 bid = r.r_u32();
-                ins.phi_in.push_back(phi_incoming_t{vid, bid});
-            }
-            u32 csn = r.r_u32();
-            ins.cases.reserve(csn);
-            for (u32 ci = 0u; ci < csn && r.ok; ++ci) {
-                i64 cv  = r.r_i64();
-                u32 bid = r.r_u32();
-                ins.cases.push_back(switch_case_t{cv, bid});
-            }
-            u32 cgn = r.r_u32();
-            ins.catch_globals.reserve(cgn);
-            for (u32 gi = 0u; gi < cgn && r.ok; ++gi)
-                ins.catch_globals.push_back(r.r_u32());
-            ins.lp_cleanup = r.r_u8() != 0u;
-            f.insts.push_back(std::move(ins));
-        }
+        auto read_pod_vec = [&](auto& vec) {
+            using elem_t = typename std::decay_t<decltype(vec)>::value_type;
+            u32 n        = r.r_u32();
+            std::size_t bytes = static_cast<std::size_t>(n) * sizeof(elem_t);
+            if (!r.need(bytes))
+                return;
+            vec.resize(n);
+            if (bytes > 0u)
+                std::memcpy(vec.data(), r.data + r.pos, bytes);
+            r.pos += bytes;
+        };
+
+        read_pod_vec(f.insts);
+        read_pod_vec(f.op_pool);
+        read_pod_vec(f.phi_pool);
+        read_pod_vec(f.switch_pool);
+        read_pod_vec(f.catch_pool);
 
         u32 rfn = r.r_u32();
         ent->ref_funcs.reserve(rfn);
@@ -956,7 +898,46 @@ std::size_t odr_cache_t::load_file(const std::string& path) {
             m_by_sym.emplace(std::move(skey), ent);
         }
     }
+    if (added > 0u)
+        m_loaded.fetch_add(added, std::memory_order_relaxed);
     return added;
+}
+
+std::size_t odr_compiled_key_hash_t::operator()(const odr_compiled_key_t& k) const noexcept {
+    u64 h = hash_str(k.canonical_sym);
+    h     = hash_u64(h ^ k.ir_hash_lo);
+    h     = hash_u64(h ^ k.ir_hash_hi);
+    h     = hash_u64(h ^ static_cast<u64>(k.codegen_flags));
+
+    return static_cast<std::size_t>(h);
+}
+
+std::shared_ptr<const odr_compiled_entry_t> odr_cache_t::lookup_compiled(const odr_compiled_key_t& key) const {
+    if (compiled_empty() || key.canonical_sym.empty())
+        return nullptr;
+
+    std::shared_lock lk(m_cg_mu);
+    auto             it = m_compiled.find(key);
+    if (it == m_compiled.end())
+        return nullptr;
+
+    return it->second;
+}
+
+void odr_cache_t::publish_compiled(std::vector<std::shared_ptr<odr_compiled_entry_t>>&& entries) {
+    if (entries.empty())
+        return;
+
+    u64              added = 0u;
+    std::unique_lock lk(m_cg_mu);
+    for (auto& ep : entries) {
+        if (ep != nullptr && !ep->key.canonical_sym.empty()) {
+            if (m_compiled.emplace(ep->key, std::move(ep)).second)
+                ++added;
+        }
+    }
+    if (added > 0u)
+        m_cg_published.fetch_add(added, std::memory_order_relaxed);
 }
 
 } // namespace xf::ir

@@ -137,8 +137,11 @@ std::string lowerer_t::decl_symbol_name(decl_t* d) const {
             sv.remove_prefix(1u);
         return std::string(sv);
     }
-    if (m_tu.cpp_mode)
+    if (m_tu.cpp_mode) {
+        if (d->mangled_name != nullptr)
+            return std::string(d->mangled_name);
         return mangle_decl(d, m_interner);
+    }
 
     return d->name != sym_invalid ? std::string(m_interner.view(d->name)) : "__xf_anon";
 }
@@ -459,6 +462,8 @@ u32 lowerer_t::ensure_global(decl_t* d) {
 
     bool is_static_mem_decl = (d->cxx_flags & df_static_member) != 0 && (d->cxx_flags & df_is_defined) == 0
                            && !is_inited_static_const;
+    if ((d->storage & sc_thread_local) != 0)
+        g.tls = tls_model_t::local_exec;
     g.is_const              = d->type != nullptr && d->type->is_const() && (d->type->is_scalar() || !m_tu.cpp_mode);
     g.is_declaration        = ((d->storage & sc_extern) != 0 && d->init == nullptr) || is_static_mem_decl;
     g.byte_size             = d->type != nullptr ? std::max<u64>(1u, d->type->size) : 8u;
@@ -965,7 +970,7 @@ u32 lowerer_t::emit_entry_alloca(u64 size, u32 align) {
     inst_t ins;
     ins.op      = op_t::alloca_op;
     ins.ty      = val_ty_t::ptr;
-    ins.imm_u64 = std::max<u64>(1u, size);
+    ins.set_imm_u64(std::max<u64>(1u, size));
     ins.align   = std::max<u32>(1u, align);
 
     func_t& fn  = cur_fn();
@@ -987,7 +992,7 @@ u32 lowerer_t::emit_const_int(val_ty_t ty, u64 val) {
     inst_t ins;
     ins.op      = op_t::const_int;
     ins.ty      = ty;
-    ins.imm_u64 = val;
+    ins.set_imm_u64(val);
 
     return emit(std::move(ins));
 }
@@ -996,7 +1001,7 @@ u32 lowerer_t::emit_const_float(val_ty_t ty, double val) {
     inst_t ins;
     ins.op      = op_t::const_float;
     ins.ty      = ty;
-    ins.imm_f64 = val;
+    ins.set_imm_f64(val);
 
     return emit(std::move(ins));
 }
@@ -1013,7 +1018,7 @@ u32 lowerer_t::emit_unop(op_t op, val_ty_t ty, u32 a) {
     inst_t ins;
     ins.op = op;
     ins.ty = ty;
-    ins.ops.push_back(a);
+    add_op(ins, a);
 
     return emit(std::move(ins));
 }
@@ -1022,8 +1027,8 @@ u32 lowerer_t::emit_binop(op_t op, val_ty_t ty, u32 a, u32 b) {
     inst_t ins;
     ins.op = op;
     ins.ty = ty;
-    ins.ops.push_back(a);
-    ins.ops.push_back(b);
+    add_op(ins, a);
+    add_op(ins, b);
 
     return emit(std::move(ins));
 }
@@ -1034,7 +1039,7 @@ u32 lowerer_t::emit_load(val_ty_t ty, u32 addr, u32 align, bool is_vol) {
     ins.ty    = ty;
     ins.align = std::max<u32>(1u, align);
     ins.flags = is_vol ? 1u : 0u;
-    ins.ops.push_back(addr);
+    add_op(ins, addr);
 
     return emit(std::move(ins));
 }
@@ -1045,8 +1050,8 @@ void lowerer_t::emit_store(u32 val, u32 addr, u32 align, bool is_vol) {
     ins.ty    = val_ty_t::void_ty;
     ins.align = std::max<u32>(1u, align);
     ins.flags = is_vol ? 1u : 0u;
-    ins.ops.push_back(val);
-    ins.ops.push_back(addr);
+    add_op(ins, val);
+    add_op(ins, addr);
     emit(std::move(ins));
 }
 
@@ -1054,8 +1059,8 @@ u32 lowerer_t::emit_gep_bytes(u32 base_ptr, u32 byte_off_i64) {
     inst_t ins;
     ins.op = op_t::gep_bytes;
     ins.ty = val_ty_t::ptr;
-    ins.ops.push_back(base_ptr);
-    ins.ops.push_back(byte_off_i64);
+    add_op(ins, base_ptr);
+    add_op(ins, byte_off_i64);
 
     return emit(std::move(ins));
 }
@@ -1065,9 +1070,9 @@ void lowerer_t::emit_memcpy(u32 dst_ptr, u32 src_ptr, u32 len_i64, u32 align) {
     ins.op    = op_t::memcpy_op;
     ins.ty    = val_ty_t::void_ty;
     ins.align = std::max<u32>(1u, align);
-    ins.ops.push_back(dst_ptr);
-    ins.ops.push_back(src_ptr);
-    ins.ops.push_back(len_i64);
+    add_op(ins, dst_ptr);
+    add_op(ins, src_ptr);
+    add_op(ins, len_i64);
     emit(std::move(ins));
 }
 
@@ -1076,9 +1081,9 @@ void lowerer_t::emit_memset(u32 dst_ptr, u32 byte_val_i8, u32 len_i64, u32 align
     ins.op    = op_t::memset_op;
     ins.ty    = val_ty_t::void_ty;
     ins.align = std::max<u32>(1u, align);
-    ins.ops.push_back(dst_ptr);
-    ins.ops.push_back(byte_val_i8);
-    ins.ops.push_back(len_i64);
+    add_op(ins, dst_ptr);
+    add_op(ins, byte_val_i8);
+    add_op(ins, len_i64);
     emit(std::move(ins));
 }
 
@@ -1089,7 +1094,7 @@ void lowerer_t::emit_br(u32 target_bb) {
     inst_t ins;
     ins.op      = op_t::br;
     ins.ty      = val_ty_t::void_ty;
-    ins.bb_true = target_bb;
+    ins.set_bb_true(target_bb);
     emit(std::move(ins));
 }
 
@@ -1100,9 +1105,9 @@ void lowerer_t::emit_cond_br(u32 cond_i1, u32 true_bb, u32 false_bb) {
     inst_t ins;
     ins.op       = op_t::cond_br;
     ins.ty       = val_ty_t::void_ty;
-    ins.bb_true  = true_bb;
-    ins.bb_false = false_bb;
-    ins.ops.push_back(cond_i1);
+    ins.set_bb_true(true_bb);
+    ins.set_bb_false(false_bb);
+    add_op(ins, cond_i1);
     emit(std::move(ins));
 }
 
@@ -1698,7 +1703,7 @@ void lowerer_t::lower_local_init(u32 dst_ptr, type_t* ty, const expr_t* init) {
                         ci.op        = op_t::call;
                         ci.ty        = val_ty_t::void_ty;
                         ci.target_id = cid;
-                        ci.ops.push_back(fp);
+                        add_op(ci, fp);
                         emit_call_or_invoke(std::move(ci));
                     }
                 }
@@ -1730,8 +1735,8 @@ void lowerer_t::lower_local_init(u32 dst_ptr, type_t* ty, const expr_t* init) {
             ci.op        = op_t::call;
             ci.ty        = val_ty_t::void_ty;
             ci.target_id = cid;
-            ci.ops.push_back(dst_ptr);
-            ci.ops.push_back(src_p);
+            add_op(ci, dst_ptr);
+            add_op(ci, src_p);
             emit_call_or_invoke(std::move(ci));
             return;
         }
@@ -1750,7 +1755,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t ins;
         ins.op = op_t::va_start;
         ins.ty = val_ty_t::void_ty;
-        ins.ops.push_back(ap);
+        add_op(ins, ap);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -1760,7 +1765,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t ins;
         ins.op = op_t::va_end;
         ins.ty = val_ty_t::void_ty;
-        ins.ops.push_back(ap);
+        add_op(ins, ap);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -1771,8 +1776,8 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t ins;
         ins.op = op_t::va_copy;
         ins.ty = val_ty_t::void_ty;
-        ins.ops.push_back(dst);
-        ins.ops.push_back(src);
+        add_op(ins, dst);
+        add_op(ins, src);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -1805,7 +1810,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t ins;
         ins.op    = op_t::fence;
         ins.ty    = val_ty_t::void_ty;
-        ins.order = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -1819,9 +1824,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   ins;
         ins.op    = op_t::atomic_load;
         ins.ty    = vt;
-        ins.order = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         ins.align = et->align;
-        ins.ops.push_back(ptr);
+        add_op(ins, ptr);
         u32 val = emit(std::move(ins));
         emit_store(val, dst, et->align);
         return emit_const_int(val_ty_t::i32, 0u);
@@ -1835,9 +1840,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   ins;
         ins.op    = op_t::atomic_load;
         ins.ty    = vt;
-        ins.order = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         ins.align = et->align;
-        ins.ops.push_back(ptr);
+        add_op(ins, ptr);
         return emit(std::move(ins));
     }
 
@@ -1849,10 +1854,10 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   ins;
         ins.op    = op_t::atomic_store;
         ins.ty    = val_ty_t::void_ty;
-        ins.order = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         ins.align = et->align;
-        ins.ops.push_back(val);
-        ins.ops.push_back(ptr);
+        add_op(ins, val);
+        add_op(ins, ptr);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -1869,13 +1874,13 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   ins;
         ins.op     = op_t::atomic_rmw;
         ins.ty     = vt;
-        ins.order  = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         ins.align  = et->align;
-        ins.rmw    = (name == "__atomic_exchange_n")
+        ins.set_rmw((name == "__atomic_exchange_n")
                          ? rmw_op_t::xchg
-                         : ((name == "__atomic_sub_fetch" || name == "__atomic_fetch_sub") ? rmw_op_t::sub : rmw_op_t::add);
-        ins.ops.push_back(ptr);
-        ins.ops.push_back(val);
+                         : ((name == "__atomic_sub_fetch" || name == "__atomic_fetch_sub") ? rmw_op_t::sub : rmw_op_t::add));
+        add_op(ins, ptr);
+        add_op(ins, val);
         u32 oldv = emit(std::move(ins));
         if (name == "__atomic_add_fetch")
             return emit_binop(op_t::add, vt, oldv, val);
@@ -1895,11 +1900,11 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   ins;
         ins.op    = op_t::atomic_cas;
         ins.ty    = vt;
-        ins.order = mem_order_t::seq_cst;
+        ins.set_order(mem_order_t::seq_cst);
         ins.align = et->align;
-        ins.ops.push_back(ptr);
-        ins.ops.push_back(expv);
-        ins.ops.push_back(desv);
+        add_op(ins, ptr);
+        add_op(ins, expv);
+        add_op(ins, desv);
         u32 oldv = emit(std::move(ins));
         u32 eq   = emit_binop(op_t::icmp_eq, val_ty_t::i1, oldv, expv);
         emit_store(oldv, expp, et->align);
@@ -1955,11 +1960,11 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
             u32 shv  = emit_binop(op_t::lshr, val_ty_t::i64, v, emit_const_int(val_ty_t::i64, shift));
             inst_t sn;
             sn.op = op_t::select; sn.ty = val_ty_t::i64;
-            sn.ops.push_back(isz); sn.ops.push_back(addn); sn.ops.push_back(n);
+            add_op(sn, isz); add_op(sn, addn); add_op(sn, n);
             n = emit(std::move(sn));
             inst_t sv;
             sv.op = op_t::select; sv.ty = val_ty_t::i64;
-            sv.ops.push_back(isz); sv.ops.push_back(shv); sv.ops.push_back(v);
+            add_op(sv, isz); add_op(sv, shv); add_op(sv, v);
             v = emit(std::move(sv));
         };
         if (bits > 32u) step(32u, 0x00000000FFFFFFFFULL);
@@ -1991,11 +1996,11 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
             u32 shv  = emit_binop(op_t::shl, val_ty_t::i64, v, emit_const_int(val_ty_t::i64, shift));
             inst_t sn;
             sn.op = op_t::select; sn.ty = val_ty_t::i64;
-            sn.ops.push_back(isz); sn.ops.push_back(addn); sn.ops.push_back(n);
+            add_op(sn, isz); add_op(sn, addn); add_op(sn, n);
             n = emit(std::move(sn));
             inst_t sv;
             sv.op = op_t::select; sv.ty = val_ty_t::i64;
-            sv.ops.push_back(isz); sv.ops.push_back(shv); sv.ops.push_back(v);
+            add_op(sv, isz); add_op(sv, shv); add_op(sv, v);
             v = emit(std::move(sv));
         };
         step(32u, 0xFFFFFFFF00000000ULL);
@@ -2160,9 +2165,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         inst_t   sel;
         sel.op = op_t::select;
         sel.ty = ft;
-        sel.ops.push_back(ltz);
-        sel.ops.push_back(neg);
-        sel.ops.push_back(v);
+        add_op(sel, ltz);
+        add_op(sel, neg);
+        add_op(sel, v);
         return emit(std::move(sel));
     }
 
@@ -2225,7 +2230,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.ty        = ret_vt;
         ci.target_id = fn;
         for (u32 av : avals)
-            ci.ops.push_back(av);
+            add_op(ci, av);
         return emit(std::move(ci));
     }
 
@@ -2236,7 +2241,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::i64;
         ci.target_id = fn;
-        ci.ops.push_back(s);
+        add_op(ci, s);
         return emit(std::move(ci));
     }
 
@@ -2248,8 +2253,8 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::i32;
         ci.target_id = fn;
-        ci.ops.push_back(a);
-        ci.ops.push_back(b);
+        add_op(ci, a);
+        add_op(ci, b);
         return emit(std::move(ci));
     }
 
@@ -2262,9 +2267,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::i32;
         ci.target_id = fn;
-        ci.ops.push_back(a);
-        ci.ops.push_back(b);
-        ci.ops.push_back(n);
+        add_op(ci, a);
+        add_op(ci, b);
+        add_op(ci, n);
         return emit(std::move(ci));
     }
 
@@ -2277,9 +2282,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::ptr;
         ci.target_id = fn;
-        ci.ops.push_back(a);
-        ci.ops.push_back(c);
-        ci.ops.push_back(n);
+        add_op(ci, a);
+        add_op(ci, c);
+        add_op(ci, n);
         return emit(std::move(ci));
     }
 
@@ -2292,9 +2297,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::ptr;
         ci.target_id = fn;
-        ci.ops.push_back(dst);
-        ci.ops.push_back(src);
-        ci.ops.push_back(n);
+        add_op(ci, dst);
+        add_op(ci, src);
+        add_op(ci, n);
         return emit(std::move(ci));
     }
 
@@ -2307,8 +2312,8 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
             ci.op        = op_t::call;
             ci.ty        = val_ty_t::ptr;
             ci.target_id = fn;
-            ci.ops.push_back(sz);
-            ci.ops.push_back(al);
+            add_op(ci, sz);
+            add_op(ci, al);
             return emit_call_or_invoke(std::move(ci), true);
         }
         u32    fn = ensure_rt_func("_Znwm", mk_rt_sig(val_ty_t::ptr, {val_ty_t::i64}));
@@ -2316,7 +2321,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::ptr;
         ci.target_id = fn;
-        ci.ops.push_back(sz);
+        add_op(ci, sz);
         return emit_call_or_invoke(std::move(ci), true);
     }
 
@@ -2329,8 +2334,8 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
             ci.op        = op_t::call;
             ci.ty        = val_ty_t::void_ty;
             ci.target_id = fn;
-            ci.ops.push_back(p);
-            ci.ops.push_back(al);
+            add_op(ci, p);
+            add_op(ci, al);
             emit(std::move(ci));
             return emit_const_int(val_ty_t::i32, 0u);
         }
@@ -2339,7 +2344,7 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         ci.op        = op_t::call;
         ci.ty        = val_ty_t::void_ty;
         ci.target_id = fn;
-        ci.ops.push_back(p);
+        add_op(ci, p);
         emit(std::move(ci));
         return emit_const_int(val_ty_t::i32, 0u);
     }
@@ -2387,9 +2392,9 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
             inst_t si;
             si.op = op_t::select;
             si.ty = sty;
-            si.ops.push_back(cond);
-            si.ops.push_back(tv);
-            si.ops.push_back(fv);
+            add_op(si, cond);
+            add_op(si, tv);
+            add_op(si, fv);
             return emit(std::move(si));
         };
         if (bits > 32u) {
@@ -2449,7 +2454,7 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
         call_ins.target_id = ensure_func(callee->ref.decl);
     } else {
         call_ins.target_id = invalid_id;
-        call_ins.ops.push_back(lower_expr(callee));
+        add_op(call_ins, lower_expr(callee));
     }
 
     u32 ret_slot = invalid_id;
@@ -2458,7 +2463,7 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
                           ? ret_slot_override
                           : emit_entry_alloca(sig.ret.size, sig.ret.align);
         call_ins.ty = val_ty_t::void_ty;
-        call_ins.ops.push_back(ret_slot);
+        add_op(call_ins, ret_slot);
     } else if (sig.ret.kind == abi_kind_t::direct) {
         call_ins.ty = sig.ret.direct_ty;
     } else {
@@ -2472,10 +2477,10 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
             const abi_arg_t& pa  = sig.params[i];
             type_t*          pty = fn_ty->fn.params[i];
             if (pty->is_reference()) {
-                call_ins.ops.push_back(lower_ref_init_addr(arg, pty));
+                add_op(call_ins, lower_ref_init_addr(arg, pty));
             } else if (pa.kind == abi_kind_t::direct) {
                 u32 v = lower_expr(arg);
-                call_ins.ops.push_back(emit_cast(v, arg->type, pty));
+                add_op(call_ins, emit_cast(v, arg->type, pty));
             } else if (pa.kind == abi_kind_t::coerce || pa.kind == abi_kind_t::byval
                        || pa.kind == abi_kind_t::indirect) {
                 if (pa.kind == abi_kind_t::indirect || pa.kind == abi_kind_t::byval) {
@@ -2490,12 +2495,12 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
                             src_p = emit_cast(src_p, arg->type, pty);
                         emit_memcpy(tmp, src_p, emit_const_int(val_ty_t::i64, pa.size), pa.align);
                     }
-                    call_ins.ops.push_back(tmp);
+                    add_op(call_ins, tmp);
                 } else {
                     u32 src_p = lower_expr(arg);
                     if (pty->is_member_func_ptr())
                         src_p = emit_cast(src_p, arg->type, pty);
-                    call_ins.ops.push_back(src_p);
+                    add_op(call_ins, src_p);
                 }
             }
         } else {
@@ -2505,7 +2510,7 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
                 v = emit_cast(v, aty, m_tu.types.int_ty());
             else if (aty->kind == type_kind_t::float_ty)
                 v = emit_cast(v, aty, m_tu.types.double_ty());
-            call_ins.ops.push_back(v);
+            add_op(call_ins, v);
         }
     }
 
@@ -2596,7 +2601,7 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         inst_t ins;
         ins.op = op_t::va_arg;
         ins.ty = lower_scalar_type(e->type);
-        ins.ops.push_back(ap);
+        add_op(ins, ap);
         return emit(std::move(ins));
     }
 
@@ -2906,9 +2911,9 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
                     inst_t sel;
                     sel.op = op_t::select;
                     sel.ty = val_ty_t::i8;
-                    sel.ops.push_back(is_ord);
-                    sel.ops.push_back(ord_i8);
-                    sel.ops.push_back(unord);
+                    add_op(sel, is_ord);
+                    add_op(sel, ord_i8);
+                    add_op(sel, unord);
                     ord_i8 = emit(std::move(sel));
                 }
                 u32 slot = emit_entry_alloca(std::max<u64>(1u, e->type->size), std::max<u32>(1u, e->type->align));
@@ -3096,6 +3101,26 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
                 continue;
             }
 
+            if ((d->storage & sc_thread_local) != 0) {
+                if (m_tu.cpp_mode) {
+                    lower_local_tls_cxx(d);
+                    continue;
+                }
+                global_t g;
+                g.name      = cur_fn().name + "." + std::string(m_interner.view(d->name))
+                            + "." + std::to_string(m_static_counter++);
+                g.linkage   = linkage_t::internal;
+                g.tls       = tls_model_t::local_exec;
+                g.is_const  = d->type->is_const();
+                g.byte_size = std::max<u64>(1u, d->type->size);
+                g.align     = d->align_override > 0 ? d->align_override : std::max<u32>(1u, d->type->align);
+                u32 gid     = m_mod.add_global(std::move(g));
+                m_global_map[d] = gid;
+                if (d->init != nullptr)
+                    fill_global_init(gid, d->type, d->init);
+                continue;
+            }
+
             if ((d->storage & sc_static) != 0) {
                 if (m_tu.cpp_mode) {
                     lower_local_static_cxx(d);
@@ -3268,8 +3293,8 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
         inst_t sw;
         sw.op      = op_t::switch_op;
         sw.ty      = val_ty_t::void_ty;
-        sw.bb_true = end_bb;
-        sw.ops.push_back(val64);
+        sw.set_bb_true(end_bb);
+        add_op(sw, val64);
         u32 sw_id = emit(std::move(sw));
 
         u32 body_bb = cur_fn().add_block("sw_body");
@@ -3285,8 +3310,8 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
         m_switch_stack.pop_back();
         m_break_stack.pop_back();
 
-        cur_fn().insts[ctx.switch_inst].bb_true = ctx.default_bb;
-        cur_fn().insts[ctx.switch_inst].cases   = std::move(ctx.cases);
+        cur_fn().insts[ctx.switch_inst].set_bb_true(ctx.default_bb);
+        cur_fn().set_switch_cases(cur_fn().insts[ctx.switch_inst], ctx.cases);
 
         m_cur_bb = end_bb;
         return;
@@ -3377,8 +3402,8 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
                     ci.op        = op_t::call;
                     ci.ty        = val_ty_t::void_ty;
                     ci.target_id = cid;
-                    ci.ops.push_back(m_sret_param);
-                    ci.ops.push_back(src_p);
+                    add_op(ci, m_sret_param);
+                    add_op(ci, src_p);
                     emit_call_or_invoke(std::move(ci));
                     used_implicit_move = true;
                 }
@@ -3403,7 +3428,7 @@ void lowerer_t::lower_stmt(const stmt_t* s) {
         ret_ins.op = op_t::ret;
         ret_ins.ty = val_ty_t::void_ty;
         if (ret_val != invalid_id)
-            ret_ins.ops.push_back(ret_val);
+            add_op(ret_ins, ret_val);
 
         emit(std::move(ret_ins));
         m_cur_bb = cur_fn().add_block("after_ret");
@@ -3447,16 +3472,16 @@ void lowerer_t::finish_fn_blocks() {
 
         if (ret_abi.kind == abi_kind_t::direct) {
             if (is_float_ty(ret_abi.direct_ty))
-                ret_ins.ops.push_back(emit_const_float(ret_abi.direct_ty, 0.0));
+                add_op(ret_ins, emit_const_float(ret_abi.direct_ty, 0.0));
             else if (ret_abi.direct_ty == val_ty_t::ptr)
-                ret_ins.ops.push_back(emit_null_ptr());
+                add_op(ret_ins, emit_null_ptr());
             else
-                ret_ins.ops.push_back(emit_const_int(ret_abi.direct_ty, 0u));
+                add_op(ret_ins, emit_const_int(ret_abi.direct_ty, 0u));
         } else if (ret_abi.kind == abi_kind_t::coerce) {
             u32 z = emit_entry_alloca(ret_abi.size, ret_abi.align);
             emit_memset(z, emit_const_int(val_ty_t::i8, 0u),
                         emit_const_int(val_ty_t::i64, ret_abi.size), ret_abi.align);
-            ret_ins.ops.push_back(z);
+            add_op(ret_ins, z);
         }
 
         emit(std::move(ret_ins));
@@ -3529,10 +3554,10 @@ void lowerer_t::install_odr_entry(u32 fid, const odr_entry_t& ent) {
                    && ins.target_id != invalid_id) {
             ins.target_id = local_gls[ins.target_id];
         } else if (ins.op == op_t::landingpad) {
-            for (u32& cg : ins.catch_globals)
+            for (u32& cg : fn.catch_globals(ins))
                 cg = local_gls[cg];
         }
-        if (ins.sig_id != invalid_id)
+        if ((ins.op == op_t::call || ins.op == op_t::invoke) && ins.sig_id != invalid_id)
             ins.sig_id = local_sigs[ins.sig_id];
     }
 
@@ -3728,7 +3753,7 @@ void lowerer_t::lower_func_body(decl_t* d) {
             inst_t ri;
             ri.op = op_t::ret;
             ri.ty = val_ty_t::void_ty;
-            ri.ops.push_back(all_eq);
+            add_op(ri, all_eq);
             emit(std::move(ri));
             finish_fn_blocks();
             return;
@@ -3779,8 +3804,8 @@ void lowerer_t::lower_func_body(decl_t* d) {
                             ci.op        = op_t::call;
                             ci.ty        = val_ty_t::ptr;
                             ci.target_id = fid2;
-                            ci.ops.push_back(dp);
-                            ci.ops.push_back(sp_p);
+                            add_op(ci, dp);
+                            add_op(ci, sp_p);
                             emit_call_or_invoke(std::move(ci));
                         } else if (!sub->is_empty) {
                             emit_memcpy(dp, sp_p, emit_const_int(val_ty_t::i64, std::max<u64>(1u, sub->size)), sub->align);
@@ -3808,7 +3833,7 @@ void lowerer_t::lower_func_body(decl_t* d) {
             ri.op = op_t::ret;
             ri.ty = val_ty_t::void_ty;
             if (d->type != nullptr && d->type->is_func() && !d->type->fn.ret->is_void())
-                ri.ops.push_back(m_this_val);
+                add_op(ri, m_this_val);
             emit(std::move(ri));
             finish_fn_blocks();
             return;

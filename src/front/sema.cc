@@ -18,7 +18,7 @@ sema_t::sema_t(tu_t&          tu,
       m_diag(diag),
       m_undo(undo) {
     m_current_ns = m_tu.global_ns;
-    m_scope_head.push_back(nullptr); // file scope (depth 0)
+    m_scope_head_inline[0] = nullptr; // file scope (depth 0)
     m_using_ns_scopes.emplace_back();
     m_overload_cache.resize(overload_cache_size);
     m_inst_cache.resize(inst_cache_size);
@@ -402,32 +402,59 @@ void sema_t::ensure_sym_slot(sym_id_t sym) {
         std::size_t n = static_cast<std::size_t>(sym) + 1u;
         m_ord_head.ensure(n, m_tu.sema_arena);
         m_tag_head.ensure(n, m_tu.sema_arena);
+        bump_persist_epoch();
     }
+}
+
+sema_t::binding_t* sema_t::alloc_binding() {
+    binding_t* b = nullptr;
+    if (m_free_bindings != nullptr) {
+        b               = m_free_bindings;
+        m_free_bindings = b->prev_in_scope;
+        *b              = binding_t{};
+    } else {
+        b = m_scratch_pool.make<binding_t>();
+    }
+    b->tx_depth = static_cast<u16>(m_undo.depth());
+
+    return b;
 }
 
 void sema_t::push_scope() {
     ++m_depth;
-    if (m_depth >= m_scope_head.size()) {
-        m_scope_head.resize(m_depth + 1u, nullptr);
+    if (m_depth >= k_scope_inline_cap && (m_depth - k_scope_inline_cap) >= m_scope_head_overflow.size())
+        m_scope_head_overflow.resize(m_depth - k_scope_inline_cap + 1u, nullptr);
+    if (m_depth >= m_using_ns_scopes.size())
         m_using_ns_scopes.resize(m_depth + 1u);
-    }
-    m_scope_head[m_depth] = nullptr;
+    scope_head(m_depth) = nullptr;
     m_using_ns_scopes[m_depth].clear();
 }
 
 void sema_t::pop_scope() noexcept {
     assert(m_depth > 0);
 
-    binding_t* b = m_scope_head[m_depth];
+    const u32  cur_tx = m_undo.depth();
+    binding_t* b      = scope_head(m_depth);
     while (b != nullptr) {
+        binding_t* next = b->prev_in_scope;
         if (b->is_tag)
             m_tag_head[b->sym] = b->prev_sym;
         else
             m_ord_head[b->sym] = b->prev_sym;
-        b = b->prev_in_scope;
+
+        if (b->tx_depth >= cur_tx) {
+            if (b->decl != nullptr && (b->decl->cxx_flags & df_transient_tparam) != 0
+                && b->decl->next_overload == nullptr) {
+                b->decl->next_overload = m_free_transient_decls;
+                m_free_transient_decls = b->decl;
+            }
+            b->prev_in_scope = m_free_bindings;
+            m_free_bindings  = b;
+        }
+        b = next;
     }
 
-    m_scope_head[m_depth] = nullptr;
+    scope_head(m_depth) = nullptr;
     m_using_ns_scopes[m_depth].clear();
     --m_depth;
 }
@@ -440,7 +467,7 @@ decl_t* sema_t::lookup_ordinary(sym_id_t name) const noexcept {
 #ifdef XF_VERIFY_MEMO
     decl_t* slow = nullptr;
     for (u32 d = m_depth + 1u; d > 0 && slow == nullptr; --d) {
-        for (binding_t* b = m_scope_head[d - 1u]; b != nullptr; b = b->prev_in_scope) {
+        for (binding_t* b = scope_head(d - 1u); b != nullptr; b = b->prev_in_scope) {
             if (!b->is_tag && b->sym == name) {
                 slow = b->decl;
                 break;
@@ -520,7 +547,7 @@ bool sema_t::is_typedef(sym_id_t name) const noexcept {
             if (m_func_scope_depth > 0u && b->depth > 0u && b->depth < m_func_scope_depth
                 && b->decl != nullptr
                 && (b->decl->kind == decl_kind_t::var_decl || b->decl->kind == decl_kind_t::param_decl)
-                && (b->decl->storage & (sc_static | sc_extern)) == 0
+                && (b->decl->storage & (sc_static | sc_extern | sc_thread_local)) == 0
                 && b->decl->parent_ns == nullptr && b->decl->parent_rec == nullptr) {
                 continue;
             }
@@ -567,17 +594,17 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
                 for (decl_t* cand = prev; cand != nullptr; cand = cand->next_overload) {
                     if (cand == d) {
                         if (prev_from_ns) {
-                            auto* b          = m_tu.sema_arena.make<binding_t>();
+                            auto* b          = alloc_binding();
                             b->sym           = d->name;
                             b->depth         = m_depth;
                             b->is_tag        = false;
                             b->decl          = prev;
                             b->prev_sym      = m_ord_head[d->name];
-                            b->prev_in_scope = m_scope_head[m_depth];
+                            b->prev_in_scope = scope_head(m_depth);
                             m_undo.save(m_ord_head[d->name]);
-                            m_undo.save(m_scope_head[m_depth]);
-                            m_ord_head[d->name]   = b;
-                            m_scope_head[m_depth] = b;
+                            m_undo.save(scope_head(m_depth));
+                            m_ord_head[d->name] = b;
+                            scope_head(m_depth) = b;
                         }
                         return cand;
                     }
@@ -588,6 +615,7 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
                         }
                         cand->storage |= static_cast<u16>(d->storage & sc_inline);
                         if (d->fn.body != nullptr) {
+                            bump_persist_epoch();
                             cand->fn.body         = d->fn.body;
                             cand->fn.params       = d->fn.params;
                             cand->fn.param_count  = d->fn.param_count;
@@ -600,19 +628,20 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
                     }
                 }
                 // Distinct overload: prepend to overload chain at current scope / reopened namespace!
+                bump_persist_epoch();
                 d->next_overload = prev;
                 if (prev_from_ns) {
-                    auto* b          = m_tu.sema_arena.make<binding_t>();
+                    auto* b          = alloc_binding();
                     b->sym           = d->name;
                     b->depth         = m_depth;
                     b->is_tag        = false;
                     b->decl          = d;
                     b->prev_sym      = m_ord_head[d->name];
-                    b->prev_in_scope = m_scope_head[m_depth];
+                    b->prev_in_scope = scope_head(m_depth);
                     m_undo.save(m_ord_head[d->name]);
-                    m_undo.save(m_scope_head[m_depth]);
-                    m_ord_head[d->name]   = b;
-                    m_scope_head[m_depth] = b;
+                    m_undo.save(scope_head(m_depth));
+                    m_ord_head[d->name] = b;
+                    scope_head(m_depth) = b;
                 } else {
                     binding_t* b = m_ord_head[d->name];
                     m_undo.save(b->decl);
@@ -651,8 +680,10 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
         }
 
         if (d->kind == decl_kind_t::var_decl) {
-            if (d->init != nullptr)
+            if (d->init != nullptr) {
+                bump_persist_epoch();
                 prev->init = d->init;
+            }
             if ((d->storage & sc_extern) == 0 || d->init != nullptr)
                 prev->storage &= static_cast<u16>(~sc_extern);
             if ((d->storage & sc_static) != 0)
@@ -668,19 +699,19 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
         return prev;
     }
 
-    auto* b          = m_tu.sema_arena.make<binding_t>();
+    auto* b          = alloc_binding();
     b->sym           = d->name;
     b->depth         = m_depth;
     b->is_tag        = false;
     b->decl          = d;
     b->prev_sym      = m_ord_head[d->name];
-    b->prev_in_scope = m_scope_head[m_depth];
+    b->prev_in_scope = scope_head(m_depth);
 
     m_undo.save(m_ord_head[d->name]);
-    m_undo.save(m_scope_head[m_depth]);
+    m_undo.save(scope_head(m_depth));
 
-    m_ord_head[d->name]   = b;
-    m_scope_head[m_depth] = b;
+    m_ord_head[d->name] = b;
+    scope_head(m_depth) = b;
 
     if (cpp_mode() && m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr
         && !m_in_tmpl_bind_scope && d->kind != decl_kind_t::param_decl) {
@@ -697,19 +728,19 @@ decl_t* sema_t::declare_tag(decl_t* d) {
     mark_type_name(d->name);
     ensure_sym_slot(d->name);
 
-    auto* b          = m_tu.sema_arena.make<binding_t>();
+    auto* b          = alloc_binding();
     b->sym           = d->name;
     b->depth         = m_depth;
     b->is_tag        = true;
     b->decl          = d;
     b->prev_sym      = m_tag_head[d->name];
-    b->prev_in_scope = m_scope_head[m_depth];
+    b->prev_in_scope = scope_head(m_depth);
 
     m_undo.save(m_tag_head[d->name]);
-    m_undo.save(m_scope_head[m_depth]);
+    m_undo.save(scope_head(m_depth));
 
-    m_tag_head[d->name]   = b;
-    m_scope_head[m_depth] = b;
+    m_tag_head[d->name] = b;
+    scope_head(m_depth) = b;
 
     if (cpp_mode() && m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr
         && !m_in_tmpl_bind_scope) {
@@ -743,6 +774,25 @@ decl_t* sema_t::make_decl(decl_kind_t k, sym_id_t name, span_t sp, type_t* ty) {
     d->span     = sp;
     d->type     = ty != nullptr ? ty : m_tu.types.error_ty();
     d->decl_seq = m_decl_seq++;
+
+    return d;
+}
+
+decl_t* sema_t::make_transient_decl(decl_kind_t k, sym_id_t name, span_t sp, type_t* ty) {
+    decl_t* d = nullptr;
+    if (m_free_transient_decls != nullptr) {
+        d                      = m_free_transient_decls;
+        m_free_transient_decls = d->next_overload;
+        std::memset(static_cast<void*>(d), 0, sizeof(decl_t));
+    } else {
+        d = static_cast<decl_t*>(m_scratch_pool.alloc_zeroed(sizeof(decl_t), alignof(decl_t)));
+    }
+    d->kind      = k;
+    d->name      = name;
+    d->span      = sp;
+    d->type      = ty != nullptr ? ty : m_tu.types.error_ty();
+    d->decl_seq  = m_decl_seq++;
+    d->cxx_flags = df_transient_tparam;
 
     return d;
 }
@@ -827,7 +877,7 @@ expr_t* sema_t::make_decl_ref(sym_id_t name, span_t sp) {
             if (m_func_scope_depth > 0u && b->depth > 0u && b->depth < m_func_scope_depth
                 && b->decl != nullptr
                 && (b->decl->kind == decl_kind_t::var_decl || b->decl->kind == decl_kind_t::param_decl)
-                && (b->decl->storage & (sc_static | sc_extern)) == 0
+                && (b->decl->storage & (sc_static | sc_extern | sc_thread_local)) == 0
                 && b->decl->parent_ns == nullptr && b->decl->parent_rec == nullptr) {
                 continue;
             }
@@ -2351,7 +2401,7 @@ const_val_t sema_t::eval_const_int(const expr_t* e) const noexcept {
 
     default:
         if (cpp_mode()) {
-            constexpr_result_t r = eval_constexpr(e, m_tu, m_interner);
+            constexpr_result_t r = eval_constexpr(e, m_tu, m_interner, const_cast<sema_t*>(this));
             if (r.ok && !r.is_float)
                 return const_val_t{r.ival, r.is_unsigned, true};
         }

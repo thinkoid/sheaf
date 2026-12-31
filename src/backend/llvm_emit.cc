@@ -279,6 +279,7 @@ private:
         os << "@" << g.name << " = ";
         if (g.is_declaration) {
             os << llvm_linkage(g.linkage, true) << "external " << llvm_visibility(g.visibility)
+               << (g.tls != tls_model_t::none ? "thread_local " : "")
                << (g.is_const ? "constant " : "global ");
             if (g.byte_size == 0u)
                 os << "ptr";
@@ -291,6 +292,7 @@ private:
         }
 
         os << llvm_linkage(g.linkage, false) << llvm_visibility(g.visibility)
+           << (g.tls != tls_model_t::none ? "thread_local " : "")
            << (g.unnamed_addr ? "unnamed_addr " : "")
            << (g.is_const ? "constant " : "global ");
 
@@ -376,9 +378,9 @@ private:
 
         switch (ins.op) {
         case op_t::const_int:
-            return std::to_string(static_cast<i64>(ins.imm_u64));
+            return std::to_string(static_cast<i64>(ins.imm_u64()));
         case op_t::const_float:
-            return llvm_float_hex(ins.ty, ins.imm_f64);
+            return llvm_float_hex(ins.ty, ins.imm_f64());
         case op_t::const_null:
             return "null";
         case op_t::undef:
@@ -390,7 +392,7 @@ private:
         case op_t::param:
             return param_names[ins.target_id];
         case op_t::eh_selector:
-            return "%sel" + std::to_string(ins.ops[0]);
+            return "%sel" + std::to_string(fn.inst_op(ins, 0u));
         default:
             return "%v" + std::to_string(iid);
         }
@@ -525,12 +527,13 @@ private:
                     continue;
                 }
 
+                auto ops    = fn.inst_ops(ins);
                 auto op_ref = [&](std::size_t idx) -> std::string {
-                    return val_ref(fn, ins.ops[idx], param_names);
+                    return val_ref(fn, ops[idx], param_names);
                 };
 
                 auto op_ty = [&](std::size_t idx) -> std::string {
-                    return llvm_val_ty(fn.insts[ins.ops[idx]].ty);
+                    return llvm_val_ty(fn.insts[ops[idx]].ty);
                 };
 
                 std::string res_ty = llvm_val_ty(ins.ty);
@@ -538,7 +541,7 @@ private:
 
                 switch (ins.op) {
                 case op_t::alloca_op:
-                    os << "  " << dst << " = alloca [" << ins.imm_u64 << " x i8], align "
+                    os << "  " << dst << " = alloca [" << ins.imm_u64() << " x i8], align "
                        << std::max<u32>(1u, ins.align) << "\n";
                     break;
 
@@ -622,17 +625,17 @@ private:
 
                 case op_t::atomic_load:
                     os << "  " << dst << " = load atomic " << res_ty << ", ptr " << op_ref(0)
-                       << " " << llvm_order(ins.order) << ", align " << std::max<u32>(1u, ins.align) << "\n";
+                       << " " << llvm_order(ins.order()) << ", align " << std::max<u32>(1u, ins.align) << "\n";
                     break;
 
                 case op_t::atomic_store:
                     os << "  store atomic " << op_ty(0) << " " << op_ref(0) << ", ptr " << op_ref(1)
-                       << " " << llvm_order(ins.order) << ", align " << std::max<u32>(1u, ins.align) << "\n";
+                       << " " << llvm_order(ins.order()) << ", align " << std::max<u32>(1u, ins.align) << "\n";
                     break;
 
                 case op_t::atomic_rmw: {
                     const char* rop = "add";
-                    switch (ins.rmw) {
+                    switch (ins.rmw()) {
                     case rmw_op_t::xchg:   rop = "xchg"; break;
                     case rmw_op_t::add:    rop = "add";  break;
                     case rmw_op_t::sub:    rop = "sub";  break;
@@ -641,7 +644,7 @@ private:
                     case rmw_op_t::xor_op: rop = "xor";  break;
                     }
                     os << "  " << dst << " = atomicrmw " << rop << " ptr " << op_ref(0)
-                       << ", " << op_ty(1) << " " << op_ref(1) << " " << llvm_order(ins.order)
+                       << ", " << op_ty(1) << " " << op_ref(1) << " " << llvm_order(ins.order())
                        << ", align " << std::max<u32>(1u, ins.align) << "\n";
                     break;
                 }
@@ -649,7 +652,7 @@ private:
                 case op_t::atomic_cas: {
                     std::string cmpx = "%cmpx" + std::to_string(iid);
                     os << "  " << cmpx << " = cmpxchg ptr " << op_ref(0) << ", " << op_ty(1) << " " << op_ref(1)
-                       << ", " << op_ty(2) << " " << op_ref(2) << " " << llvm_order(ins.order) << " monotonic\n";
+                       << ", " << op_ty(2) << " " << op_ref(2) << " " << llvm_order(ins.order()) << " monotonic\n";
                     int field_idx = (ins.ty == val_ty_t::i1) ? 1 : 0;
                     os << "  " << dst << " = extractvalue { " << op_ty(1) << ", i1 } " << cmpx
                        << ", " << field_idx << "\n";
@@ -657,7 +660,7 @@ private:
                 }
 
                 case op_t::fence:
-                    os << "  fence " << llvm_order(ins.order) << "\n";
+                    os << "  fence " << llvm_order(ins.order()) << "\n";
                     break;
 
                 case op_t::trap:
@@ -793,15 +796,17 @@ private:
                        << op_ref(1) << ", " << res_ty << " " << op_ref(2) << "\n";
                     break;
 
-                case op_t::phi:
+                case op_t::phi: {
                     os << "  " << dst << " = phi " << res_ty << " ";
-                    for (std::size_t k = 0u; k < ins.phi_in.size(); ++k) {
+                    auto pins = fn.phi_in(ins);
+                    for (std::size_t k = 0u; k < pins.size(); ++k) {
                         if (k > 0u) os << ", ";
-                        os << "[ " << val_ref(fn, ins.phi_in[k].val_id, param_names)
-                           << ", %" << block_exit_label[ins.phi_in[k].block_id] << " ]";
+                        os << "[ " << val_ref(fn, pins[k].val_id, param_names)
+                           << ", %" << block_exit_label[pins[k].block_id] << " ]";
                     }
                     os << "\n";
                     break;
+                }
 
                 case op_t::call:
                 case op_t::invoke: {
@@ -859,7 +864,7 @@ private:
                         }
                     }
 
-                    while (arg_off < ins.ops.size()) {
+                    while (arg_off < ops.size()) {
                         std::string vty  = op_ty(arg_off);
                         std::string vval = op_ref(arg_off);
                         call_args.push_back(vty + " " + vval);
@@ -902,8 +907,8 @@ private:
                     if (is_inv) {
                         std::string norm_lbl = (csig.ret.kind == abi_kind_t::coerce)
                                                    ? ("b" + std::to_string(b.id) + "_inv" + std::to_string(iid) + "_norm")
-                                                   : ("b" + std::to_string(ins.bb_true));
-                        os << " to label %" << norm_lbl << " unwind label %b" << ins.bb_false << "\n";
+                                                   : ("b" + std::to_string(ins.bb_true()));
+                        os << " to label %" << norm_lbl << " unwind label %b" << ins.bb_false() << "\n";
                         if (csig.ret.kind == abi_kind_t::coerce)
                             os << norm_lbl << ":\n";
                     } else {
@@ -923,7 +928,7 @@ private:
                                << ", align 1\n";
                         }
                         if (is_inv)
-                            os << "  br label %b" << ins.bb_true << "\n";
+                            os << "  br label %b" << ins.bb_true() << "\n";
                     }
                     break;
                 }
@@ -931,9 +936,9 @@ private:
                 case op_t::landingpad: {
                     std::string lp = "%lp" + std::to_string(iid);
                     os << "  " << lp << " = landingpad { ptr, i32 }\n";
-                    if (ins.lp_cleanup)
+                    if (ins.lp_cleanup())
                         os << "    cleanup\n";
-                    for (u32 cg : ins.catch_globals) {
+                    for (u32 cg : fn.catch_globals(ins)) {
                         if (cg == invalid_id)
                             os << "    catch ptr null\n";
                         else
@@ -960,18 +965,18 @@ private:
                 }
 
                 case op_t::br:
-                    os << "  br label %b" << ins.bb_true << "\n";
+                    os << "  br label %b" << ins.bb_true() << "\n";
                     break;
 
                 case op_t::cond_br:
-                    os << "  br i1 " << op_ref(0) << ", label %b" << ins.bb_true
-                       << ", label %b" << ins.bb_false << "\n";
+                    os << "  br i1 " << op_ref(0) << ", label %b" << ins.bb_true()
+                       << ", label %b" << ins.bb_false() << "\n";
                     break;
 
                 case op_t::switch_op:
                     os << "  switch " << op_ty(0) << " " << op_ref(0)
-                       << ", label %b" << ins.bb_true << " [\n";
-                    for (const auto& c : ins.cases)
+                       << ", label %b" << ins.bb_true() << " [\n";
+                    for (const auto& c : fn.switch_cases(ins))
                         os << "    " << op_ty(0) << " " << c.value << ", label %b" << c.block_id << "\n";
                     os << "  ]\n";
                     break;

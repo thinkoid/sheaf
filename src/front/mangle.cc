@@ -76,7 +76,10 @@ std::string_view operator_code(cxx_op_t op, u32 arity) noexcept {
 }
 
 void append_source_name(std::string& out, std::string_view name) {
-    out += std::to_string(name.size());
+    char buf[24];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), name.size());
+    (void)ec;
+    out.append(buf, static_cast<std::size_t>(ptr - buf));
     out.append(name.data(), name.size());
 }
 
@@ -141,9 +144,9 @@ public:
                 m_out.push_back(arg.ival != 0 ? '1' : '0');
             } else if (arg.ival < 0) {
                 m_out.push_back('n');
-                m_out += std::to_string(static_cast<u64>(-(arg.ival + 1)) + 1u);
+                append_u64(m_out, static_cast<u64>(-(arg.ival + 1)) + 1u);
             } else {
-                m_out += std::to_string(static_cast<u64>(arg.ival));
+                append_u64(m_out, static_cast<u64>(arg.ival));
             }
             m_out.push_back('E');
             break;
@@ -352,15 +355,26 @@ public:
             return;
         }
 
-        // Check full-name substitution first if recording leaf.
-        std::string full_key = "N:";
-        for (const auto& p : prefixes) {
-            full_key += p.name;
-            full_key += canonical_ti_key(p.tmpl_info);
-            full_key += "::";
+        // Precompute template-arg keys and cumulative prefix keys once in O(P) instead of O(P^2).
+        std::vector<std::string> p_ti_keys(prefixes.size());
+        std::vector<std::string> p_cum_keys(prefixes.size());
+        {
+            std::string acc = "N:";
+            for (std::size_t i = 0u; i < prefixes.size(); ++i) {
+                if (i > 0u)
+                    acc += "::";
+                acc += prefixes[i].name;
+                if (prefixes[i].tmpl_info != nullptr) {
+                    p_ti_keys[i] = canonical_ti_key(prefixes[i].tmpl_info);
+                    acc += p_ti_keys[i];
+                }
+                p_cum_keys[i] = acc;
+            }
         }
-        std::string prefix_leaf_key = full_key + std::string(key_leaf);
-        full_key = prefix_leaf_key + leaf_ti_key;
+
+        // Check full-name substitution first if recording leaf.
+        std::string prefix_leaf_key = p_cum_keys.back() + "::" + std::string(key_leaf);
+        std::string full_key        = prefix_leaf_key + leaf_ti_key;
         if (record_leaf_sub && emit_sub(full_key))
             return;
 
@@ -379,29 +393,18 @@ public:
         // Emit prefixes with longest matching substitution prefix.
         std::size_t start_idx = 0u;
         for (std::size_t len = prefixes.size(); len > 0u; --len) {
-            std::string pkey = "N:";
-            for (std::size_t j = 0u; j < len; ++j) {
-                if (j > 0u) pkey += "::";
-                pkey += prefixes[j].name;
-                pkey += canonical_ti_key(prefixes[j].tmpl_info);
-            }
             if (len == 1u && prefixes[0].is_std) {
                 m_out += "St";
                 start_idx = 1u;
                 break;
             }
-            if (emit_sub(pkey)) {
+            if (emit_sub(p_cum_keys[len - 1u])) {
                 start_idx = len;
                 break;
             }
         }
 
-        std::string running_key = "N:";
-        for (std::size_t i = 0u; i < start_idx; ++i) {
-            if (i > 0u) running_key += "::";
-            running_key += prefixes[i].name;
-            running_key += canonical_ti_key(prefixes[i].tmpl_info);
-        }
+        std::string running_key = (start_idx > 0u) ? p_cum_keys[start_idx - 1u] : std::string("N:");
 
         for (std::size_t i = start_idx; i < prefixes.size(); ++i) {
             append_source_name(m_out, prefixes[i].name);
@@ -410,7 +413,7 @@ public:
             add_sub(running_key);
             if (prefixes[i].tmpl_info != nullptr) {
                 encode_template_args_inplace(prefixes[i].tmpl_info);
-                running_key += canonical_ti_key(prefixes[i].tmpl_info);
+                running_key += p_ti_keys[i];
                 add_sub(running_key);
             }
         }

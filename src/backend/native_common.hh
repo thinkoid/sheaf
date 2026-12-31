@@ -25,12 +25,15 @@ enum class reloc_kind_t : u8 {
     a64_add_abs_lo12_nc,
     a64_adr_got_page,
     a64_ld64_got_lo12_nc,
+    a64_tlsle_add_tprel_hi12,
+    a64_tlsle_add_tprel_lo12_nc,
 
     // x86-64 ELF relocations.
     x64_abs64,
     x64_pc32,
     x64_plt32,
     x64_gotpcrel,
+    x64_tpoff32,
 };
 
 enum class sym_ref_kind_t : u8 {

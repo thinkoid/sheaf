@@ -4,8 +4,9 @@
 #include <cassert>
 #include <cerrno>
 #include <cstring>
-#include <fstream>
-#include <sstream>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace xf {
 
@@ -42,17 +43,57 @@ file_id_t source_map_t::add_buffer(std::string name, std::string content) {
 }
 
 std::expected<file_id_t, std::string> source_map_t::load_file(std::string_view path) {
-    std::string   path_str(path);
-    std::ifstream in(path_str, std::ios::in | std::ios::binary);
-    if (!in)
+    std::string path_str(path);
+    int         fd = ::open(path_str.c_str(), O_RDONLY);
+    if (fd < 0)
         return std::unexpected("cannot open '" + path_str + "': " + std::strerror(errno));
 
-    std::ostringstream buf;
-    buf << in.rdbuf();
-    if (!in && !in.eof())
-        return std::unexpected("failed reading '" + path_str + "'");
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        int err = errno;
+        ::close(fd);
+        return std::unexpected("cannot stat '" + path_str + "': " + std::strerror(err));
+    }
 
-    return add_buffer(std::move(path_str), buf.str());
+    std::string content;
+    if (S_ISREG(st.st_mode) && st.st_size > 0) {
+        content.resize(static_cast<std::size_t>(st.st_size));
+        std::size_t off = 0u;
+        while (off < content.size()) {
+            ssize_t r = ::read(fd, content.data() + off, content.size() - off);
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int err = errno;
+                ::close(fd);
+                return std::unexpected("failed reading '" + path_str + "': " + std::strerror(err));
+            }
+            if (r == 0) {
+                content.resize(off);
+                break;
+            }
+            off += static_cast<std::size_t>(r);
+        }
+    } else if (!S_ISREG(st.st_mode)) {
+        char buf[16384];
+        for (;;) {
+            ssize_t r = ::read(fd, buf, sizeof(buf));
+            if (r < 0) {
+                if (errno == EINTR)
+                    continue;
+                int err = errno;
+                ::close(fd);
+                return std::unexpected("failed reading '" + path_str + "': " + std::strerror(err));
+            }
+            if (r == 0)
+                break;
+            content.append(buf, static_cast<std::size_t>(r));
+        }
+    }
+
+    ::close(fd);
+
+    return add_buffer(std::move(path_str), std::move(content));
 }
 
 const source_map_t::file_entry_t* source_map_t::find_file_for_offset(

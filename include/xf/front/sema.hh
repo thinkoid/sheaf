@@ -187,6 +187,7 @@ struct overload_res_t {
 
 struct odr_probe_t {
     void* ctx = nullptr;
+    bool (*is_empty)(void* ctx)                            = nullptr;
     bool (*contains)(void* ctx, u64 def_hash, std::string_view canonical_sym,
                      u64 lookup_digest, u64 dialect_flags) = nullptr;
     void (*on_skip)(void* ctx)                             = nullptr;
@@ -303,6 +304,7 @@ public:
 
     void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
     void           add_live_nested(record_decl_t* rec, decl_t* d) {
+        bump_persist_epoch();
         if (d != nullptr && (d->kind == decl_kind_t::typedef_decl
                              || d->kind == decl_kind_t::record_decl
                              || d->kind == decl_kind_t::enum_decl)) {
@@ -312,6 +314,7 @@ public:
     }
     void           clear_live_nested(record_decl_t* rec) { m_live_nested.erase(rec); }
     void           add_live_member_tmpl(record_decl_t* rec, template_decl_t* mt) {
+        bump_persist_epoch();
         if (mt != nullptr)
             mark_template_name(mt->name);
         auto& vec = m_live_member_tmpls[rec];
@@ -334,8 +337,10 @@ public:
     }
     void           clear_live_member_tmpls(record_decl_t* rec) { m_live_member_tmpls.erase(rec); }
     void           add_live_ctor(record_decl_t* rec, decl_t* ctor) {
-        if (rec != nullptr && ctor != nullptr)
+        if (rec != nullptr && ctor != nullptr) {
+            bump_persist_epoch();
             m_live_ctors[rec].push_back(ctor);
+        }
     }
     void           clear_live_ctors(record_decl_t* rec) { m_live_ctors.erase(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
@@ -418,6 +423,8 @@ public:
     void set_active_parser(parser_t* p) noexcept { m_active_parser = p; }
     parser_t* active_parser() const noexcept { return m_active_parser; }
     void ensure_lazy_defined(decl_t* d);
+    bool try_odr_skip_func(decl_t* d);
+    void materialize_odr_cached(decl_t* d);
     void ensure_record_complete(record_decl_t* rec, span_t sp = {}) const;
 
     // Synthesize defaulted C++20 `operator==` and `operator<=>`.
@@ -504,6 +511,18 @@ public:
     expr_t* make_expr(expr_kind_t k, span_t sp, type_t* ty);
     stmt_t* make_stmt(stmt_kind_t k, span_t sp);
     decl_t* make_decl(decl_kind_t k, sym_id_t name, span_t sp, type_t* ty);
+    decl_t* make_transient_decl(decl_kind_t k, sym_id_t name, span_t sp, type_t* ty);
+    void    recycle_transient_decl(decl_t* d) noexcept {
+        if (d != nullptr && (d->cxx_flags & df_transient_tparam) != 0 && d->next_overload == nullptr) {
+            d->next_overload       = m_free_transient_decls;
+            m_free_transient_decls = d;
+        }
+    }
+
+    u64  persist_epoch() const noexcept {
+        return m_persist_epoch + m_tu.types.persist_epoch() + m_tu.decls.size() + m_tu.records.size();
+    }
+    void bump_persist_epoch() noexcept { ++m_persist_epoch; }
 
     expr_t* make_int_lit(u64 val, bool is_unsigned, span_t sp, type_t* ty);
     expr_t* make_float_lit(double val, span_t sp, type_t* ty);
@@ -555,6 +574,7 @@ private:
         sym_id_t   sym           = sym_invalid;
         u32        depth         = 0;
         bool       is_tag        = false;
+        u16        tx_depth      = 0;
         decl_t*    decl          = nullptr;
         binding_t* prev_sym      = nullptr;
         binding_t* prev_in_scope = nullptr;
@@ -565,9 +585,9 @@ private:
         overload_res_t res{};
     };
 
-    static constexpr std::size_t overload_cache_size = 256u;
-    static constexpr std::size_t inst_cache_size     = 4096u;
-    static constexpr std::size_t concept_cache_size  = 512u;
+    static constexpr std::size_t overload_cache_size = 1024u;
+    static constexpr std::size_t inst_cache_size     = 16384u;
+    static constexpr std::size_t concept_cache_size  = 2048u;
 
     struct paged_binding_table_t {
         static constexpr std::size_t page_shift = 12u;
@@ -600,8 +620,19 @@ private:
         }
     };
 
-    void ensure_sym_slot(sym_id_t sym);
-    bool same_param_sig(const type_t* a, const type_t* b) const noexcept;
+    static constexpr std::size_t k_scope_inline_cap = 256u;
+
+    binding_t*& scope_head(u32 d) noexcept {
+        return d < k_scope_inline_cap ? m_scope_head_inline[d] : m_scope_head_overflow[d - k_scope_inline_cap];
+    }
+
+    binding_t* scope_head(u32 d) const noexcept {
+        return d < k_scope_inline_cap ? m_scope_head_inline[d] : m_scope_head_overflow[d - k_scope_inline_cap];
+    }
+
+    void       ensure_sym_slot(sym_id_t sym);
+    bool       same_param_sig(const type_t* a, const type_t* b) const noexcept;
+    binding_t* alloc_binding();
 
     tu_t&                             m_tu;
     interner_t&                       m_interner;
@@ -618,7 +649,8 @@ private:
     std::vector<u64>                  m_known_type_bits;
     paged_binding_table_t             m_ord_head;
     paged_binding_table_t             m_tag_head;
-    std::deque<binding_t*>            m_scope_head;
+    binding_t*                        m_scope_head_inline[k_scope_inline_cap]{};
+    std::deque<binding_t*>            m_scope_head_overflow;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
     std::vector<record_decl_t*>       m_class_stack;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
@@ -640,6 +672,10 @@ private:
     u32                               m_inst_depth         = 0u;
     std::vector<std::pair<const template_decl_t*, u64>> m_active_insts;
     bool                              m_extern_c           = false;
+    u64                               m_persist_epoch      = 0u;
+    arena_t                           m_scratch_pool{arena_chunk_size};
+    binding_t*                        m_free_bindings      = nullptr;
+    decl_t*                           m_free_transient_decls = nullptr;
 
     mutable std::vector<overload_cache_entry_t> m_overload_cache;
     mutable std::vector<inst_cache_entry_t>     m_inst_cache;

@@ -370,11 +370,11 @@ std::string print_module(const module_t& mod) {
                 os << op_name(ins.op) << " " << ty_name(ins.ty);
 
                 if (ins.op == op_t::const_int) {
-                    os << " " << ins.imm_u64;
+                    os << " " << ins.imm_u64();
                 } else if (ins.op == op_t::const_float) {
-                    os << " " << std::setprecision(17) << ins.imm_f64;
+                    os << " " << std::setprecision(17) << ins.imm_f64();
                 } else if (ins.op == op_t::alloca_op) {
-                    os << " size=" << ins.imm_u64 << " align=" << ins.align;
+                    os << " size=" << ins.imm_u64() << " align=" << ins.align;
                 } else if (ins.op == op_t::param) {
                     os << " #" << ins.target_id;
                 } else if (ins.op == op_t::global_addr) {
@@ -382,25 +382,25 @@ std::string print_module(const module_t& mod) {
                 } else if (ins.op == op_t::func_addr) {
                     os << " f" << ins.target_id;
                 } else if (ins.op == op_t::br) {
-                    os << " b" << ins.bb_true;
+                    os << " b" << ins.bb_true();
                 } else if (ins.op == op_t::cond_br) {
-                    os << " %" << ins.ops[0] << " b" << ins.bb_true << " b" << ins.bb_false;
+                    os << " %" << fn.inst_op(ins, 0u) << " b" << ins.bb_true() << " b" << ins.bb_false();
                 } else if (ins.op == op_t::switch_op) {
-                    os << " %" << ins.ops[0] << " default=b" << ins.bb_true;
-                    for (const auto& c : ins.cases)
+                    os << " %" << fn.inst_op(ins, 0u) << " default=b" << ins.bb_true();
+                    for (const auto& c : fn.switch_cases(ins))
                         os << " " << c.value << ":b" << c.block_id;
                 } else if (ins.op == op_t::phi) {
-                    for (const auto& inc : ins.phi_in)
+                    for (const auto& inc : fn.phi_in(ins))
                         os << " b" << inc.block_id << ":%" << inc.val_id;
                 } else if (ins.op == op_t::call) {
                     if (ins.target_id != invalid_id)
                         os << " f" << ins.target_id;
                     else
                         os << " indirect";
-                    for (u32 op_id : ins.ops)
+                    for (u32 op_id : fn.inst_ops(ins))
                         os << " %" << op_id;
                 } else {
-                    for (u32 op_id : ins.ops)
+                    for (u32 op_id : fn.inst_ops(ins))
                         os << " %" << op_id;
                 }
 
@@ -522,15 +522,16 @@ std::expected<module_t, std::string> parse_module(std::string_view text) {
         if (!parse_ty_name(toks[idx + 1u], ins.ty))
             return std::unexpected("unknown type in .xir: " + toks[idx + 1u]);
 
+        func_t&     fn    = mod.funcs[cur_fn];
         std::size_t arg_i = idx + 2u;
         if (ins.op == op_t::const_int && arg_i < toks.size()) {
-            ins.imm_u64 = std::strtoull(toks[arg_i].c_str(), nullptr, 10);
+            ins.set_imm_u64(std::strtoull(toks[arg_i].c_str(), nullptr, 10));
         } else if (ins.op == op_t::const_float && arg_i < toks.size()) {
-            ins.imm_f64 = std::strtod(toks[arg_i].c_str(), nullptr);
+            ins.set_imm_f64(std::strtod(toks[arg_i].c_str(), nullptr));
         } else if (ins.op == op_t::alloca_op) {
             for (std::size_t k = arg_i; k < toks.size(); ++k) {
                 if (toks[k].starts_with("size="))
-                    ins.imm_u64 = std::strtoull(toks[k].c_str() + 5, nullptr, 10);
+                    ins.set_imm_u64(std::strtoull(toks[k].c_str() + 5, nullptr, 10));
                 else if (toks[k].starts_with("align="))
                     ins.align = static_cast<u32>(std::strtoul(toks[k].c_str() + 6, nullptr, 10));
             }
@@ -539,21 +540,21 @@ std::expected<module_t, std::string> parse_module(std::string_view text) {
         } else if ((ins.op == op_t::global_addr || ins.op == op_t::func_addr) && arg_i < toks.size()) {
             ins.target_id = parse_u32_prefixed(toks[arg_i]);
         } else if (ins.op == op_t::br && arg_i < toks.size()) {
-            ins.bb_true = parse_u32_prefixed(toks[arg_i]);
+            ins.set_bb_true(parse_u32_prefixed(toks[arg_i]));
         } else if (ins.op == op_t::cond_br && arg_i + 2u < toks.size()) {
-            ins.ops.push_back(parse_u32_prefixed(toks[arg_i]));
-            ins.bb_true  = parse_u32_prefixed(toks[arg_i + 1u]);
-            ins.bb_false = parse_u32_prefixed(toks[arg_i + 2u]);
+            ins.add_inline_op(parse_u32_prefixed(toks[arg_i]));
+            ins.set_bbs(parse_u32_prefixed(toks[arg_i + 1u]),
+                        parse_u32_prefixed(toks[arg_i + 2u]));
         } else if (ins.op == op_t::switch_op && arg_i + 1u < toks.size()) {
-            ins.ops.push_back(parse_u32_prefixed(toks[arg_i]));
+            ins.add_inline_op(parse_u32_prefixed(toks[arg_i]));
             if (toks[arg_i + 1u].starts_with("default="))
-                ins.bb_true = parse_u32_prefixed(toks[arg_i + 1u].substr(8u));
+                ins.set_bb_true(parse_u32_prefixed(toks[arg_i + 1u].substr(8u)));
             for (std::size_t k = arg_i + 2u; k < toks.size(); ++k) {
                 std::size_t col = toks[k].find(':');
                 if (col != std::string::npos) {
                     i64 v  = std::strtoll(toks[k].substr(0, col).c_str(), nullptr, 10);
                     u32 bb = parse_u32_prefixed(toks[k].substr(col + 1u));
-                    ins.cases.push_back(switch_case_t{v, bb});
+                    fn.add_switch_case(ins, switch_case_t{v, bb});
                 }
             }
         } else if (ins.op == op_t::phi) {
@@ -562,20 +563,20 @@ std::expected<module_t, std::string> parse_module(std::string_view text) {
                 if (col != std::string::npos) {
                     u32 bb  = parse_u32_prefixed(toks[k].substr(0, col));
                     u32 val = parse_u32_prefixed(toks[k].substr(col + 1u));
-                    ins.phi_in.push_back(phi_incoming_t{bb, val});
+                    fn.add_phi_in(ins, phi_incoming_t{bb, val});
                 }
             }
         } else if (ins.op == op_t::call && arg_i < toks.size()) {
             if (toks[arg_i] != "indirect")
                 ins.target_id = parse_u32_prefixed(toks[arg_i]);
             for (std::size_t k = arg_i + 1u; k < toks.size(); ++k)
-                ins.ops.push_back(parse_u32_prefixed(toks[k]));
+                fn.add_op(ins, parse_u32_prefixed(toks[k]));
         } else {
             for (std::size_t k = arg_i; k < toks.size(); ++k)
-                ins.ops.push_back(parse_u32_prefixed(toks[k]));
+                fn.add_op(ins, parse_u32_prefixed(toks[k]));
         }
 
-        mod.funcs[cur_fn].append_inst(cur_bb, std::move(ins));
+        fn.append_inst(cur_bb, ins);
     }
 
     return mod;

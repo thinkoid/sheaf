@@ -1,10 +1,15 @@
 #pragma once
 
+#include <bit>
+#include <cassert>
 #include <cstddef>
+#include <cstring>
 #include <expected>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 #include "xf/support/small_vec.hh"
@@ -272,30 +277,102 @@ struct switch_case_t {
 };
 
 struct inst_t {
-    u32                 id         = invalid_id;
-    op_t                op         = op_t::unreachable;
-    val_ty_t            ty         = val_ty_t::void_ty;
-    u16                 flags      = 0u; // bit 0: volatile
-    u32                 align      = 0u;
-    u32                 block_id   = invalid_id;
-    mem_order_t         order      = mem_order_t::seq_cst;
-    rmw_op_t            rmw        = rmw_op_t::add;
-    small_vec_t<u32, 4> ops;
+    static constexpr u8 flag_volatile   = 1u << 0;
+    static constexpr u8 flag_lp_cleanup = 1u << 1;
+    static constexpr u8 ops_pooled_tag  = 0xFFu;
 
-    // Operation-specific metadata.
-    u64                         imm_u64   = 0u;
-    double                      imm_f64   = 0.0;
-    u32                         target_id = invalid_id; // global_id, func_id, or param_idx
-    u32                         bb_true   = invalid_id; // br target / cond_br true / invoke normal / switch default
-    u32                         bb_false  = invalid_id; // cond_br false / invoke unwind
-    u32                         sig_id    = invalid_id; // index into module_t::sigs for call/invoke
-    std::vector<phi_incoming_t> phi_in;
-    std::vector<switch_case_t>  cases;
-    std::vector<u32>            catch_globals; // global_ids for landingpad catch typeinfo
-    bool                        lp_cleanup = false;
+    u32      id            = invalid_id;        // 0..3
+    u32      block_id      = invalid_id;        // 4..7
+    op_t     op            = op_t::unreachable; // 8
+    val_ty_t ty            = val_ty_t::void_ty; // 9
+    u8       flags         = 0u;                // 10 (bit 0: volatile, bit 1: lp_cleanup)
+    u8       inline_len    = 0u;                // 11 (0..3: inline_ops; 0xFF: pooled in func_t::op_pool)
+    u32      align         = 0u;                // 12..15
+    u32      inline_ops[3] = {invalid_id, invalid_id, invalid_id}; // 16..27 (or {op_off, op_len, op_cap})
+    u32      target_id     = invalid_id;        // 28..31 (global_id, func_id, or param_idx)
+    u64      payload       = 0u;                // 32..39 (imm_u64 | imm_f64 | {bb_true,bb_false} | {order,rmw})
+    u32      sig_id        = invalid_id;        // 40..43 (call/invoke sig_id, or extra_off when extra_len > 0)
+    u32      extra_len     = 0u;                // 44..47 (phi_pool / switch_pool / catch_pool length)
 
-    bool is_volatile() const noexcept { return (flags & 1u) != 0; }
+    bool is_volatile() const noexcept { return (flags & flag_volatile) != 0u; }
+    void set_volatile(bool v) noexcept {
+        if (v)
+            flags |= flag_volatile;
+        else
+            flags &= static_cast<u8>(~flag_volatile);
+    }
+
+    bool lp_cleanup() const noexcept { return (flags & flag_lp_cleanup) != 0u; }
+    void set_lp_cleanup(bool v) noexcept {
+        if (v)
+            flags |= flag_lp_cleanup;
+        else
+            flags &= static_cast<u8>(~flag_lp_cleanup);
+    }
+
+    bool has_pooled_ops() const noexcept { return inline_len == ops_pooled_tag; }
+    u32  op_count() const noexcept { return has_pooled_ops() ? inline_ops[1] : inline_len; }
+    u32  op_off() const noexcept { return inline_ops[0]; }
+    u32  op_len() const noexcept { return inline_ops[1]; }
+    u32  op_cap() const noexcept { return inline_ops[2]; }
+
+    void add_inline_op(u32 v) noexcept {
+        assert(inline_len < 3u);
+        inline_ops[inline_len++] = v;
+    }
+    void set_inline_ops(u32 a) noexcept {
+        inline_len    = 1u;
+        inline_ops[0] = a;
+    }
+    void set_inline_ops(u32 a, u32 b) noexcept {
+        inline_len    = 2u;
+        inline_ops[0] = a;
+        inline_ops[1] = b;
+    }
+    void set_inline_ops(u32 a, u32 b, u32 c) noexcept {
+        inline_len    = 3u;
+        inline_ops[0] = a;
+        inline_ops[1] = b;
+        inline_ops[2] = c;
+    }
+    void clear_ops() noexcept { inline_len = 0u; }
+
+    u64  imm_u64() const noexcept { return payload; }
+    void set_imm_u64(u64 v) noexcept { payload = v; }
+
+    double imm_f64() const noexcept { return std::bit_cast<double>(payload); }
+    void   set_imm_f64(double v) noexcept { payload = std::bit_cast<u64>(v); }
+
+    u32  bb_true() const noexcept { return static_cast<u32>(payload); }
+    u32  bb_false() const noexcept { return static_cast<u32>(payload >> 32); }
+    void set_bb_true(u32 b) noexcept {
+        payload = (payload & 0xFFFF'FFFF'0000'0000ULL) | static_cast<u64>(b);
+    }
+    void set_bb_false(u32 b) noexcept {
+        payload = (payload & 0x0000'0000'FFFF'FFFFULL) | (static_cast<u64>(b) << 32);
+    }
+    void set_bbs(u32 t, u32 f) noexcept {
+        payload = static_cast<u64>(t) | (static_cast<u64>(f) << 32);
+    }
+
+    mem_order_t order() const noexcept { return static_cast<mem_order_t>(payload & 0xFFu); }
+    rmw_op_t    rmw() const noexcept { return static_cast<rmw_op_t>((payload >> 8) & 0xFFu); }
+    void        set_order(mem_order_t o) noexcept {
+        payload = (payload & ~0xFFULL) | static_cast<u64>(o);
+    }
+    void set_rmw(rmw_op_t r) noexcept {
+        payload = (payload & ~0xFF00ULL) | (static_cast<u64>(r) << 8);
+    }
+
+    u32  extra_off() const noexcept { return sig_id; }
+    void set_extra(u32 off, u32 len) noexcept {
+        sig_id    = off;
+        extra_len = len;
+    }
 };
+
+static_assert(sizeof(inst_t) <= 48u, "inst_t must stay <= 48 bytes");
+static_assert(std::is_trivially_copyable_v<inst_t>, "inst_t must be trivially copyable");
 
 struct block_t {
     u32              id = invalid_id;
@@ -304,18 +381,231 @@ struct block_t {
 };
 
 struct func_t {
-    u32                  id             = invalid_id;
-    std::string          name;
-    linkage_t            linkage        = linkage_t::external;
-    visibility_t         visibility     = visibility_t::default_vis;
-    std::string          comdat;
-    std::string          section;
-    bool                 is_declaration = false;
-    bool                 dso_local      = true;
-    u32                  personality_fn = invalid_id; // optional __gxx_personality_v0 func_id
-    abi_sig_t            sig;
-    std::vector<block_t> blocks;
-    std::vector<inst_t>  insts;
+    u32                         id             = invalid_id;
+    std::string                 name;
+    linkage_t                   linkage        = linkage_t::external;
+    visibility_t                visibility     = visibility_t::default_vis;
+    std::string                 comdat;
+    std::string                 section;
+    bool                        is_declaration = false;
+    bool                        dso_local      = true;
+    u32                         personality_fn = invalid_id; // optional __gxx_personality_v0 func_id
+    abi_sig_t                   sig;
+    std::vector<block_t>        blocks;
+    std::vector<inst_t>         insts;
+    std::vector<u32>            op_pool;
+    std::vector<phi_incoming_t> phi_pool;
+    std::vector<switch_case_t>  switch_pool;
+    std::vector<u32>            catch_pool;
+
+    std::span<const u32> inst_ops(const inst_t& ins) const noexcept {
+        if (!ins.has_pooled_ops())
+            return std::span<const u32>(ins.inline_ops, ins.inline_len);
+        return std::span<const u32>(op_pool.data() + ins.inline_ops[0], ins.inline_ops[1]);
+    }
+
+    std::span<u32> inst_ops(inst_t& ins) noexcept {
+        if (!ins.has_pooled_ops())
+            return std::span<u32>(ins.inline_ops, ins.inline_len);
+        return std::span<u32>(op_pool.data() + ins.inline_ops[0], ins.inline_ops[1]);
+    }
+
+    u32 inst_op(const inst_t& ins, std::size_t idx) const noexcept {
+        return inst_ops(ins)[idx];
+    }
+
+    void add_op(inst_t& ins, u32 val) {
+        if (!ins.has_pooled_ops()) {
+            if (ins.inline_len < 3u) {
+                ins.inline_ops[ins.inline_len++] = val;
+                return;
+            }
+            u32 off = static_cast<u32>(op_pool.size());
+            op_pool.resize(op_pool.size() + 8u, invalid_id);
+            op_pool[off + 0u] = ins.inline_ops[0];
+            op_pool[off + 1u] = ins.inline_ops[1];
+            op_pool[off + 2u] = ins.inline_ops[2];
+            op_pool[off + 3u] = val;
+            ins.inline_len    = inst_t::ops_pooled_tag;
+            ins.inline_ops[0] = off;
+            ins.inline_ops[1] = 4u;
+            ins.inline_ops[2] = 8u;
+            return;
+        }
+        if (ins.inline_ops[1] < ins.inline_ops[2]) {
+            op_pool[ins.inline_ops[0] + ins.inline_ops[1]++] = val;
+            return;
+        }
+        u32 new_cap = ins.inline_ops[2] * 2u;
+        u32 new_off = static_cast<u32>(op_pool.size());
+        op_pool.resize(op_pool.size() + new_cap, invalid_id);
+        std::memcpy(op_pool.data() + new_off, op_pool.data() + ins.inline_ops[0],
+                    ins.inline_ops[1] * sizeof(u32));
+        op_pool[new_off + ins.inline_ops[1]] = val;
+        ins.inline_ops[0]                    = new_off;
+        ins.inline_ops[1]                   += 1u;
+        ins.inline_ops[2]                    = new_cap;
+    }
+
+    void set_ops(inst_t& ins, std::span<const u32> vals) {
+        if (vals.size() <= 3u) {
+            ins.inline_len = static_cast<u8>(vals.size());
+            for (std::size_t i = 0u; i < vals.size(); ++i)
+                ins.inline_ops[i] = vals[i];
+            return;
+        }
+        if (ins.has_pooled_ops() && vals.size() <= ins.inline_ops[2]) {
+            std::memcpy(op_pool.data() + ins.inline_ops[0], vals.data(), vals.size() * sizeof(u32));
+            ins.inline_ops[1] = static_cast<u32>(vals.size());
+            return;
+        }
+        u32 off = static_cast<u32>(op_pool.size());
+        op_pool.insert(op_pool.end(), vals.begin(), vals.end());
+        ins.inline_len    = inst_t::ops_pooled_tag;
+        ins.inline_ops[0] = off;
+        ins.inline_ops[1] = static_cast<u32>(vals.size());
+        ins.inline_ops[2] = static_cast<u32>(vals.size());
+    }
+
+    void set_ops(inst_t& ins, std::initializer_list<u32> vals) {
+        set_ops(ins, std::span<const u32>(vals.begin(), vals.size()));
+    }
+
+    std::span<const phi_incoming_t> phi_in(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const phi_incoming_t>(phi_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    std::span<phi_incoming_t> phi_in(inst_t& ins) noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<phi_incoming_t>(phi_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    void set_phi_in(inst_t& ins, std::span<const phi_incoming_t> vals) {
+        if (vals.empty()) {
+            ins.set_extra(invalid_id, 0u);
+            return;
+        }
+        if (ins.extra_len >= vals.size()) {
+            std::memcpy(phi_pool.data() + ins.extra_off(), vals.data(),
+                        vals.size() * sizeof(phi_incoming_t));
+            ins.extra_len = static_cast<u32>(vals.size());
+            return;
+        }
+        u32 off = static_cast<u32>(phi_pool.size());
+        phi_pool.insert(phi_pool.end(), vals.begin(), vals.end());
+        ins.set_extra(off, static_cast<u32>(vals.size()));
+    }
+
+    void set_phi_in(inst_t& ins, std::initializer_list<phi_incoming_t> vals) {
+        set_phi_in(ins, std::span<const phi_incoming_t>(vals.begin(), vals.size()));
+    }
+
+    void add_phi_in(inst_t& ins, phi_incoming_t inc) {
+        if (ins.extra_len == 0u) {
+            u32 off = static_cast<u32>(phi_pool.size());
+            phi_pool.push_back(inc);
+            ins.set_extra(off, 1u);
+            return;
+        }
+        if (ins.extra_off() + ins.extra_len == phi_pool.size()) {
+            phi_pool.push_back(inc);
+            ins.extra_len += 1u;
+            return;
+        }
+        u32 old_off = ins.extra_off();
+        u32 old_len = ins.extra_len;
+        u32 new_off = static_cast<u32>(phi_pool.size());
+        phi_pool.reserve(phi_pool.size() + old_len + 1u);
+        phi_pool.insert(phi_pool.end(), phi_pool.begin() + old_off,
+                        phi_pool.begin() + old_off + old_len);
+        phi_pool.push_back(inc);
+        ins.set_extra(new_off, old_len + 1u);
+    }
+
+    std::span<const switch_case_t> switch_cases(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const switch_case_t>(switch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    std::span<switch_case_t> switch_cases(inst_t& ins) noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<switch_case_t>(switch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    void set_switch_cases(inst_t& ins, std::span<const switch_case_t> vals) {
+        if (vals.empty()) {
+            ins.set_extra(invalid_id, 0u);
+            return;
+        }
+        if (ins.extra_len >= vals.size()) {
+            std::memcpy(switch_pool.data() + ins.extra_off(), vals.data(),
+                        vals.size() * sizeof(switch_case_t));
+            ins.extra_len = static_cast<u32>(vals.size());
+            return;
+        }
+        u32 off = static_cast<u32>(switch_pool.size());
+        switch_pool.insert(switch_pool.end(), vals.begin(), vals.end());
+        ins.set_extra(off, static_cast<u32>(vals.size()));
+    }
+
+    void add_switch_case(inst_t& ins, switch_case_t sc) {
+        if (ins.extra_len == 0u) {
+            u32 off = static_cast<u32>(switch_pool.size());
+            switch_pool.push_back(sc);
+            ins.set_extra(off, 1u);
+            return;
+        }
+        if (ins.extra_off() + ins.extra_len == switch_pool.size()) {
+            switch_pool.push_back(sc);
+            ins.extra_len += 1u;
+            return;
+        }
+        u32 old_off = ins.extra_off();
+        u32 old_len = ins.extra_len;
+        u32 new_off = static_cast<u32>(switch_pool.size());
+        switch_pool.reserve(switch_pool.size() + old_len + 1u);
+        switch_pool.insert(switch_pool.end(), switch_pool.begin() + old_off,
+                           switch_pool.begin() + old_off + old_len);
+        switch_pool.push_back(sc);
+        ins.set_extra(new_off, old_len + 1u);
+    }
+
+    void clear_switch_cases(inst_t& ins) noexcept {
+        ins.set_extra(invalid_id, 0u);
+    }
+
+    std::span<const u32> catch_globals(const inst_t& ins) const noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<const u32>(catch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    std::span<u32> catch_globals(inst_t& ins) noexcept {
+        if (ins.extra_len == 0u)
+            return {};
+        return std::span<u32>(catch_pool.data() + ins.extra_off(), ins.extra_len);
+    }
+
+    void set_catch_globals(inst_t& ins, std::span<const u32> vals) {
+        if (vals.empty()) {
+            ins.set_extra(invalid_id, 0u);
+            return;
+        }
+        if (ins.extra_len >= vals.size()) {
+            std::memcpy(catch_pool.data() + ins.extra_off(), vals.data(),
+                        vals.size() * sizeof(u32));
+            ins.extra_len = static_cast<u32>(vals.size());
+            return;
+        }
+        u32 off = static_cast<u32>(catch_pool.size());
+        catch_pool.insert(catch_pool.end(), vals.begin(), vals.end());
+        ins.set_extra(off, static_cast<u32>(vals.size()));
+    }
 
     u32 add_block(std::string bname) {
         u32     bid = static_cast<u32>(blocks.size());
@@ -331,7 +621,7 @@ struct func_t {
         u32 iid       = static_cast<u32>(insts.size());
         inst.id       = iid;
         inst.block_id = bid;
-        insts.push_back(std::move(inst));
+        insts.push_back(inst);
         blocks[bid].insts.push_back(iid);
 
         return iid;

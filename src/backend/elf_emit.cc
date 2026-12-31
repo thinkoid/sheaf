@@ -32,6 +32,7 @@ inline constexpr u64 k_shf_alloc     = 0x2u;
 inline constexpr u64 k_shf_execinstr = 0x4u;
 inline constexpr u64 k_shf_info_link = 0x40u;
 inline constexpr u64 k_shf_group     = 0x200u;
+inline constexpr u64 k_shf_tls       = 0x400u;
 
 inline constexpr u32 k_grp_comdat = 1u;
 
@@ -43,6 +44,7 @@ inline constexpr u8 k_stt_notype  = 0u;
 inline constexpr u8 k_stt_object  = 1u;
 inline constexpr u8 k_stt_func    = 2u;
 inline constexpr u8 k_stt_section = 3u;
+inline constexpr u8 k_stt_tls     = 6u;
 
 inline constexpr u8 k_stv_default   = 0u;
 inline constexpr u8 k_stv_hidden    = 2u;
@@ -58,14 +60,17 @@ inline constexpr u32 k_r_a64_adr_prel_pg_hi21 = 275u;
 inline constexpr u32 k_r_a64_add_abs_lo12_nc = 277u;
 inline constexpr u32 k_r_a64_jump26          = 282u;
 inline constexpr u32 k_r_a64_call26          = 283u;
-inline constexpr u32 k_r_a64_adr_got_page    = 311u;
-inline constexpr u32 k_r_a64_ld64_got_lo12_nc = 312u;
+inline constexpr u32 k_r_a64_adr_got_page        = 311u;
+inline constexpr u32 k_r_a64_ld64_got_lo12_nc    = 312u;
+inline constexpr u32 k_r_a64_tlsle_add_tprel_hi12    = 549u;
+inline constexpr u32 k_r_a64_tlsle_add_tprel_lo12_nc = 551u;
 
 // x86-64 relocation types.
 inline constexpr u32 k_r_x64_64       = 1u;
 inline constexpr u32 k_r_x64_pc32     = 2u;
 inline constexpr u32 k_r_x64_plt32    = 4u;
 inline constexpr u32 k_r_x64_gotpcrel = 9u;
+inline constexpr u32 k_r_x64_tpoff32  = 23u;
 
 struct elf64_ehdr_t {
     u8  e_ident[16];
@@ -210,12 +215,15 @@ u32 map_reloc_type(reloc_kind_t k) noexcept {
     case reloc_kind_t::a64_jump26:          return k_r_a64_jump26;
     case reloc_kind_t::a64_adr_prel_pg_hi21: return k_r_a64_adr_prel_pg_hi21;
     case reloc_kind_t::a64_add_abs_lo12_nc: return k_r_a64_add_abs_lo12_nc;
-    case reloc_kind_t::a64_adr_got_page:    return k_r_a64_adr_got_page;
-    case reloc_kind_t::a64_ld64_got_lo12_nc: return k_r_a64_ld64_got_lo12_nc;
-    case reloc_kind_t::x64_abs64:           return k_r_x64_64;
-    case reloc_kind_t::x64_pc32:            return k_r_x64_pc32;
-    case reloc_kind_t::x64_plt32:           return k_r_x64_plt32;
-    case reloc_kind_t::x64_gotpcrel:        return k_r_x64_gotpcrel;
+    case reloc_kind_t::a64_adr_got_page:           return k_r_a64_adr_got_page;
+    case reloc_kind_t::a64_ld64_got_lo12_nc:       return k_r_a64_ld64_got_lo12_nc;
+    case reloc_kind_t::a64_tlsle_add_tprel_hi12:   return k_r_a64_tlsle_add_tprel_hi12;
+    case reloc_kind_t::a64_tlsle_add_tprel_lo12_nc: return k_r_a64_tlsle_add_tprel_lo12_nc;
+    case reloc_kind_t::x64_abs64:                  return k_r_x64_64;
+    case reloc_kind_t::x64_pc32:                   return k_r_x64_pc32;
+    case reloc_kind_t::x64_plt32:                  return k_r_x64_plt32;
+    case reloc_kind_t::x64_gotpcrel:               return k_r_x64_gotpcrel;
+    case reloc_kind_t::x64_tpoff32:                return k_r_x64_tpoff32;
     }
     return 0u;
 }
@@ -277,7 +285,7 @@ public:
             raw_sym_t       s;
             s.name       = g.name;
             s.binding    = map_binding(g.linkage, g.is_declaration);
-            s.type       = k_stt_object;
+            s.type       = (g.tls != tls_model_t::none) ? k_stt_tls : k_stt_object;
             s.visibility = map_visibility(g.visibility);
             s.size       = g.is_declaration ? 0u : g.byte_size;
             m_global_syms[gi] = add_sym(std::move(s));
@@ -423,7 +431,21 @@ private:
                                                [](u8 b) { return b == 0u; }));
 
             u32 sec_h = invalid_id;
-            if (!g.section.empty()) {
+            if (g.tls != tls_model_t::none) {
+                if (is_zero_bss) {
+                    if (m_tbss_sec == invalid_id) {
+                        m_tbss_sec = add_section(".tbss", k_sht_nobits,
+                                                 k_shf_alloc | k_shf_write | k_shf_tls, aln);
+                    }
+                    sec_h = m_tbss_sec;
+                } else {
+                    if (m_tdata_sec == invalid_id) {
+                        m_tdata_sec = add_section(".tdata", k_sht_progbits,
+                                                  k_shf_alloc | k_shf_write | k_shf_tls, aln);
+                    }
+                    sec_h = m_tdata_sec;
+                }
+            } else if (!g.section.empty()) {
                 u64 flags = k_shf_alloc | (g.is_const ? 0u : k_shf_write);
                 sec_h     = find_or_add_named_section(g.section, k_sht_progbits, flags, aln, g.comdat);
             } else if (!g.comdat.empty()) {
@@ -1280,6 +1302,8 @@ private:
     u32                                  m_rodata_sec = 0u;
     u32                                  m_data_sec   = 0u;
     u32                                  m_bss_sec    = 0u;
+    u32                                  m_tdata_sec  = invalid_id;
+    u32                                  m_tbss_sec   = invalid_id;
 
     std::vector<u32>                     m_global_syms;
     std::vector<u32>                     m_func_syms;

@@ -9,6 +9,7 @@
 #include <fstream>
 
 #include "xf/lex/lexer.hh"
+#include "xf/support/hash.hh"
 #include "xf/support/builtin_names.hh"
 
 namespace xf {
@@ -547,6 +548,12 @@ preprocessor_t::preprocessor_t(source_map_t&  sm,
         define_object(k, v);
     for (const std::string& u : m_cfg.undefs)
         undef(u);
+
+    if (m_cfg.shared_cache != nullptr && m_cfg.header_image != nullptr
+        && m_cfg.shared_state_seed != 0u && m_interner.base_size() > 0u) {
+        m_clean_prefix_ok  = true;
+        m_clean_state_hash = m_cfg.shared_state_seed;
+    }
 }
 
 void preprocessor_t::register_macro(macro_def_t def) {
@@ -563,6 +570,13 @@ void preprocessor_t::register_macro(macro_def_t def) {
                 def.has_pragma_op = true;
         }
     }
+    if (m_recording_replay && !m_replay_tainted && m_rec_replay != nullptr) {
+        shared_pp_cache_t::macro_delta_t d;
+        d.is_undef = false;
+        d.name     = id;
+        d.def      = def;
+        m_rec_replay->macros.push_back(std::move(d));
+    }
     if (id >= m_macro_table.size())
         m_macro_table.resize(id + 1u, nullptr);
     m_macro_pool.push_back(std::move(def));
@@ -570,6 +584,12 @@ void preprocessor_t::register_macro(macro_def_t def) {
 }
 
 void preprocessor_t::unregister_macro(sym_id_t name) {
+    if (m_recording_replay && !m_replay_tainted && m_rec_replay != nullptr) {
+        shared_pp_cache_t::macro_delta_t d;
+        d.is_undef = true;
+        d.name     = name;
+        m_rec_replay->macros.push_back(std::move(d));
+    }
     if (name < m_macro_table.size())
         m_macro_table[name] = nullptr;
 }
@@ -993,6 +1013,10 @@ bool preprocessor_t::expand_one_macro(const token_t&            inv_tok,
                                       std::vector<token_t>&     produced) {
     // Builtin dynamic macros.
     if (def.is_builtin) {
+        if (m_recording_replay) {
+            m_replay_tainted = true;
+            m_replay_fatal   = true;
+        }
         std::string text;
         tok_kind_t  kind = tok_kind_t::pp_number;
 
@@ -1846,7 +1870,34 @@ preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_vie
                && "XF_VERIFY_MEMO: disk header resolution cache mismatch");
 #endif
     } else {
-        disk_res = resolve_disk_uncached();
+        bool shared_hit = false;
+        if (m_cfg.shared_cache != nullptr && m_cfg.shared_cache->enable_disk_cache) {
+            std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+            auto sit = m_cfg.shared_cache->disk_resolve.find(cache_key);
+            if (sit != m_cfg.shared_cache->disk_resolve.end()) {
+                disk_res.found      = sit->second.found;
+                disk_res.path       = sit->second.path;
+                disk_res.dir        = sit->second.dir;
+                disk_res.search_idx = sit->second.search_idx;
+                shared_hit          = true;
+            }
+        }
+        if (shared_hit) {
+#ifdef XF_VERIFY_MEMO
+            disk_resolve_entry_t fresh = resolve_disk_uncached();
+            assert(fresh.found == disk_res.found && fresh.path == disk_res.path
+                   && fresh.search_idx == disk_res.search_idx
+                   && "XF_VERIFY_MEMO: shared disk header resolution cache mismatch");
+#endif
+        } else {
+            disk_res = resolve_disk_uncached();
+            if (m_cfg.shared_cache != nullptr && m_cfg.shared_cache->enable_disk_cache) {
+                std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+                m_cfg.shared_cache->disk_resolve.emplace(
+                    cache_key, shared_pp_cache_t::disk_resolve_t{disk_res.found, disk_res.path,
+                                                                 disk_res.dir, disk_res.search_idx});
+            }
+        }
         m_disk_resolve_cache.emplace(std::move(cache_key), disk_res);
     }
 
@@ -1911,6 +1962,178 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             ++m_guard_skips;
             return;
         }
+
+        // Stage E1: clean-prefix .xfi stdlib header replay cache (outermost system include boundary).
+        if (!m_in_system_header && m_clean_prefix_ok && !m_stdlib_state_dirty
+            && m_cfg.shared_cache != nullptr && rh.image_name_sym != sym_invalid) {
+            u64 rkey = hash_u64(m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) * 0x9e3779b97f4a7c15ULL));
+            std::shared_ptr<const shared_pp_cache_t::xfi_replay_t> cached;
+            {
+                std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+                auto rit = m_cfg.shared_cache->xfi_replays.find(rkey);
+                if (rit != m_cfg.shared_cache->xfi_replays.end()
+                    && rit->second->state_hash == m_clean_state_hash
+                    && rit->second->header_sym == rh.image_name_sym) {
+                    cached = rit->second;
+                }
+            }
+            if (cached != nullptr) {
+                m_cfg.shared_cache->xfi_replay_hits.fetch_add(1u, std::memory_order_relaxed);
+                u32                   base_lim = cached->base_lim;
+                std::vector<sym_id_t> sym_remap(cached->extra_syms.size(), sym_invalid);
+                for (std::size_t k = 0u; k < cached->extra_syms.size(); ++k)
+                    sym_remap[k] = m_interner.intern(cached->extra_syms[k]);
+                auto map_sym = [&](sym_id_t s) noexcept -> sym_id_t {
+                    if (s == sym_invalid || s <= base_lim)
+                        return s;
+                    return sym_remap[static_cast<std::size_t>(s - base_lim - 1u)];
+                };
+#ifdef XF_VERIFY_MEMO
+                std::size_t out_before = out.size();
+                ++m_image_hits;
+                active_file_t child;
+                child.from_image        = true;
+                child.image_name_sym    = rh.image_name_sym;
+                child.image_header_name = std::move(hname);
+                m_in_system_header      = true;
+                ++m_include_depth;
+                process_token_stream(rh.image_tokens, child, out);
+                --m_include_depth;
+                m_in_system_header = false;
+                assert(out.size() - out_before == cached->tokens.size()
+                       && "XF_VERIFY_MEMO: .xfi replay token count mismatch");
+                for (std::size_t k = 0u; k < cached->tokens.size(); ++k) {
+                    const token_t& a = out[out_before + k];
+                    const token_t& b = cached->tokens[k];
+                    assert(a.kind == b.kind && a.flags == b.flags && a.len == b.len
+                           && a.sym == map_sym(b.sym)
+                           && "XF_VERIFY_MEMO: .xfi replay token content mismatch");
+                }
+                m_clean_state_hash = hash_u64(
+                    m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+                return;
+#else
+                std::size_t old_sz = out.size();
+                out.insert(out.end(), cached->tokens.begin(), cached->tokens.end());
+                if (!sym_remap.empty()) {
+                    for (std::size_t k = old_sz; k < out.size(); ++k) {
+                        if (out[k].sym > base_lim)
+                            out[k].sym = map_sym(out[k].sym);
+                    }
+                }
+                for (const auto& md : cached->macros) {
+                    if (md.is_undef) {
+                        unregister_macro(map_sym(md.name));
+                    } else if (sym_remap.empty()) {
+                        register_macro(md.def);
+                    } else {
+                        macro_def_t def = md.def;
+                        def.name        = map_sym(def.name);
+                        def.va_param    = map_sym(def.va_param);
+                        for (sym_id_t& p : def.params)
+                            p = map_sym(p);
+                        for (token_t& t : def.body)
+                            t.sym = map_sym(t.sym);
+                        register_macro(std::move(def));
+                    }
+                }
+                for (sym_id_t ps : cached->pragma_once) {
+                    sym_id_t ms = map_sym(ps);
+                    if (ms >= m_image_pragma_once.size())
+                        m_image_pragma_once.resize(ms + 1u, 0u);
+                    m_image_pragma_once[ms] = 1u;
+                }
+                for (const std::string& pp_path : cached->pragma_once_paths)
+                    m_pragma_once.insert(pp_path);
+                m_image_hits  += cached->image_hits;
+                m_guard_skips += cached->guard_skips;
+                m_clean_state_hash = hash_u64(
+                    m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+                return;
+#endif
+            }
+
+            // Cache miss: record tokens + macro/pragma_once deltas during fresh expansion.
+            m_cfg.shared_cache->xfi_replay_misses.fetch_add(1u, std::memory_order_relaxed);
+            std::size_t out_before   = out.size();
+            u64         hits_before  = m_image_hits;
+            u64         skips_before = m_guard_skips;
+            u64         state_before = m_clean_state_hash;
+            m_rec_replay             = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
+            m_rec_replay->state_hash = state_before;
+            m_rec_replay->header_sym = rh.image_name_sym;
+            m_rec_replay->base_lim   = m_interner.base_size();
+            m_recording_replay       = true;
+            m_replay_tainted         = false;
+            m_replay_fatal           = false;
+
+            ++m_image_hits;
+            active_file_t child;
+            child.from_image        = true;
+            child.image_name_sym    = rh.image_name_sym;
+            child.image_header_name = std::move(hname);
+
+            m_in_system_header = true;
+            ++m_include_depth;
+            process_token_stream(rh.image_tokens, child, out);
+            --m_include_depth;
+            m_in_system_header = false;
+            m_recording_replay = false;
+
+            if (m_diag.has_errors() || m_stdlib_state_dirty || m_replay_fatal) {
+                m_replay_tainted  = true;
+                m_clean_prefix_ok = false;
+            }
+            if (!m_replay_tainted) {
+                u32                                base_lim = m_rec_replay->base_lim;
+                std::unordered_map<sym_id_t, sym_id_t> local_to_canon;
+                auto canon_sym = [&](sym_id_t s) -> sym_id_t {
+                    if (s == sym_invalid || s <= base_lim)
+                        return s;
+                    auto it = local_to_canon.find(s);
+                    if (it != local_to_canon.end())
+                        return it->second;
+                    sym_id_t ns = static_cast<sym_id_t>(base_lim + 1u + m_rec_replay->extra_syms.size());
+                    m_rec_replay->extra_syms.emplace_back(m_interner.view(s));
+                    local_to_canon.emplace(s, ns);
+                    return ns;
+                };
+                m_rec_replay->tokens.assign(out.begin() + static_cast<std::ptrdiff_t>(out_before), out.end());
+                for (token_t& t : m_rec_replay->tokens) {
+                    t.aux    = 0u;
+                    t.offset = 0u;
+                    if (t.sym > base_lim)
+                        t.sym = canon_sym(t.sym);
+                }
+                for (auto& md : m_rec_replay->macros) {
+                    md.name = canon_sym(md.name);
+                    if (!md.is_undef) {
+                        md.def.name     = md.name;
+                        md.def.va_param = canon_sym(md.def.va_param);
+                        for (sym_id_t& p : md.def.params)
+                            p = canon_sym(p);
+                        for (token_t& t : md.def.body) {
+                            t.offset = 0u;
+                            if (t.sym > base_lim)
+                                t.sym = canon_sym(t.sym);
+                        }
+                    }
+                }
+                for (sym_id_t& ps : m_rec_replay->pragma_once)
+                    ps = canon_sym(ps);
+                m_rec_replay->image_hits  = m_image_hits - hits_before;
+                m_rec_replay->guard_skips = m_guard_skips - skips_before;
+                std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+                m_cfg.shared_cache->xfi_replays.emplace(rkey, m_rec_replay);
+            }
+            m_rec_replay.reset();
+            if (m_clean_prefix_ok) {
+                m_clean_state_hash = hash_u64(
+                    state_before ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+            }
+            return;
+        }
+
         ++m_image_hits;
         active_file_t child;
         child.from_image        = true;
@@ -1925,6 +2148,9 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         m_in_system_header = prev_sys;
         return;
     }
+
+    if (m_recording_replay && (m_cfg.shared_cache == nullptr || !m_cfg.shared_cache->enable_disk_cache))
+        m_replay_tainted = true;
 
     if (m_pragma_once.contains(rh.path)) {
         ++m_guard_skips;
@@ -1952,13 +2178,36 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         return;
     }
 
-    auto loaded = m_sm.load_file(rh.path);
-    if (!loaded.has_value()) {
-        m_diag.error(span_t{err_off, err_off + 1u}, loaded.error());
-        return;
+    file_id_t fid = file_invalid;
+    if (m_cfg.shared_cache != nullptr && m_cfg.shared_cache->enable_disk_cache) {
+        std::shared_ptr<const std::string> cached_txt;
+        {
+            std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+            auto fit = m_cfg.shared_cache->file_texts.find(rh.path);
+            if (fit != m_cfg.shared_cache->file_texts.end())
+                cached_txt = fit->second;
+        }
+        if (cached_txt != nullptr) {
+            fid = m_sm.add_buffer(rh.path, *cached_txt);
+        } else {
+            auto loaded = m_sm.load_file(rh.path);
+            if (!loaded.has_value()) {
+                m_diag.error(span_t{err_off, err_off + 1u}, loaded.error());
+                return;
+            }
+            fid = *loaded;
+            auto txt = std::make_shared<std::string>(m_sm.content(fid));
+            std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+            m_cfg.shared_cache->file_texts.emplace(rh.path, std::move(txt));
+        }
+    } else {
+        auto loaded = m_sm.load_file(rh.path);
+        if (!loaded.has_value()) {
+            m_diag.error(span_t{err_off, err_off + 1u}, loaded.error());
+            return;
+        }
+        fid = *loaded;
     }
-
-    file_id_t     fid = *loaded;
     lex_options_t lopts;
     lopts.link_brackets = false;
     lopts.emit_eof      = false;
@@ -1979,9 +2228,16 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
     child.dir            = rh.dir;
     child.search_idx     = rh.search_idx;
 
+    bool is_sys_disk = (rh.search_idx >= static_cast<int>(m_cfg.include_dirs.size()));
+    bool prev_sys    = m_in_system_header;
+    if (is_sys_disk)
+        m_in_system_header = true;
     ++m_include_depth;
     process_token_stream(ins_it->second.tokens, child, out);
     --m_include_depth;
+    m_in_system_header = prev_sys;
+    if (is_sys_disk && !prev_sys && m_clean_prefix_ok)
+        m_clean_state_hash = hash_u64(m_clean_state_hash ^ hash_str(rh.path));
 }
 
 void preprocessor_t::handle_embed(std::span<const token_t> args,
@@ -2118,10 +2374,15 @@ void preprocessor_t::handle_pragma_tokens(std::span<const token_t> toks, const a
             if (ctx.image_name_sym >= m_image_pragma_once.size())
                 m_image_pragma_once.resize(ctx.image_name_sym + 1u, 0u);
             m_image_pragma_once[ctx.image_name_sym] = 1u;
+            if (m_recording_replay && !m_replay_tainted && m_rec_replay != nullptr)
+                m_rec_replay->pragma_once.push_back(ctx.image_name_sym);
             return;
         }
-        if (!ctx.canonical_path.empty())
+        if (!ctx.canonical_path.empty()) {
             m_pragma_once.insert(ctx.canonical_path);
+            if (m_recording_replay && !m_replay_tainted && m_rec_replay != nullptr)
+                m_rec_replay->pragma_once_paths.push_back(ctx.canonical_path);
+        }
         auto it = m_file_cache.find(ctx.canonical_path);
         if (it != m_file_cache.end())
             it->second.pragma_once = true;
@@ -2252,6 +2513,8 @@ void preprocessor_t::handle_directive(std::span<const token_t>       line,
 
         sym_id_t mname = def.name;
         register_macro(std::move(def));
+        if (!ctx.from_image && !m_in_system_header)
+            m_clean_prefix_ok = false;
         mark_macro_mutation(mname, m_include_depth == 0u);
         return;
     }
@@ -2259,6 +2522,8 @@ void preprocessor_t::handle_directive(std::span<const token_t>       line,
     if (dir == sym_pp_undef) {
         if (!args.empty() && args[0].kind == tok_kind_t::ident) {
             unregister_macro(args[0].sym);
+            if (!ctx.from_image && !m_in_system_header)
+                m_clean_prefix_ok = false;
             mark_macro_mutation(args[0].sym, m_include_depth == 0u);
         }
         return;
@@ -2359,6 +2624,13 @@ void preprocessor_t::process_token_stream(std::span<const token_t> toks,
 }
 
 std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
+    std::vector<token_t> out;
+    preprocess_file_into(root_file, out);
+    return out;
+}
+
+void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token_t>& out) {
+    out.clear();
     std::string_view src  = m_sm.content(root_file);
     std::string      name = std::string(m_sm.filename(root_file));
     m_base_file           = name;
@@ -2391,7 +2663,8 @@ std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
             });
             if (m_cfg.link_brackets)
                 link_bracket_tokens(lex.tokens.span());
-            return std::vector<token_t>(lex.tokens.begin(), lex.tokens.end());
+            out.assign(lex.tokens.begin(), lex.tokens.end());
+            return;
         }
     }
 
@@ -2401,10 +2674,11 @@ std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
     root_ctx.dir            = parent_dir(name);
     root_ctx.search_idx     = -1;
 
-    std::vector<token_t> out;
-    out.reserve(m_cfg.cpp_mode && m_cfg.header_image != nullptr
-                    ? std::max<std::size_t>(lex.tokens.size() + 64u, 262144u)
-                    : lex.tokens.size() + 64u);
+    std::size_t want_cap = m_cfg.cpp_mode && m_cfg.header_image != nullptr
+                               ? std::max<std::size_t>(lex.tokens.size() + 64u, 262144u)
+                               : lex.tokens.size() + 64u;
+    if (out.capacity() < want_cap)
+        out.reserve(want_cap);
 
     process_token_stream(lex.tokens, root_ctx, out);
 
@@ -2420,8 +2694,6 @@ std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
 
     if (m_cfg.link_brackets)
         link_bracket_tokens(out);
-
-    return out;
 }
 
 std::string format_preprocessed(std::span<const token_t> tokens, const interner_t& interner) {

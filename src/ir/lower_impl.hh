@@ -128,6 +128,7 @@ private:
 
     // Per-function IR builder helpers.
     func_t& cur_fn() noexcept { return m_mod.funcs[m_cur_fn]; }
+    void    add_op(inst_t& ins, u32 val) { cur_fn().add_op(ins, val); }
     bool    cur_bb_terminated() const noexcept;
     u32     emit(inst_t ins);
     u32     emit_entry_alloca(u64 size, u32 align);
@@ -163,6 +164,7 @@ private:
     u32    lower_ref_init_addr(const expr_t* init, type_t* ref_ty);
     void   lower_local_init(u32 dst_ptr, type_t* ty, const expr_t* init);
     void   lower_local_static_cxx(decl_t* d);
+    void   lower_local_tls_cxx(decl_t* d);
     u32    lower_builtin_call(std::string_view name, const expr_t* e);
     u32    lower_call(const expr_t* e, u32 ret_slot_override = invalid_id);
     u32    lower_expr(const expr_t* e);

@@ -1643,22 +1643,25 @@ parser_t::declarator_res_t parser_t::parse_declarator(type_t* base_type,
                 }
 
                 // Trailing C++ method cv/ref/noexcept/override/final/trailing-return qualifiers.
-                // Bind parameter names into a temporary scope so `noexcept(expr)` and `-> decltype(expr)` see them!
+                // Lazily bind parameter names ONLY when `noexcept(...)` or `->` actually appears!
                 if (cpp_mode()) {
-                    bool pushed_pscope = false;
-                    if (!pf.params.empty()) {
-                        m_sema.push_scope();
+                    bool    pushed_pscope = false;
+                    sema_t& sema_ref      = m_sema;
+                    auto    ensure_pscope = [&]() {
+                        if (pushed_pscope || pf.params.empty())
+                            return;
+                        sema_ref.push_scope();
                         pushed_pscope = true;
-                        bool prev_tbs = m_sema.in_tmpl_bind_scope();
-                        m_sema.set_in_tmpl_bind_scope(true);
+                        bool prev_tbs = sema_ref.in_tmpl_bind_scope();
+                        sema_ref.set_in_tmpl_bind_scope(true);
                         for (const auto& pi : pf.params) {
                             if (pi.name != sym_invalid && pi.type != nullptr) {
-                                decl_t* pd = m_sema.make_decl(decl_kind_t::param_decl, pi.name, pi.span, pi.type);
-                                m_sema.declare_ordinary(pd);
+                                decl_t* pd = sema_ref.make_transient_decl(decl_kind_t::param_decl, pi.name, pi.span, pi.type);
+                                sema_ref.declare_ordinary(pd);
                             }
                         }
-                        m_sema.set_in_tmpl_bind_scope(prev_tbs);
-                    }
+                        sema_ref.set_in_tmpl_bind_scope(prev_tbs);
+                    };
                     for (;;) {
                         if (at_sym(sym_kw_const))         { pf.method_flags |= tyf_const_method;    advance(); }
                         else if (at_sym(sym_kw_volatile)) { pf.method_flags |= tyf_volatile_method; advance(); }
@@ -1667,6 +1670,7 @@ parser_t::declarator_res_t parser_t::parse_declarator(type_t* base_type,
                         else if (at_sym(sym_kw_noexcept)) {
                             advance();
                             if (match(tok_kind_t::l_paren)) {
+                                ensure_pscope();
                                 bool prev_unev    = m_sema.in_unevaluated();
                                 bool defer_in_cls = (m_sema.current_class() != nullptr
                                                      && !m_sema.current_class()->is_complete);
@@ -1700,8 +1704,10 @@ parser_t::declarator_res_t parser_t::parse_declarator(type_t* base_type,
                         else if (at_sym(m_syms.s_final))      { found_fin = true; advance(); }
                         else break;
                     }
-                    if (match(tok_kind_t::arrow))
+                    if (match(tok_kind_t::arrow)) {
+                        ensure_pscope();
                         pf.trailing_ret = parse_type_name();
+                    }
                     if (pushed_pscope)
                         m_sema.pop_scope();
                 }
@@ -2409,7 +2415,8 @@ void parser_t::parse_local_decl(std::vector<decl_t*>& out) {
         nd->cxx_flags      = ds.cxx_flags;
         if (cpp_mode() && is_func)
             nd->parent_ns = m_sema.current_ns();
-        if (cpp_mode() && dk == decl_kind_t::var_decl && (ds.storage & sc_static) != 0) {
+        if (cpp_mode() && dk == decl_kind_t::var_decl
+            && (ds.storage & (sc_static | sc_thread_local)) != 0) {
             nd->cxx_flags  |= df_is_local_static;
             nd->parent_func = m_sema.current_func();
         }
@@ -3465,13 +3472,16 @@ expr_t* parser_t::parse_postfix_expr() {
                     type_t* rty = is_arrow ? m_sema.types().decay(base->type) : base->type->non_ref();
                     if (is_arrow && rty->is_pointer())
                         rty = rty->pointee;
-                    if (rty->is_record() && rty->record != nullptr && rty->record->dtor == nullptr) {
-                        expr_t* noop       = m_sema.make_expr(expr_kind_t::cast, span_t{base->span.begin, cur().offset},
-                                                              m_sema.types().void_ty());
-                        noop->cast.operand = nullptr;
-                        noop->cast.target  = m_sema.types().void_ty();
-                        base               = noop;
-                        continue;
+                    if (rty->is_record() && rty->record != nullptr) {
+                        m_sema.ensure_record_complete(rty->record, span_t{base->span.begin, cur().offset});
+                        if (rty->record->dtor == nullptr) {
+                            expr_t* noop       = m_sema.make_expr(expr_kind_t::cast, span_t{base->span.begin, cur().offset},
+                                                                  m_sema.types().void_ty());
+                            noop->cast.operand = nullptr;
+                            noop->cast.target  = m_sema.types().void_ty();
+                            base               = noop;
+                            continue;
+                        }
                     }
                 }
                 base = m_sema.resolve_member_call(base, fname, is_arrow, is_qual, qs.rec,
