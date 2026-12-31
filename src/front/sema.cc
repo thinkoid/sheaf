@@ -259,8 +259,14 @@ sema_t::sema_t(tu_t&          tu,
     add_builtin_fn("__atomic_store", m_tu.types.void_ty());
     add_builtin_fn("__atomic_add_fetch", m_tu.types.llong_ty());
     add_builtin_fn("__atomic_sub_fetch", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_and_fetch", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_or_fetch", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_xor_fetch", m_tu.types.llong_ty());
     add_builtin_fn("__atomic_fetch_add", m_tu.types.llong_ty());
     add_builtin_fn("__atomic_fetch_sub", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_fetch_and", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_fetch_or", m_tu.types.llong_ty());
+    add_builtin_fn("__atomic_fetch_xor", m_tu.types.llong_ty());
     add_builtin_fn("__atomic_exchange_n", m_tu.types.llong_ty());
     add_builtin_fn("__atomic_exchange", m_tu.types.void_ty());
     add_builtin_fn("__atomic_compare_exchange_n", m_tu.types.bool_ty());
@@ -314,7 +320,8 @@ sema_t::sema_t(tu_t&          tu,
     for (std::string_view stem : {
              "ceil", "floor", "trunc", "round", "rint", "nearbyint",
              "sqrt", "cbrt", "copysign", "fmod", "fma", "fmax", "fmin", "fdim",
-             "remainder", "nextafter", "log", "log2", "log10", "log1p",
+             "remainder", "nextafter", "ldexp", "frexp", "modf", "scalbn", "scalbln", "logb",
+             "log", "log2", "log10", "log1p",
              "exp", "exp2", "expm1", "pow", "hypot",
              "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
              "sinh", "cosh", "tanh", "asinh", "acosh", "atanh",
@@ -583,6 +590,9 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
     }
 
     if (prev != nullptr) {
+        if (prev == d)
+            return prev;
+
         // C permits compatible redeclarations of functions, externs, typedefs, and tentative file-scope vars.
         bool compatible = false;
 
@@ -814,7 +824,19 @@ expr_t* sema_t::make_float_lit(double val, span_t sp, type_t* ty) {
 }
 
 expr_t* sema_t::make_str_lit(sym_id_t sym, u32 byte_len, span_t sp) {
-    type_t* arr_ty = m_tu.types.array_of(m_tu.types.char_ty(), byte_len + 1u, true);
+    type_t* char_t = m_tu.types.char_ty();
+    if (sym != sym_invalid) {
+        std::string_view sv = m_interner.view(sym);
+        if (sv.starts_with("U\"") || sv.starts_with("UR\""))
+            char_t = m_tu.types.qual_of(m_tu.types.char32_ty(), qual_const);
+        else if (sv.starts_with("u8\"") || sv.starts_with("u8R\""))
+            char_t = m_tu.types.qual_of(m_tu.types.char8_ty(), qual_const);
+        else if (sv.starts_with("u\"") || sv.starts_with("uR\""))
+            char_t = m_tu.types.qual_of(m_tu.types.char16_ty(), qual_const);
+        else if (sv.starts_with("L\"") || sv.starts_with("LR\""))
+            char_t = m_tu.types.qual_of(m_tu.types.wchar_ty(), qual_const);
+    }
+    type_t* arr_ty = m_tu.types.array_of(char_t, byte_len + 1u, true);
     expr_t* e      = make_expr(expr_kind_t::str_lit, sp, arr_ty);
 
     e->str_lit.sym      = sym;
@@ -961,7 +983,7 @@ bool sema_t::check_assignable(type_t*          dst,
                               std::string_view context) {
     if (dst == nullptr || src == nullptr || dst->is_error() || src->type->is_error())
         return true;
-    if (dst->non_ref()->is_auto())
+    if (dst->contains_auto())
         return true;
 
     if (dst->is_reference()) {
@@ -1028,13 +1050,53 @@ bool sema_t::check_assignable(type_t*          dst,
             return true;
     }
 
+    if (cpp_mode() && src->kind == expr_kind_t::init_list && src->aux == 0u
+        && (d->is_scalar() || d->is_enum())) {
+        return true;
+    }
+
     if (cpp_mode() && src->kind == expr_kind_t::init_list && d->is_record() && d->record != nullptr) {
+        ensure_record_complete(d->record, sp);
         if (d->record->name != sym_invalid && m_interner.view(d->record->name) == "initializer_list"
             && d->record->tmpl_info != nullptr && d->record->tmpl_info->arg_count == 1u) {
             return true;
         }
         if (!d->record->has_user_ctor && src->aux <= d->record->field_count)
             return true;
+        if (d->record->has_user_ctor) {
+            if (src->aux == 0u && d->record->default_ctor != nullptr && !d->record->default_ctor->is_deleted()
+                && (d->record->default_ctor->cxx_flags & df_explicit) == 0) {
+                return true;
+            }
+            std::span<expr_t* const> items(src->init_list.items, src->aux);
+            std::vector<decl_t*>     ctors;
+            for (u32 i = 0; i < d->record->method_count; ++i) {
+                decl_t* m = d->record->methods[i];
+                if (m->is_ctor() && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0)
+                    ctors.push_back(m);
+            }
+            if (m_active_parser != nullptr && d->record->member_template_count > 0u) {
+                for (u32 mi = 0; mi < d->record->member_template_count; ++mi) {
+                    template_decl_t* mt = d->record->member_templates[mi];
+                    if (mt == nullptr || !mt->is_ctor)
+                        continue;
+                    std::vector<decl_t*> insts;
+                    m_active_parser->resolve_func_template_call(mt, {}, items, d->record, d, false, sp, &insts, {}, true);
+                    for (decl_t* m : insts) {
+                        if (m != nullptr && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0)
+                            ctors.push_back(m);
+                    }
+                }
+            }
+            if (!ctors.empty()) {
+                if (resolve_overload(ctors, items).best != nullptr)
+                    return true;
+                expr_t* nonconst_src = const_cast<expr_t*>(src);
+                expr_t* single[1]    = {nonconst_src};
+                if (resolve_overload(ctors, single).best != nullptr)
+                    return true;
+            }
+        }
     }
 
     if (d->kind == type_kind_t::va_list_ty && s->kind == type_kind_t::va_list_ty)
@@ -1072,18 +1134,32 @@ bool sema_t::check_assignable(type_t*          dst,
 
     if (cpp_mode() && s->is_record() && s->record != nullptr) {
         ensure_record_complete(s->record, sp);
-        for (u32 i = 0; i < s->record->method_count; ++i) {
-            decl_t* m = s->record->methods[i];
-            if ((m->cxx_flags & df_conv_op) != 0 && !m->is_deleted()
-                && m->type != nullptr && m->type->is_func() && m->type->fn.ret != nullptr) {
-                type_t* mr = m->type->fn.ret->non_ref()->unq;
-                if (m_tu.types.same_type(mr, d, true)
-                    || (mr->is_arithmetic() && d->is_arithmetic())
-                    || (mr->is_pointer() && d->is_pointer() && m_tu.types.is_compatible_ptr(d, mr))) {
-                    return true;
+        auto has_conv_op = [&](auto&& self, record_decl_t* r) -> bool {
+            if (r == nullptr)
+                return false;
+            for (u32 i = 0; i < r->method_count; ++i) {
+                decl_t* m = r->methods[i];
+                if ((m->cxx_flags & df_conv_op) != 0 && !m->is_deleted()
+                    && (m->cxx_flags & df_explicit) == 0
+                    && m->type != nullptr && m->type->is_func() && m->type->fn.ret != nullptr) {
+                    type_t* mr = m->type->fn.ret->non_ref()->unq;
+                    if (m_tu.types.same_type(mr, d, true)
+                        || (mr->is_arithmetic() && d->is_arithmetic())
+                        || (mr->is_pointer() && d->is_pointer() && m_tu.types.is_compatible_ptr(d, mr))) {
+                        return true;
+                    }
                 }
             }
-        }
+            for (u32 bi = 0; bi < r->base_count; ++bi) {
+                if (r->bases[bi].base != nullptr && self(self, r->bases[bi].base))
+                    return true;
+            }
+            return false;
+        };
+        if (has_conv_op(has_conv_op, s->record))
+            return true;
+        if (m_active_parser != nullptr && m_active_parser->resolve_conv_op_template(s->record, d, sp) != nullptr)
+            return true;
     }
 
     error(sp, "incompatible type in " + std::string(context));
@@ -1184,6 +1260,43 @@ expr_t* sema_t::check_unary(unary_op_t op, expr_t* operand, span_t sp) {
                 if (r.best != nullptr)
                     return check_call(make_decl_ref_direct(r.best, sp), a_span, sp);
             }
+        }
+    }
+
+    // ISO C++ [over.built]: convert class operand with unambiguous non-explicit scalar conversion op
+    // (e.g. `plain_integral<uint64_t>` with `operator uint64_t() const`) for built-in unary operators.
+    if (cpp_mode() && operand->type->non_ref()->is_record()
+        && (op == unary_op_t::plus || op == unary_op_t::minus
+            || op == unary_op_t::bit_not || op == unary_op_t::log_not)) {
+        decl_t* conv = nullptr;
+        auto find_sc = [&](auto&& self, record_decl_t* r) -> void {
+            if (r == nullptr || conv != nullptr)
+                return;
+            for (u32 i = 0; i < r->method_count; ++i) {
+                decl_t* m = r->methods[i];
+                if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || (m->cxx_flags & df_explicit) != 0
+                    || m->type == nullptr || !m->type->is_func() || m->type->fn.ret == nullptr) {
+                    continue;
+                }
+                type_t* mr = m->type->fn.ret->non_ref()->unq;
+                if (mr->is_arithmetic() || mr->is_enum() || (op == unary_op_t::log_not && mr->is_pointer())) {
+                    conv = m;
+                    return;
+                }
+            }
+            for (u32 bi = 0; bi < r->base_count && conv == nullptr; ++bi)
+                self(self, r->bases[bi].base);
+        };
+        find_sc(find_sc, operand->type->non_ref()->record);
+        if (conv != nullptr) {
+            ensure_lazy_defined(conv);
+            type_t* mr          = conv->type->fn.ret;
+            expr_t* mc          = make_expr(expr_kind_t::member_call, sp,
+                                            mr->is_reference() ? mr->pointee : mr->unq);
+            mc->mcall.base      = operand;
+            mc->mcall.method    = conv;
+            mc->mcall.arg_count = 0u;
+            operand             = mc;
         }
     }
 
@@ -1305,11 +1418,22 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
             std::vector<decl_t*> mcands;
             overload_res_t       mr{};
             if (lhs->type->non_ref()->is_record()) {
-                m_tu.types.lookup_methods(lhs->type->non_ref()->record, osym, mcands);
-                if (!mcands.empty()) {
-                    expr_t* a[1] = {rhs};
-                    mr = resolve_overload(mcands, a, lhs->type->non_ref(), lhs->is_lvalue());
+                record_decl_t* lhs_rec = lhs->type->non_ref()->record;
+                m_tu.types.lookup_methods(lhs_rec, osym, mcands);
+                expr_t* a[1] = {rhs};
+                if (m_active_parser != nullptr) {
+                    if (template_decl_t* mt = lookup_template_in_record(lhs_rec, osym)) {
+                        std::vector<decl_t*> mt_insts;
+                        m_active_parser->resolve_func_template_call(
+                            mt, {}, a, lhs_rec, lhs->type->non_ref(), lhs->is_lvalue(), sp, &mt_insts, mcands);
+                        for (decl_t* fn : mt_insts) {
+                            if (fn != nullptr && std::find(mcands.begin(), mcands.end(), fn) == mcands.end())
+                                mcands.push_back(fn);
+                        }
+                    }
                 }
+                if (!mcands.empty())
+                    mr = resolve_overload(mcands, a, lhs->type->non_ref(), lhs->is_lvalue());
             }
             std::vector<decl_t*>          free_ops;
             std::vector<template_decl_t*> free_tmpls;
@@ -1454,36 +1578,124 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
                 }
             }
 
-            // C++20 rewritten relational operators via `<=>`: `a op b` -> `(a <=> b) op 0`.
+            // C++20 rewritten relational operators via `<=>`: `a op b` -> `(a <=> b) op 0`
+            // and reversed `0 op (b <=> a)` (ISO C++20 [over.match.oper]/3.4.4)!
             if (op == binary_op_t::lt || op == binary_op_t::le
                 || op == binary_op_t::gt || op == binary_op_t::ge) {
-                sym_id_t sp_sym = m_interner.intern("operator<=>");
-                bool     has_sp = false;
+                sym_id_t sp_sym     = m_interner.intern("operator<=>");
+                bool     has_direct = false;
+                bool     has_rev    = false;
                 if (lhs->type->non_ref()->is_record()) {
                     std::vector<decl_t*> mc;
                     m_tu.types.lookup_methods(lhs->type->non_ref()->record, sp_sym, mc);
                     if (!mc.empty())
-                        has_sp = true;
+                        has_direct = true;
                 }
-                if (!has_sp) {
+                if (!has_direct) {
                     std::vector<decl_t*>          sp_ops;
                     std::vector<template_decl_t*> sp_tmpls;
-                    if (decl_t* fop = lookup_ordinary(sp_sym))
+                    if (decl_t* fop = lookup_unqualified(sp_sym))
                         sp_ops.push_back(fop);
                     if (template_decl_t* ft = lookup_template(sp_sym))
                         sp_tmpls.push_back(ft);
                     collect_adl_candidates(sp_sym, pair_a, sp_ops, sp_tmpls);
-                    has_sp = !sp_ops.empty() || !sp_tmpls.empty();
+                    has_direct = !sp_ops.empty() || !sp_tmpls.empty();
+                    if (!sp_ops.empty() || !sp_tmpls.empty())
+                        has_rev = true;
                 }
-                if (has_sp) {
-                    expr_t* cmp  = check_binary(binary_op_t::spaceship, lhs, rhs, sp);
-                    if (cmp->type->is_error() || m_tu.types.same_type(cmp->type, lhs->type, true))
+                if (!has_rev && rhs->type->non_ref()->is_record()) {
+                    std::vector<decl_t*> rmc;
+                    m_tu.types.lookup_methods(rhs->type->non_ref()->record, sp_sym, rmc);
+                    if (!rmc.empty())
+                        has_rev = true;
+                }
+                if (!has_rev && lhs->type->non_ref()->is_record() && rhs->type->non_ref()->is_record()) {
+                    std::vector<decl_t*>          sp_ops;
+                    std::vector<template_decl_t*> sp_tmpls;
+                    collect_adl_candidates(sp_sym, pair_a, sp_ops, sp_tmpls);
+                    if (!sp_ops.empty() || !sp_tmpls.empty())
+                        has_rev = true;
+                }
+                if (has_direct) {
+                    if (has_rev) {
+                        bool prev_spec = m_speculating;
+                        bool prev_serr = m_spec_had_error;
+                        auto tx        = m_undo.begin();
+                        m_speculating  = true;
+                        m_spec_had_error = false;
+                        expr_t* cmp = check_binary(binary_op_t::spaceship, lhs, rhs, sp);
+                        bool    ok  = (cmp != nullptr && !cmp->type->is_error() && !m_spec_had_error);
+                        m_speculating = prev_spec;
+                        if (!prev_serr)
+                            m_spec_had_error = false;
+                        if (ok) {
+                            tx.commit();
+                            if (m_tu.types.same_type(cmp->type, lhs->type, true))
+                                return cmp;
+                            expr_t* zero = make_int_lit(0u, false, sp, m_tu.types.int_ty());
+                            return check_binary(op, cmp, zero, sp);
+                        }
+                        tx.rollback();
+                    } else {
+                        expr_t* cmp = check_binary(binary_op_t::spaceship, lhs, rhs, sp);
+                        if (cmp->type->is_error() || m_tu.types.same_type(cmp->type, lhs->type, true))
+                            return cmp;
+                        expr_t* zero = make_int_lit(0u, false, sp, m_tu.types.int_ty());
+                        return check_binary(op, cmp, zero, sp);
+                    }
+                }
+                if (has_rev) {
+                    expr_t* cmp = check_binary(binary_op_t::spaceship, rhs, lhs, sp);
+                    if (cmp->type->is_error())
                         return cmp;
                     expr_t* zero = make_int_lit(0u, false, sp, m_tu.types.int_ty());
-                    return check_binary(op, cmp, zero, sp);
+                    return check_binary(op, zero, cmp, sp);
                 }
             }
         }
+    }
+
+    // ISO C++ [over.built]: convert class operand(s) with non-explicit arithmetic/enum/pointer conversion op
+    // (e.g. `plain_integral<uint64_t>` in `m[0] | m[1]`) when no overloaded binary operator matched.
+    // Never convert the RHS of the built-in comma operator (`decltype(expr, std::true_type())`!).
+    if (cpp_mode() && op != binary_op_t::comma
+        && (lhs->type->non_ref()->is_record() || rhs->type->non_ref()->is_record())) {
+        auto try_conv_scalar = [&](expr_t* e) -> expr_t* {
+            if (!e->type->non_ref()->is_record() || e->type->non_ref()->record == nullptr)
+                return e;
+            decl_t* conv = nullptr;
+            auto find_sc = [&](auto&& self, record_decl_t* r) -> void {
+                if (r == nullptr || conv != nullptr)
+                    return;
+                for (u32 i = 0; i < r->method_count; ++i) {
+                    decl_t* m = r->methods[i];
+                    if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || (m->cxx_flags & df_explicit) != 0
+                        || m->type == nullptr || !m->type->is_func() || m->type->fn.ret == nullptr) {
+                        continue;
+                    }
+                    type_t* mr = m->type->fn.ret->non_ref()->unq;
+                    if (mr->is_arithmetic() || mr->is_enum() || mr->is_pointer()) {
+                        conv = m;
+                        return;
+                    }
+                }
+                for (u32 bi = 0; bi < r->base_count && conv == nullptr; ++bi)
+                    self(self, r->bases[bi].base);
+            };
+            find_sc(find_sc, e->type->non_ref()->record);
+            if (conv == nullptr)
+                return e;
+            ensure_lazy_defined(conv);
+            type_t* mr          = conv->type->fn.ret;
+            expr_t* mc          = make_expr(expr_kind_t::member_call, sp,
+                                            mr->is_reference() ? mr->pointee : mr->unq);
+            mc->mcall.base      = e;
+            mc->mcall.method    = conv;
+            mc->mcall.arg_count = 0u;
+            return mc;
+        };
+        lhs = try_conv_scalar(lhs);
+        rhs = try_conv_scalar(rhs);
     }
 
     type_t* lt     = m_tu.types.decay(lhs->type);
@@ -1550,6 +1762,17 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
         if ((lt->is_arithmetic() && rt->is_arithmetic())
             || (lt->is_enum() && rt->is_enum() && lt->enm == rt->enm)
             || (lt->is_pointer() && rt->is_pointer())) {
+            if (cpp_mode() && lt->is_pointer() && rt->is_pointer()
+                && lt->pointee->is_record() && rt->pointee->is_record()
+                && lt->pointee->record != nullptr && rt->pointee->record != nullptr
+                && lt->pointee->record != rt->pointee->record) {
+                ensure_record_complete(lt->pointee->record, sp);
+                ensure_record_complete(rt->pointee->record, sp);
+                if (m_tu.types.find_base_path(lt->pointee->record, rt->pointee->record).found)
+                    lhs = make_derived_to_base(lhs, lt->pointee->record, rt->pointee->record, sp);
+                else if (m_tu.types.find_base_path(rt->pointee->record, lt->pointee->record).found)
+                    rhs = make_derived_to_base(rhs, rt->pointee->record, lt->pointee->record, sp);
+            }
             res_ty = m_tu.types.int_ty();
             if (cpp_mode() && m_tu.global_ns != nullptr) {
                 if (ns_decl_t* std_ns = lookup_sub_namespace(m_tu.global_ns, m_interner.intern("std"))) {
@@ -1582,6 +1805,19 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
             || (lt->is_member_ptr() && rt->is_member_ptr())
             || (lt->is_member_ptr() && is_null_ptr_const(rhs))
             || (rt->is_member_ptr() && is_null_ptr_const(lhs))) {
+            // ISO C++ [expr.eq]/3 & [expr.rel]/4: composite pointer conversion adjusts derived* -> base*
+            // (crucial for multiple inheritance where the base subobject sits at a non-zero offset!).
+            if (cpp_mode() && lt->is_pointer() && rt->is_pointer()
+                && lt->pointee->is_record() && rt->pointee->is_record()
+                && lt->pointee->record != nullptr && rt->pointee->record != nullptr
+                && lt->pointee->record != rt->pointee->record) {
+                ensure_record_complete(lt->pointee->record, sp);
+                ensure_record_complete(rt->pointee->record, sp);
+                if (m_tu.types.find_base_path(lt->pointee->record, rt->pointee->record).found)
+                    lhs = make_derived_to_base(lhs, lt->pointee->record, rt->pointee->record, sp);
+                else if (m_tu.types.find_base_path(rt->pointee->record, lt->pointee->record).found)
+                    rhs = make_derived_to_base(rhs, rt->pointee->record, lt->pointee->record, sp);
+            }
             res_ty = cpp_mode() ? m_tu.types.bool_ty() : m_tu.types.int_ty();
         } else {
             error(sp, "invalid operands to comparison");
@@ -1605,7 +1841,7 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
         break;
 
     case binary_op_t::comma:
-        res_ty = rt;
+        res_ty = rhs->type;
         break;
     }
 
@@ -1613,6 +1849,8 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
     e->op         = static_cast<u8>(op);
     e->binary.lhs = lhs;
     e->binary.rhs = rhs;
+    if (op == binary_op_t::comma)
+        e->flags |= (rhs->flags & (ef_lvalue | ef_xvalue));
 
     return e;
 }
@@ -1621,7 +1859,8 @@ expr_t* sema_t::check_assign(assign_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
     if (lhs == nullptr || rhs == nullptr || lhs->type->is_error() || rhs->type->is_error())
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
 
-    if (cpp_mode() && lhs->type->non_ref()->is_record()) {
+    if (cpp_mode() && (lhs->type->non_ref()->is_record()
+                       || (op != assign_op_t::simple && lhs->type->non_ref()->is_enum()))) {
         std::string_view opname;
         switch (op) {
         case assign_op_t::simple:  opname = "operator=";   break;
@@ -1636,21 +1875,51 @@ expr_t* sema_t::check_assign(assign_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
         case assign_op_t::bit_xor: opname = "operator^=";  break;
         case assign_op_t::bit_or:  opname = "operator|=";  break;
         }
-        sym_id_t             osym    = m_interner.intern(opname);
-        record_decl_t*       lhs_rec = lhs->type->non_ref()->record;
-        std::vector<decl_t*> mcands;
-        m_tu.types.lookup_methods(lhs_rec, osym, mcands);
-        if (!mcands.empty()) {
-            expr_t* a[1] = {rhs};
-            if (op == assign_op_t::simple && !lhs_rec->has_user_copy_assign && !lhs_rec->has_user_move_assign
-                && m_tu.types.same_type(lhs_rec->self_type, rhs->type->non_ref()->unq, true)) {
-                overload_res_t mr = resolve_overload(mcands, a, lhs->type->non_ref(), lhs->is_lvalue());
-                if (mr.best != nullptr)
+        sym_id_t osym = m_interner.intern(opname);
+        if (lhs->type->non_ref()->is_record()) {
+            record_decl_t*       lhs_rec = lhs->type->non_ref()->record;
+            std::vector<decl_t*> mcands;
+            m_tu.types.lookup_methods(lhs_rec, osym, mcands);
+            bool has_mt = (m_active_parser != nullptr && lookup_template_in_record(lhs_rec, osym) != nullptr);
+            if (!mcands.empty() || has_mt) {
+                expr_t* a[1] = {rhs};
+                if (op == assign_op_t::simple && !has_mt && !lhs_rec->has_user_copy_assign && !lhs_rec->has_user_move_assign
+                    && m_tu.types.same_type(lhs_rec->self_type, rhs->type->non_ref()->unq, true)) {
+                    overload_res_t mr = resolve_overload(mcands, a, lhs->type->non_ref(), lhs->is_lvalue());
+                    if (mr.best != nullptr)
+                        return resolve_member_call(lhs, osym, false, false, nullptr, a, sp);
+                    // Fall through to implicit trivial copy-assignment when only converting `operator=(U)` exists
+                    // (e.g. `std::ostreambuf_iterator<char>::operator=(char)`).
+                } else {
                     return resolve_member_call(lhs, osym, false, false, nullptr, a, sp);
-                // Fall through to implicit trivial copy-assignment when only converting `operator=(U)` exists
-                // (e.g. `std::ostreambuf_iterator<char>::operator=(char)`).
-            } else {
-                return resolve_member_call(lhs, osym, false, false, nullptr, a, sp);
+                }
+            }
+        }
+        if (op != assign_op_t::simple) {
+            expr_t*                       pair_a[2] = {lhs, rhs};
+            std::vector<decl_t*>          free_ops;
+            std::vector<template_decl_t*> free_tmpls;
+            if (decl_t* fop = lookup_unqualified(osym)) {
+                for (decl_t* c = fop; c != nullptr; c = c->next_overload) {
+                    if (c->kind == decl_kind_t::func_decl)
+                        free_ops.push_back(c);
+                }
+            }
+            if (template_decl_t* ft = lookup_template(osym))
+                free_tmpls.push_back(ft);
+            collect_adl_candidates(osym, pair_a, free_ops, free_tmpls);
+            if (m_active_parser != nullptr && !free_tmpls.empty()) {
+                for (template_decl_t* ft : free_tmpls) {
+                    if (decl_t* inst = m_active_parser->resolve_func_template_call(ft, {}, pair_a, nullptr, nullptr, true, sp)) {
+                        if (std::find(free_ops.begin(), free_ops.end(), inst) == free_ops.end())
+                            free_ops.push_back(inst);
+                    }
+                }
+            }
+            if (!free_ops.empty()) {
+                overload_res_t fr = resolve_overload(free_ops, pair_a);
+                if (fr.best != nullptr)
+                    return check_call(make_decl_ref_direct(fr.best, sp), pair_a, sp);
             }
         }
     }
@@ -1711,57 +1980,81 @@ expr_t* sema_t::check_ternary(expr_t* cond, expr_t* then_ex, expr_t* else_ex, sp
     type_t* et  = m_tu.types.decay(else_ex->type);
     type_t* res = m_tu.types.error_ty();
 
+    bool res_lvalue = false;
     if (tt->is_void() && et->is_void()) {
         res = m_tu.types.void_ty();
     } else if (tt->is_arithmetic() && et->is_arithmetic()) {
-        res = m_tu.types.usual_arithmetic(tt, et);
+        // ISO C++ [expr.cond]/7: identical arithmetic types (e.g. `char ? char : char`) do not undergo integer promotion.
+        if (cpp_mode() && m_tu.types.same_type(tt, et, true))
+            res = tt->unq;
+        else
+            res = m_tu.types.usual_arithmetic(tt, et);
     } else if (tt->is_enum() && et->is_enum() && tt->enm == et->enm) {
-        res = tt;
+        res = tt->unq;
     } else if (tt->is_pointer() && is_null_ptr_const(else_ex)) {
-        res = tt;
+        res = tt->unq;
     } else if (et->is_pointer() && is_null_ptr_const(then_ex)) {
-        res = et;
+        res = et->unq;
     } else if (tt->is_pointer() && et->is_pointer()) {
-        res = (tt->is_void_ptr() || et->is_void_ptr())
-                  ? m_tu.types.ptr_of(m_tu.types.void_ty())
-                  : tt;
+        u8 cq = static_cast<u8>(tt->pointee->quals | et->pointee->quals);
+        if (tt->is_void_ptr() || et->is_void_ptr()) {
+            res = m_tu.types.ptr_of(m_tu.types.qual_of(m_tu.types.void_ty(), cq));
+        } else if (cpp_mode() && tt->pointee->is_record() && et->pointee->is_record()
+                   && tt->pointee->record != et->pointee->record) {
+            if (m_tu.types.find_base_path(tt->pointee->record, et->pointee->record).found) {
+                then_ex = make_derived_to_base(then_ex, tt->pointee->record, et->pointee->record, sp);
+                res     = m_tu.types.ptr_of(m_tu.types.qual_of(et->pointee->unq, cq));
+            } else if (m_tu.types.find_base_path(et->pointee->record, tt->pointee->record).found) {
+                else_ex = make_derived_to_base(else_ex, et->pointee->record, tt->pointee->record, sp);
+                res     = m_tu.types.ptr_of(m_tu.types.qual_of(tt->pointee->unq, cq));
+            } else {
+                res = m_tu.types.ptr_of(m_tu.types.qual_of(tt->pointee->unq, cq));
+            }
+        } else {
+            res = m_tu.types.ptr_of(m_tu.types.qual_of(tt->pointee->unq, cq));
+        }
     } else if (tt->is_record() && et->is_record() && tt->record == et->record) {
-        res = tt;
+        u8 cq = static_cast<u8>(tt->quals | et->quals);
+        res = (then_ex->is_lvalue() && else_ex->is_lvalue())
+                  ? m_tu.types.qual_of(tt->unq, cq)
+                  : tt->unq;
+        res_lvalue = then_ex->is_lvalue() && else_ex->is_lvalue();
+    } else if (cpp_mode() && tt->is_record() && et->is_record()
+               && tt->record != nullptr && et->record != nullptr
+               && (m_tu.types.find_base_path(et->record, tt->record).found
+                   || m_tu.types.find_base_path(tt->record, et->record).found)) {
+        u8 cq = static_cast<u8>(tt->quals | et->quals);
+        if (m_tu.types.find_base_path(et->record, tt->record).found) {
+            else_ex = make_derived_to_base(else_ex, et->record, tt->record, sp);
+            res     = m_tu.types.qual_of(tt->unq, cq);
+        } else {
+            then_ex = make_derived_to_base(then_ex, tt->record, et->record, sp);
+            res     = m_tu.types.qual_of(et->unq, cq);
+        }
+        res_lvalue = then_ex->is_lvalue() && else_ex->is_lvalue();
     } else if (cpp_mode() && (tt->is_record() || et->is_record())) {
-        if (tt->is_record() && !et->is_record()) {
-            bool prev_spec = m_speculating;
-            bool prev_serr = m_spec_had_error;
-            m_speculating  = true;
+        auto try_conv_branch = [&](expr_t* src, type_t* dst_ty) -> bool {
+            bool prev_spec   = m_speculating;
+            bool prev_serr   = m_spec_had_error;
+            auto tx          = m_undo.begin();
+            m_speculating    = true;
             m_spec_had_error = false;
-            expr_t* conv = implicit_convert(else_ex, tt->unq, sp);
-            bool    ok   = !m_spec_had_error && conv != nullptr && !conv->type->is_error()
-                        && m_tu.types.same_type(conv->type->non_ref()->unq, tt->unq, true);
+            expr_t* conv     = implicit_convert(src, dst_ty, sp);
+            bool    ok       = !m_spec_had_error && conv != nullptr && !conv->type->is_error()
+                            && m_tu.types.same_type(conv->type->non_ref()->unq, dst_ty, true);
             m_speculating    = prev_spec;
             m_spec_had_error = prev_serr;
-            if (ok) {
-                else_ex = implicit_convert(else_ex, tt->unq, sp);
-                res     = tt->unq;
-            } else {
-                error(sp, "incompatible operand types in conditional expression");
-                return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
-            }
-        } else if (et->is_record() && !tt->is_record()) {
-            bool prev_spec = m_speculating;
-            bool prev_serr = m_spec_had_error;
-            m_speculating  = true;
-            m_spec_had_error = false;
-            expr_t* conv = implicit_convert(then_ex, et->unq, sp);
-            bool    ok   = !m_spec_had_error && conv != nullptr && !conv->type->is_error()
-                        && m_tu.types.same_type(conv->type->non_ref()->unq, et->unq, true);
-            m_speculating    = prev_spec;
-            m_spec_had_error = prev_serr;
-            if (ok) {
-                then_ex = implicit_convert(then_ex, et->unq, sp);
-                res     = et->unq;
-            } else {
-                error(sp, "incompatible operand types in conditional expression");
-                return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
-            }
+            tx.rollback();
+            return ok;
+        };
+        bool e_to_t = tt->is_record() && try_conv_branch(else_ex, tt->unq);
+        bool t_to_e = et->is_record() && try_conv_branch(then_ex, et->unq);
+        if (e_to_t && !t_to_e) {
+            else_ex = implicit_convert(else_ex, tt->unq, sp);
+            res     = tt->unq;
+        } else if (t_to_e && !e_to_t) {
+            then_ex = implicit_convert(then_ex, et->unq, sp);
+            res     = et->unq;
         } else {
             error(sp, "incompatible operand types in conditional expression");
             return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
@@ -1775,6 +2068,8 @@ expr_t* sema_t::check_ternary(expr_t* cond, expr_t* then_ex, expr_t* else_ex, sp
     e->ternary.cond    = cond;
     e->ternary.then_ex = then_ex;
     e->ternary.else_ex = else_ex;
+    if (res_lvalue)
+        e->flags |= ef_lvalue;
 
     // ISO C++ [expr.cond]/4-5: if both operands are lvalues (or xvalues) of the same type
     // (ignoring cv-qualifiers), the conditional expression preserves glvalue category!
@@ -1809,54 +2104,102 @@ expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t
     if (cpp_mode() && callee->kind == expr_kind_t::decl_ref && callee->ref.decl != nullptr
         && callee->ref.decl->kind == decl_kind_t::func_decl) {
         decl_t* head = callee->ref.decl;
-        if (head->is_method() && (head->cxx_flags & df_static_member) == 0
-            && (callee->flags & ef_qualified) == 0 && !m_class_stack.empty()) {
-            expr_t* this_e = make_this_expr(sp);
+        if (head->is_method() && (head->cxx_flags & df_static_member) == 0 && !m_class_stack.empty()) {
+            const bool is_qual = (callee->flags & ef_qualified) != 0;
+            expr_t*    this_e  = make_this_expr(sp);
             if (record_decl_t* cur_cls = m_class_stack.back(); cur_cls != nullptr && cur_cls->is_lambda
                 && head->parent_rec != cur_cls) {
                 sym_id_t ts = m_interner.intern("__this");
                 if (m_tu.types.lookup_field(cur_cls, ts).found())
                     this_e = check_member(this_e, ts, true, sp);
             }
-            if ((head->cxx_flags & df_is_template_inst) != 0 && head->type != nullptr && head->type->is_func()) {
-                // Already-resolved member function template (e.g. `__assign_with_size<_ClassicAlgPolicy>(...)`):
-                // bind `this` directly instead of re-looking up non-template methods!
-                ensure_lazy_defined(head);
-                type_t*              fn_ty = head->type;
-                std::vector<expr_t*> full_args(args.begin(), args.end());
-                while (full_args.size() < fn_ty->fn.param_count && head->fn.default_args != nullptr) {
-                    expr_t* def = head->fn.default_args[full_args.size()];
-                    if (def == nullptr)
-                        break;
-                    full_args.push_back(def);
-                }
-                u32 conv_n = std::min<u32>(static_cast<u32>(full_args.size()), fn_ty->fn.param_count);
-                for (u32 i = 0; i < conv_n; ++i)
-                    full_args[i] = implicit_convert(full_args[i], fn_ty->fn.params[i], full_args[i]->span);
-                type_t* ret_ty = fn_ty->fn.ret;
-                expr_t* e      = make_expr(expr_kind_t::member_call, sp,
-                                           ret_ty->is_reference() ? ret_ty->pointee : ret_ty->unq);
-                if (ret_ty->is_lvalue_ref())      e->flags |= ef_lvalue;
-                else if (ret_ty->is_rvalue_ref()) e->flags |= ef_xvalue;
-                e->flags          |= ef_arrow;
-                e->mcall.base      = this_e;
-                e->mcall.method    = head;
-                e->mcall.arg_count = static_cast<u32>(full_args.size());
-                if (!full_args.empty()) {
-                    e->mcall.args = m_tu.ast_arena.alloc_array<expr_t*>(full_args.size());
-                    std::memcpy(e->mcall.args, full_args.data(), full_args.size() * sizeof(expr_t*));
-                }
-                return make_bind_temp(e);
+            record_decl_t* this_rec = nullptr;
+            if (this_e->type != nullptr && this_e->type->is_pointer()
+                && this_e->type->pointee->non_ref()->unq->is_record()) {
+                this_rec = this_e->type->pointee->non_ref()->unq->record;
             }
-            return resolve_member_call(this_e, head->name, true, false, nullptr, args, sp);
+            const bool valid_this = (!is_qual
+                                     || (this_rec != nullptr && head->parent_rec != nullptr
+                                         && (this_rec == head->parent_rec
+                                             || m_tu.types.is_derived_from(this_rec, head->parent_rec))));
+            if (valid_this) {
+                if ((head->cxx_flags & df_explicit_obj) != 0 && head->type != nullptr && head->type->is_func()) {
+                    ensure_lazy_defined(head);
+                    type_t*              fn_ty = head->type;
+                    std::vector<expr_t*> full_args;
+                    full_args.reserve(args.size() + 1u);
+                    full_args.push_back(check_unary(unary_op_t::deref, this_e, sp));
+                    full_args.insert(full_args.end(), args.begin(), args.end());
+                    while (full_args.size() < fn_ty->fn.param_count && head->fn.default_args != nullptr) {
+                        expr_t* def = head->fn.default_args[full_args.size()];
+                        if (def == nullptr)
+                            break;
+                        full_args.push_back(def);
+                    }
+                    u32 conv_n = std::min<u32>(static_cast<u32>(full_args.size()), fn_ty->fn.param_count);
+                    for (u32 i = 0; i < conv_n; ++i)
+                        full_args[i] = implicit_convert(full_args[i], fn_ty->fn.params[i], full_args[i]->span);
+                    type_t* ret_ty = fn_ty->fn.ret;
+                    expr_t* e      = make_expr(expr_kind_t::call, sp,
+                                               ret_ty->is_reference() ? ret_ty->pointee : ret_ty->unq);
+                    if (ret_ty->is_lvalue_ref())      e->flags |= ef_lvalue;
+                    else if (ret_ty->is_rvalue_ref()) e->flags |= ef_xvalue;
+                    e->aux         = static_cast<u32>(full_args.size());
+                    e->call.callee = make_decl_ref_direct(head, callee->span);
+                    e->call.args   = m_tu.ast_arena.alloc_array<expr_t*>(full_args.size());
+                    std::memcpy(e->call.args, full_args.data(), full_args.size() * sizeof(expr_t*));
+                    return make_bind_temp(e);
+                }
+                if ((is_qual || (head->cxx_flags & df_is_template_inst) != 0)
+                    && head->type != nullptr && head->type->is_func()) {
+                    // Already-resolved member function (qualified base call or member function template):
+                    // bind `this` (adjusted to `head->parent_rec`) directly!
+                    ensure_lazy_defined(head);
+                    if (this_rec != nullptr && head->parent_rec != nullptr && head->parent_rec != this_rec) {
+                        u8 orig_q    = this_e->type->pointee->quals;
+                        this_e       = make_derived_to_base(this_e, this_rec, head->parent_rec, sp);
+                        this_e->type = m_tu.types.ptr_of(m_tu.types.qual_of(head->parent_rec->self_type, orig_q));
+                    }
+                    type_t*              fn_ty = head->type;
+                    std::vector<expr_t*> full_args(args.begin(), args.end());
+                    while (full_args.size() < fn_ty->fn.param_count && head->fn.default_args != nullptr) {
+                        expr_t* def = head->fn.default_args[full_args.size()];
+                        if (def == nullptr)
+                            break;
+                        full_args.push_back(def);
+                    }
+                    u32 conv_n = std::min<u32>(static_cast<u32>(full_args.size()), fn_ty->fn.param_count);
+                    for (u32 i = 0; i < conv_n; ++i)
+                        full_args[i] = implicit_convert(full_args[i], fn_ty->fn.params[i], full_args[i]->span);
+                    type_t* ret_ty = fn_ty->fn.ret;
+                    expr_t* e      = make_expr(expr_kind_t::member_call, sp,
+                                               ret_ty->is_reference() ? ret_ty->pointee : ret_ty->unq);
+                    if (ret_ty->is_lvalue_ref())      e->flags |= ef_lvalue;
+                    else if (ret_ty->is_rvalue_ref()) e->flags |= ef_xvalue;
+                    e->flags |= ef_arrow;
+                    if (is_qual)
+                        e->flags |= ef_qualified;
+                    e->mcall.base      = this_e;
+                    e->mcall.method    = head;
+                    e->mcall.arg_count = static_cast<u32>(full_args.size());
+                    if (!full_args.empty()) {
+                        e->mcall.args = m_tu.ast_arena.alloc_array<expr_t*>(full_args.size());
+                        std::memcpy(e->mcall.args, full_args.data(), full_args.size() * sizeof(expr_t*));
+                    }
+                    return make_bind_temp(e);
+                }
+                return resolve_member_call(this_e, head->name, true, false, nullptr, args, sp);
+            }
         }
         if (head->is_method() && (head->cxx_flags & df_static_member) != 0 && head->parent_rec != nullptr) {
             std::vector<decl_t*> scands;
             m_tu.types.lookup_methods(head->parent_rec, head->name, scands);
             if (scands.size() > 1u) {
                 overload_res_t r = resolve_overload(scands, args, nullptr, true);
-                if (r.best != nullptr)
+                if (r.best != nullptr) {
                     callee = make_decl_ref_direct(r.best, callee->span);
+                    head   = r.best;
+                }
             }
         }
 
@@ -1871,7 +2214,10 @@ expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t
             if (sv == "__builtin_launder" && args.size() == 1u)
                 return args[0];
             if ((sv == "__atomic_load_n" || sv == "__atomic_add_fetch" || sv == "__atomic_sub_fetch"
-                 || sv == "__atomic_fetch_add" || sv == "__atomic_fetch_sub" || sv == "__atomic_exchange_n")
+                 || sv == "__atomic_and_fetch" || sv == "__atomic_or_fetch" || sv == "__atomic_xor_fetch"
+                 || sv == "__atomic_fetch_add" || sv == "__atomic_fetch_sub"
+                 || sv == "__atomic_fetch_and" || sv == "__atomic_fetch_or" || sv == "__atomic_fetch_xor"
+                 || sv == "__atomic_exchange_n")
                 && !args.empty()) {
                 type_t* pt = m_tu.types.decay(args[0]->type);
                 type_t* rt = pt->is_pointer() ? pt->pointee->unq : m_tu.types.llong_ty();
@@ -1974,9 +2320,9 @@ expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t
 
         u32 check_n = std::min<u32>(static_cast<u32>(final_args.size()), fn_ty->fn.param_count);
         for (u32 i = 0; i < check_n; ++i) {
-            check_assignable(fn_ty->fn.params[i], final_args[i], final_args[i]->span, "function argument");
             if (cpp_mode())
                 final_args[i] = implicit_convert(final_args[i], fn_ty->fn.params[i], final_args[i]->span);
+            check_assignable(fn_ty->fn.params[i], final_args[i], final_args[i]->span, "function argument");
         }
     }
 
@@ -2081,8 +2427,13 @@ expr_t* sema_t::check_member(expr_t* base, sym_id_t field_name, bool is_arrow, s
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
     }
 
-    if (cpp_mode())
-        check_access(lk.owner != nullptr ? lk.owner : rec, lk.access, sp, m_interner.view(field_name));
+    if (cpp_mode()) {
+        access_t eff_acc = lk.access;
+        record_decl_t* eff_owner = lk.owner != nullptr ? lk.owner : rec;
+        if (lookup_using_field_access(rec, field_name, eff_acc))
+            eff_owner = rec;
+        check_access(eff_owner, eff_acc, sp, m_interner.view(field_name));
+    }
 
     // If field lives in a virtual base, insert an explicit derived_to_base adjustment on base!
     if (lk.vbase_cls != nullptr) {
@@ -2128,6 +2479,62 @@ expr_t* sema_t::check_cast(type_t* target, expr_t* operand, span_t sp) {
         e->cast.operand = operand;
         e->cast.target  = target;
         return e;
+    }
+
+    if (cpp_mode() && target->is_record() && target->record != nullptr
+        && !m_tu.types.same_type(target, operand->type->non_ref(), true)) {
+        expr_t* a[1] = {operand};
+        return make_bind_temp(make_construct_expr(target->record, a, sp, true));
+    }
+
+    if (cpp_mode() && !target->is_record() && !target->is_void()
+        && operand->type->non_ref()->is_record() && operand->type->non_ref()->record != nullptr) {
+        record_decl_t* srec = operand->type->non_ref()->record;
+        ensure_record_complete(srec, sp);
+        decl_t* best_conv  = nullptr;
+        bool    exact_conv = false;
+        auto scan_cast_conv = [&](auto&& self, record_decl_t* r) -> void {
+            if (r == nullptr || exact_conv)
+                return;
+            for (u32 i = 0u; i < r->method_count; ++i) {
+                decl_t* m = r->methods[i];
+                if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || m->type == nullptr
+                    || !m->type->is_func() || m->type->fn.ret == nullptr) {
+                    continue;
+                }
+                type_t* rty = m->type->fn.ret->non_ref()->unq;
+                if (m_tu.types.same_type(rty, target->unq, true)) {
+                    best_conv  = m;
+                    exact_conv = true;
+                    return;
+                }
+                if (best_conv == nullptr
+                    && ((target->is_arithmetic() && (rty->is_arithmetic() || rty->is_enum()))
+                        || (target->is_bool() && rty->is_scalar())
+                        || (target->is_pointer() && rty->is_pointer()))) {
+                    best_conv = m;
+                }
+            }
+            for (u32 bi = 0u; bi < r->base_count && !exact_conv; ++bi) {
+                if (r->bases[bi].base != nullptr)
+                    self(self, r->bases[bi].base);
+            }
+        };
+        scan_cast_conv(scan_cast_conv, srec);
+        if (best_conv == nullptr && m_active_parser != nullptr)
+            best_conv = m_active_parser->resolve_conv_op_template(srec, target->unq, sp);
+        if (best_conv != nullptr) {
+            ensure_lazy_defined(best_conv);
+            type_t* ret_ty      = best_conv->type->fn.ret;
+            expr_t* mc          = make_expr(expr_kind_t::member_call, sp,
+                                            ret_ty->is_reference() ? ret_ty->pointee : ret_ty->unq);
+            mc->mcall.base      = operand;
+            mc->mcall.method    = best_conv;
+            mc->mcall.arg_count = 0u;
+            if (m_tu.types.same_type(mc->type->non_ref()->unq, target->unq, true))
+                return mc;
+            operand = mc;
+        }
     }
 
     if (!target->is_void() && !target->is_scalar() && !m_tu.types.same_type(target, operand->type, true)) {
@@ -2203,8 +2610,25 @@ expr_t* sema_t::check_return(expr_t* value, span_t sp) {
         return value;
 
     type_t* ret_ty = m_current_func->type->fn.ret;
-    if (ret_ty->is_auto())
-        return value;
+    if (ret_ty->contains_auto()) {
+        // ISO C++ [dcl.spec.auto]/10: deduce `auto`/`decltype(auto)` return type on the first
+        // non-dependent/non-auto `return` statement so subsequent recursive calls see the deduced type!
+        if (value == nullptr || (value->type != nullptr && !value->type->is_error() && !value->type->contains_auto())) {
+            type_t* deduced = (value != nullptr) ? deduce_auto_type(ret_ty, value, sp) : m_tu.types.void_ty();
+            if (deduced != nullptr && !deduced->is_error() && !deduced->contains_auto()) {
+                type_t*              ft = m_current_func->type;
+                std::vector<type_t*> ptypes(ft->fn.params, ft->fn.params + ft->fn.param_count);
+                m_current_func->type = m_tu.types.func_of(deduced, ptypes,
+                                                          (ft->flags & tyf_variadic) != 0,
+                                                          false, ft->flags);
+                ret_ty               = deduced;
+            } else {
+                return value;
+            }
+        } else {
+            return value;
+        }
+    }
     if (ret_ty->is_void()) {
         if (value != nullptr && !value->type->is_void() && !value->type->is_error())
             error(sp, "void function should not return a value");
@@ -2213,20 +2637,25 @@ expr_t* sema_t::check_return(expr_t* value, span_t sp) {
 
     if (value != nullptr) {
         if (cpp_mode()) {
-            // ISO C++23 [class.copy.elision]/3: implicit move on returning a local non-reference variable/param.
+            // ISO C++23 [class.copy.elision]/3: implicit move on returning a local non-volatile
+            // automatic object or rvalue-reference variable/param (never lvalue references or const).
             if (!ret_ty->is_lvalue_ref() && value->kind == expr_kind_t::decl_ref
                 && value->ref.decl != nullptr
                 && (value->ref.decl->kind == decl_kind_t::var_decl
                     || value->ref.decl->kind == decl_kind_t::param_decl)
                 && (value->ref.decl->storage & (sc_static | sc_extern | sc_thread_local)) == 0
-                && value->ref.decl->type != nullptr && !value->ref.decl->type->is_reference()) {
+                && value->ref.decl->type != nullptr
+                && (!value->ref.decl->type->is_reference() || value->ref.decl->type->is_rvalue_ref())
+                && !value->ref.decl->type->non_ref()->is_const()
+                && !value->ref.decl->type->non_ref()->is_volatile()) {
                 value->flags = static_cast<u16>((value->flags & ~ef_lvalue) | ef_xvalue);
             }
             value = implicit_convert(value, ret_ty, sp);
             if (ret_ty->is_record() && ret_ty->record != nullptr) {
-                if (ret_ty->record->move_ctor != nullptr && !ret_ty->record->move_ctor->is_deleted())
+                bool has_mv = (ret_ty->record->move_ctor != nullptr && !ret_ty->record->move_ctor->is_deleted());
+                if (!value->is_lvalue() && has_mv)
                     ensure_lazy_defined(ret_ty->record->move_ctor);
-                if (ret_ty->record->copy_ctor != nullptr && !ret_ty->record->copy_ctor->is_deleted())
+                else if (ret_ty->record->copy_ctor != nullptr && !ret_ty->record->copy_ctor->is_deleted())
                     ensure_lazy_defined(ret_ty->record->copy_ctor);
             }
         }

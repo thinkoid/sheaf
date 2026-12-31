@@ -86,6 +86,7 @@ std::string_view op_name(op_t op) noexcept {
     case op_t::icmp_uge:     return "icmp_uge";
     case op_t::fcmp_oeq:     return "fcmp_oeq";
     case op_t::fcmp_one:     return "fcmp_one";
+    case op_t::fcmp_une:     return "fcmp_une";
     case op_t::fcmp_olt:     return "fcmp_olt";
     case op_t::fcmp_ole:     return "fcmp_ole";
     case op_t::fcmp_ogt:     return "fcmp_ogt";
@@ -156,8 +157,9 @@ bool parse_op_name(std::string_view s, op_t& out) noexcept {
         {"icmp_ult", op_t::icmp_ult},         {"icmp_ule", op_t::icmp_ule},
         {"icmp_ugt", op_t::icmp_ugt},         {"icmp_uge", op_t::icmp_uge},
         {"fcmp_oeq", op_t::fcmp_oeq},         {"fcmp_one", op_t::fcmp_one},
-        {"fcmp_olt", op_t::fcmp_olt},         {"fcmp_ole", op_t::fcmp_ole},
-        {"fcmp_ogt", op_t::fcmp_ogt},         {"fcmp_oge", op_t::fcmp_oge},
+        {"fcmp_une", op_t::fcmp_une},         {"fcmp_olt", op_t::fcmp_olt},
+        {"fcmp_ole", op_t::fcmp_ole},         {"fcmp_ogt", op_t::fcmp_ogt},
+        {"fcmp_oge", op_t::fcmp_oge},
         {"trunc", op_t::trunc},               {"zext", op_t::zext},
         {"sext", op_t::sext},                 {"fptrunc", op_t::fptrunc},
         {"fpext", op_t::fpext},               {"sitofp", op_t::sitofp},

@@ -335,6 +335,7 @@ verify_result_t verify_func(const module_t& mod, const func_t& fn) {
 
             case op_t::fcmp_oeq:
             case op_t::fcmp_one:
+            case op_t::fcmp_une:
             case op_t::fcmp_olt:
             case op_t::fcmp_ole:
             case op_t::fcmp_ogt:
@@ -384,6 +385,20 @@ verify_result_t verify_func(const module_t& mod, const func_t& fn) {
                     return fail("function @" + fn.name + " global_addr target out of bounds");
                 break;
 
+            case op_t::memcpy_op:
+                if (ops.size() != 3u || fn.insts[ops[0]].ty != val_ty_t::ptr
+                    || fn.insts[ops[1]].ty != val_ty_t::ptr || !is_int_ty(fn.insts[ops[2]].ty)) {
+                    return fail("function @" + fn.name + " memcpy requires (ptr, ptr, int)");
+                }
+                break;
+
+            case op_t::memset_op:
+                if (ops.size() != 3u || fn.insts[ops[0]].ty != val_ty_t::ptr
+                    || !is_int_ty(fn.insts[ops[1]].ty) || !is_int_ty(fn.insts[ops[2]].ty)) {
+                    return fail("function @" + fn.name + " memset requires (ptr, int, int)");
+                }
+                break;
+
             case op_t::func_addr:
                 if (ins.target_id >= mod.funcs.size())
                     return fail("function @" + fn.name + " func_addr target out of bounds");
@@ -397,6 +412,24 @@ verify_result_t verify_func(const module_t& mod, const func_t& fn) {
                     return fail("function @" + fn.name + " indirect call requires ptr callee in ops[0]");
                 if (ins.sig_id != invalid_id && ins.sig_id >= mod.sigs.size())
                     return fail("function @" + fn.name + " call sig_id out of bounds");
+                {
+                    auto sig_min_ops = [&](const abi_sig_t& s) -> std::size_t {
+                        std::size_t n = (ins.target_id == invalid_id ? 1u : 0u)
+                                      + ((s.ret.kind == abi_kind_t::sret || s.ret.kind == abi_kind_t::coerce) ? 1u : 0u);
+                        for (const abi_arg_t& pa : s.params) {
+                            if (pa.kind != abi_kind_t::ignore)
+                                ++n;
+                        }
+                        return n;
+                    };
+                    if (ins.sig_id != invalid_id && ops.size() < sig_min_ops(mod.sigs[ins.sig_id]))
+                        return fail("function @" + fn.name + " call has fewer operands than call-site abi_sig requires");
+                    if (ins.target_id != invalid_id && !mod.funcs[ins.target_id].is_declaration
+                        && ops.size() < sig_min_ops(mod.funcs[ins.target_id].sig)) {
+                        return fail("function @" + fn.name + " direct call to @" + mod.funcs[ins.target_id].name
+                                    + " has fewer operands than callee abi_sig requires");
+                    }
+                }
                 break;
 
             case op_t::landingpad:

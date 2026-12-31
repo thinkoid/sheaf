@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 #include "xf/front/ast.hh"
 #include "xf/support/interner.hh"
@@ -22,5 +23,11 @@ struct constexpr_result_t {
 // lambdas, loops, locals, references, aggregates, bitfields).
 constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interner_t& interner,
                                   sema_t* sema = nullptr);
+
+// Evaluate a constexpr/constinit variable initializer into raw little-endian bytes
+// suitable for static `.rodata` / `.data` emission (returns false if non-constant
+// or if the result contains non-null pointers requiring relocation).
+bool eval_constexpr_bytes(const type_t* ty, const expr_t* init, const tu_t& tu,
+                          const interner_t& interner, std::vector<u8>& out_bytes);
 
 } // namespace xf

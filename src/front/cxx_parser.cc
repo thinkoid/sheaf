@@ -18,6 +18,8 @@ void parser_t::parse_arg_list(std::vector<expr_t*>& args, tok_kind_t close_tok) 
                 args.push_back(parse_assignment_expr());
             if (!match(tok_kind_t::comma))
                 break;
+            if (close_tok == tok_kind_t::r_brace && kind() == tok_kind_t::r_brace)
+                break;
         }
     }
     expect(close_tok, close_tok == tok_kind_t::r_brace ? "'}'" : "')'");
@@ -30,10 +32,11 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
 
     parse_tx_t tx(*this);
 
-    bool       global_root = false;
-    ns_decl_t* cur_ns      = nullptr;
-    record_decl_t* cur_rec = nullptr;
-    enum_decl_t* cur_enm   = nullptr;
+    bool           global_root = false;
+    ns_decl_t*     cur_ns      = nullptr;
+    record_decl_t* cur_rec     = nullptr;
+    enum_decl_t*   cur_enm     = nullptr;
+    sym_id_t       last_sym    = sym_invalid;
 
     if (match(tok_kind_t::colon_colon)) {
         global_root = true;
@@ -41,6 +44,25 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
     }
 
     bool any_step = global_root;
+
+    // C++11 `decltype(expr)::` nested-name-specifier root!
+    if (!any_step && at_sym(sym_kw_decltype) && peek().kind == tok_kind_t::l_paren) {
+        parse_tx_t dt_tx(*this);
+        decl_spec_t dds = parse_decl_specs();
+        if (dds.base_type != nullptr && !dds.base_type->is_error() && match(tok_kind_t::colon_colon)) {
+            type_t* dt = dds.base_type->non_ref()->unq;
+            if (dt->is_record() && dt->record != nullptr) {
+                dt_tx.commit();
+                m_sema.ensure_record_complete(dt->record);
+                cur_rec  = dt->record;
+                any_step = true;
+            } else if (dt->is_enum() && dt->enm != nullptr) {
+                dt_tx.commit();
+                cur_enm  = dt->enm;
+                any_step = true;
+            }
+        }
+    }
 
     for (;;) {
         if (any_step && at_sym(sym_kw_template))
@@ -66,6 +88,7 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
                         cur_rec  = inst->record;
                         cur_ns   = nullptr;
                         cur_enm  = nullptr;
+                        last_sym = td->name;
                         any_step = true;
                         continue;
                     }
@@ -73,6 +96,7 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
                         cur_enm  = inst->enm;
                         cur_rec  = nullptr;
                         cur_ns   = nullptr;
+                        last_sym = td->name;
                         any_step = true;
                         continue;
                     }
@@ -85,6 +109,7 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
             break;
 
         sym_id_t seg = cur().sym;
+        last_sym     = seg;
 
         if (cur_rec != nullptr) {
             decl_t* sub = m_sema.lookup_in_record(cur_rec, seg);
@@ -256,6 +281,7 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
     out.ns          = cur_ns;
     out.rec         = cur_rec;
     out.enm         = cur_enm;
+    out.last_sym    = last_sym;
     out.found       = true;
     tx.commit();
 
@@ -291,7 +317,37 @@ type_t* parser_t::try_parse_qualified_type() {
             advance();
             std::vector<template_arg_t> targs;
             if (parse_template_arg_list(targs)) {
-                type_t* inst = instantiate_class_or_alias(td, targs, lsp);
+                bool defer_self = false;
+                if (td->kind == tmpl_kind_t::class_tmpl && kind() != tok_kind_t::colon_colon) {
+                    for (const auto& ta : targs) {
+                        if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
+                            && ta.type->non_ref()->is_enum() && ta.type->non_ref()->enm != nullptr
+                            && !ta.type->non_ref()->enm->is_complete) {
+                            defer_self = true;
+                            break;
+                        }
+                    }
+                    if (!defer_self && (m_pending_gt > 0u || kind() != tok_kind_t::colon_colon)) {
+                        if (m_sema.current_class() != nullptr && !m_sema.current_class()->is_complete
+                            && (kind() == tok_kind_t::star || kind() == tok_kind_t::amp
+                                || kind() == tok_kind_t::amp_amp || m_pending_gt > 0u
+                                || kind() == tok_kind_t::comma || kind() == tok_kind_t::greater
+                                || kind() == tok_kind_t::greater_greater)) {
+                            defer_self = true;
+                        }
+                        for (const auto& ta : targs) {
+                            if (defer_self)
+                                break;
+                            if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
+                                && ta.type->non_ref()->is_record() && ta.type->non_ref()->record != nullptr
+                                && !ta.type->non_ref()->record->is_complete) {
+                                defer_self = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                type_t* inst = instantiate_class_or_alias(td, targs, lsp, defer_self);
                 if (inst != nullptr) {
                     if (!inst->is_error())
                         tx.commit();
@@ -507,7 +563,9 @@ void parser_t::parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline) {
                 m_sema.declare_tag(m->decl);
             } else {
                 decl_t* head = m_sema.lookup_in_namespace(m_sema.current_ns(), m->name, false);
-                m_sema.declare_ordinary(head != nullptr ? head : m->decl);
+                decl_t* reg  = head != nullptr ? head : m->decl;
+                if (m_sema.lookup_ordinary_current(m->name) != reg)
+                    m_sema.declare_ordinary(reg);
             }
         }
     }
@@ -529,7 +587,8 @@ void parser_t::parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline) {
 
 void parser_t::parse_using_decl(std::vector<decl_t*>& out,
                                 std::vector<template_decl_t*>* out_member_tmpls,
-                                std::vector<decl_t*>*          out_methods) {
+                                std::vector<decl_t*>*          out_methods,
+                                access_t                       cur_acc) {
     u32 start_off = cur().offset;
     advance(); // 'using'
 
@@ -613,103 +672,189 @@ void parser_t::parse_using_decl(std::vector<decl_t*>& out,
         m_pos = save_u;
     }
 
-    // Using-declaration: `using [typename] A::B::sym;`
-    if (at_sym(sym_kw_typename))
-        advance();
-    qual_scope_t qs;
-    try_parse_qualified_scope(qs);
-    sym_id_t leaf = sym_invalid;
-    if (at_sym(sym_kw_operator)) {
-        cxx_op_t opk{};
-        type_t*  cty = nullptr;
-        leaf         = parse_operator_name(opk, cty);
-    } else if (kind() == tok_kind_t::ident) {
-        leaf = cur().sym;
-        advance();
-    }
-    skip_attributes();
-    expect(tok_kind_t::semi, "';'");
-
-    decl_t*          target = nullptr;
-    template_decl_t* tmpl   = nullptr;
-    bool             inherited_ctors = false;
-    if (qs.rec != nullptr) {
-        bool is_inherited_ctor = false;
-        if (m_sema.current_class() != nullptr && leaf != sym_invalid) {
-            if (leaf == qs.rec->name) {
-                is_inherited_ctor = true;
-            } else if (decl_t* lt = m_sema.lookup_type(leaf);
-                       lt != nullptr && lt->type != nullptr && lt->type->unq->is_record()
-                       && lt->type->unq->record == qs.rec) {
-                is_inherited_ctor = true;
-            }
+    // Using-declaration (C++17 comma-separated declarator list): `using [typename] A::B::sym, C::sym;`
+    for (;;) {
+        if (at_sym(sym_kw_typename))
+            advance();
+        qual_scope_t qs;
+        try_parse_qualified_scope(qs);
+        sym_id_t leaf = sym_invalid;
+        if (at_sym(sym_kw_operator)) {
+            cxx_op_t opk{};
+            type_t*  cty = nullptr;
+            leaf         = parse_operator_name(opk, cty);
+        } else if (kind() == tok_kind_t::ident) {
+            leaf = cur().sym;
+            advance();
         }
-        if (is_inherited_ctor) {
-            // C++11 inheriting constructors: `using Base::Base;` or `using Alias::Alias;`
-            inherited_ctors = true;
-            if (out_methods != nullptr) {
-                for (u32 mi = 0; mi < qs.rec->method_count; ++mi) {
-                    decl_t* m = qs.rec->methods[mi];
-                    if (m == nullptr || !m->is_ctor() || (m->cxx_flags & df_implicit) != 0)
-                        continue;
-                    if (m == qs.rec->copy_ctor || m == qs.rec->move_ctor)
-                        continue;
-                    out_methods->push_back(m);
+        skip_attributes();
+
+        decl_t*                       target = nullptr;
+        template_decl_t*              tmpl   = nullptr;
+        std::vector<template_decl_t*> ns_tmpls;
+        bool                          inherited_ctors = false;
+        if (qs.rec != nullptr) {
+            bool is_inherited_ctor = false;
+            if (m_sema.current_class() != nullptr && leaf != sym_invalid) {
+                if (leaf == qs.rec->name || leaf == qs.last_sym) {
+                    is_inherited_ctor = true;
+                } else if (decl_t* lt = m_sema.lookup_type(leaf);
+                           lt != nullptr && lt->type != nullptr && lt->type->unq->is_record()
+                           && lt->type->unq->record == qs.rec) {
+                    is_inherited_ctor = true;
                 }
             }
-            if (out_member_tmpls != nullptr) {
-                for (u32 mi = 0; mi < qs.rec->member_template_count; ++mi) {
-                    for (template_decl_t* t = qs.rec->member_templates[mi]; t != nullptr; t = t->next_overload) {
-                        if (!t->is_ctor)
+            if (is_inherited_ctor) {
+                // C++11 inheriting constructors: `using Base::Base;` or `using Alias::Alias;`
+                // Synthesize a derived-owned constructor forwarding to `Base`'s constructor so that
+                // `Derived`'s vtable pointer, other bases, and default member initializers are set up!
+                inherited_ctors = true;
+                record_decl_t* cur_cls = m_sema.current_class();
+                if (out_methods != nullptr && cur_cls != nullptr) {
+                    for (u32 mi = 0; mi < qs.rec->method_count; ++mi) {
+                        decl_t* m = qs.rec->methods[mi];
+                        if (m == nullptr || !m->is_ctor() || (m->cxx_flags & df_implicit) != 0)
                             continue;
-                        auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
-                        cp->next_overload = nullptr;
-                        out_member_tmpls->push_back(cp);
-                        m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
+                        if (m == qs.rec->copy_ctor || m == qs.rec->move_ctor)
+                            continue;
+                        if (m->type == nullptr || !m->type->is_func())
+                            continue;
+                        decl_t* ic     = m_sema.make_decl(decl_kind_t::func_decl, cur_cls->name, m->span, m->type);
+                        ic->parent_rec = cur_cls;
+                        ic->parent_ns  = cur_cls->parent_ns;
+                        // ISO C++17 [namespace.udecl]/15 (P0136R1): an inherited constructor retains the access
+                        // of the base class constructor, not the access of the using-declaration.
+                        ic->access     = m->access;
+                        ic->storage    = sc_inline;
+                        ic->cxx_flags  = df_ctor | df_is_method | df_in_class_defined | df_is_defined
+                                       | (m->cxx_flags & (df_explicit | df_constexpr | df_consteval | df_deleted | df_constrained));
+                        u32 pc         = m->type->fn.param_count;
+                        ic->fn.param_count = pc;
+                        std::vector<expr_t*> fwd_args;
+                        fwd_args.reserve(pc);
+                        if (pc > 0u) {
+                            ic->fn.params = m_sema.tu().sema_arena.alloc_array<decl_t*>(pc);
+                            for (u32 pi = 0u; pi < pc; ++pi) {
+                                type_t*  pty = m->type->fn.params[pi];
+                                sym_id_t pnm = (m->fn.params != nullptr && pi < m->fn.param_count && m->fn.params[pi] != nullptr)
+                                                   ? m->fn.params[pi]->name
+                                                   : sym_invalid;
+                                decl_t*  pd  = m_sema.make_decl(decl_kind_t::param_decl, pnm, m->span, pty);
+                                ic->fn.params[pi] = pd;
+                                expr_t*  ref      = m_sema.make_decl_ref_direct(pd, m->span);
+                                if (pty != nullptr && !pty->is_lvalue_ref()
+                                    && (pty->is_rvalue_ref() || pty->is_record())) {
+                                    ref->flags &= ~ef_lvalue;
+                                    ref->flags |= ef_xvalue;
+                                }
+                                fwd_args.push_back(ref);
+                            }
+                            if (m->fn.default_args != nullptr) {
+                                ic->fn.default_args = m_sema.tu().sema_arena.alloc_array<expr_t*>(pc);
+                                std::memcpy(ic->fn.default_args, m->fn.default_args, pc * sizeof(expr_t*));
+                            }
+                        }
+                        expr_t* base_ce      = m_sema.make_expr(expr_kind_t::construct_ex, m->span, qs.rec->self_type);
+                        base_ce->ctor.ctor   = m;
+                        base_ce->ctor.arg_count = static_cast<u32>(fwd_args.size());
+                        if (!fwd_args.empty()) {
+                            base_ce->ctor.args = m_sema.tu().ast_arena.alloc_array<expr_t*>(fwd_args.size());
+                            std::memcpy(base_ce->ctor.args, fwd_args.data(), fwd_args.size() * sizeof(expr_t*));
+                        }
+                        ctor_init_t* ci      = m_sema.tu().sema_arena.make<ctor_init_t>();
+                        ci->is_base          = true;
+                        ci->is_inherited     = true;
+                        ci->base_cls         = qs.rec;
+                        ci->span             = m->span;
+                        ci->init_expr        = base_ce;
+                        ic->fn.ctor_inits    = ci;
+                        ic->fn.ctor_init_count = 1u;
+                        ic->fn.body          = m_sema.make_stmt(stmt_kind_t::compound_st, m->span);
+                        out_methods->push_back(ic);
                     }
                 }
-            }
-        } else {
-            target = m_sema.lookup_in_record(qs.rec, leaf);
-            tmpl   = m_sema.lookup_template_in_record(qs.rec, leaf);
-            if (m_sema.current_class() != nullptr && leaf != sym_invalid) {
-                std::vector<decl_t*> base_ms;
-                m_sema.types().lookup_methods(qs.rec, leaf, base_ms);
-                if (!base_ms.empty() || m_sema.interner().view(leaf) == "operator=") {
-                    inherited_ctors = true;
-                    if (out_methods != nullptr) {
-                        for (decl_t* bm : base_ms) {
-                            if (bm == nullptr || bm->is_ctor() || bm->is_dtor())
+                if (out_member_tmpls != nullptr) {
+                    for (u32 mi = 0; mi < qs.rec->member_template_count; ++mi) {
+                        for (template_decl_t* t = qs.rec->member_templates[mi]; t != nullptr; t = t->next_overload) {
+                            if (!t->is_ctor)
                                 continue;
-                            if (bm == qs.rec->copy_assign || bm == qs.rec->move_assign)
-                                continue;
-                            out_methods->push_back(bm);
+                            auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                            cp->next_overload = nullptr;
+                            out_member_tmpls->push_back(cp);
+                            m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
+                        }
+                    }
+                }
+            } else {
+                target = m_sema.lookup_in_record(qs.rec, leaf);
+                tmpl   = m_sema.lookup_template_in_record(qs.rec, leaf);
+                if (m_sema.current_class() != nullptr && leaf != sym_invalid) {
+                    if (m_sema.types().lookup_field(qs.rec, leaf).found()) {
+                        inherited_ctors = true;
+                        m_sema.add_using_field_access(m_sema.current_class(), leaf, cur_acc);
+                    }
+                    std::vector<decl_t*> base_ms;
+                    m_sema.types().lookup_methods(qs.rec, leaf, base_ms);
+                    if (!base_ms.empty() || m_sema.interner().view(leaf) == "operator=") {
+                        inherited_ctors = true;
+                        if (out_methods != nullptr) {
+                            for (decl_t* bm : base_ms) {
+                                if (bm == nullptr || bm->is_ctor() || bm->is_dtor())
+                                    continue;
+                                if (bm == qs.rec->copy_assign || bm == qs.rec->move_assign)
+                                    continue;
+                                out_methods->push_back(bm);
+                            }
                         }
                     }
                 }
             }
+        } else if (qs.ns != nullptr) {
+            target = m_sema.lookup_in_namespace(qs.ns, leaf, true);
+            m_sema.collect_templates_in_namespace(qs.ns, leaf, ns_tmpls);
+            if (!ns_tmpls.empty())
+                tmpl = ns_tmpls[0];
         }
-    } else if (qs.ns != nullptr) {
-        target = m_sema.lookup_in_namespace(qs.ns, leaf, true);
-        tmpl   = m_sema.lookup_template_in_namespace(qs.ns, leaf, true);
-    }
 
-    if (target != nullptr)
-        m_sema.add_using_decl(target, leaf);
-    if (tmpl != nullptr) {
-        if (m_sema.current_class() != nullptr && out_member_tmpls != nullptr) {
-            for (template_decl_t* t = tmpl; t != nullptr; t = t->next_overload) {
-                auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
-                cp->next_overload = nullptr;
-                out_member_tmpls->push_back(cp);
-                m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
+        if (target != nullptr)
+            m_sema.add_using_decl(target, leaf);
+        if (tmpl != nullptr) {
+            if (m_sema.current_class() != nullptr && out_member_tmpls != nullptr) {
+                for (template_decl_t* t = tmpl; t != nullptr; t = t->next_overload) {
+                    auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                    cp->next_overload = nullptr;
+                    out_member_tmpls->push_back(cp);
+                    m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
+                }
+            } else if (ns_tmpls.size() > 1u) {
+                // Multiple namespace overload lists (e.g. `namespace std` + `inline namespace __1` for `using std::swap;`):
+                // chain shallow arena copies so neither namespace's overload list is mutated.
+                template_decl_t* head = nullptr;
+                template_decl_t* tail = nullptr;
+                for (template_decl_t* th : ns_tmpls) {
+                    for (template_decl_t* t = th; t != nullptr; t = t->next_overload) {
+                        auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                        cp->next_overload = nullptr;
+                        if (tail != nullptr)
+                            tail->next_overload = cp;
+                        else
+                            head = cp;
+                        tail = cp;
+                    }
+                }
+                if (head != nullptr)
+                    m_sema.declare_template(head);
+            } else {
+                m_sema.declare_template(tmpl);
             }
-        } else {
-            m_sema.declare_template(tmpl);
         }
+        if (!inherited_ctors && target == nullptr && tmpl == nullptr && leaf != sym_invalid)
+            m_sema.error(span_t{start_off, cur().offset}, "cannot resolve using-declaration");
+
+        if (!match(tok_kind_t::comma))
+            break;
     }
-    if (!inherited_ctors && target == nullptr && tmpl == nullptr && leaf != sym_invalid)
-        m_sema.error(span_t{start_off, cur().offset}, "cannot resolve using-declaration");
+    expect(tok_kind_t::semi, "';'");
 }
 
 void parser_t::parse_extern_c(std::vector<decl_t*>& out) {
@@ -801,25 +946,29 @@ void parser_t::parse_structured_binding(const decl_spec_t& ds, std::vector<decl_
             bindings.push_back(bd);
         }
     } else if (val_ty->is_record() && val_ty->record != nullptr) {
-        record_decl_t* rec = val_ty->record;
-        if (names.size() != rec->field_count) {
-            m_sema.error(span_t{start_off, cur().offset}, "structured binding count does not match record fields");
-        }
-        u32 n = std::min<u32>(static_cast<u32>(names.size()), rec->field_count);
-        for (u32 i = 0; i < n; ++i) {
-            const field_t& f   = rec->fields[i];
-            type_t*        fty = f.type->is_reference() ? f.type : m_sema.types().qual_of(f.type, val_ty->quals);
-            type_t*        bty = (is_ref || f.type->is_reference())
-                                     ? m_sema.types().lref_of(fty->non_ref())
-                                     : fty;
-            expr_t*        br  = m_sema.make_decl_ref_direct(bvar, names[i].second);
-            expr_t*        mem = m_sema.check_member(br, f.name, false, names[i].second);
+        // ISO C++17 [dcl.struct.bind]/3: tuple-like protocol (`std::tuple_size<E>` + `get<I>`).
+        if (!decompose_tuple_binding(bvar, val_ty, is_ref, ds.cxx_flags, names, bindings,
+                                     span_t{start_off, cur().offset})) {
+            record_decl_t* rec = val_ty->record;
+            if (names.size() != rec->field_count) {
+                m_sema.error(span_t{start_off, cur().offset}, "structured binding count does not match record fields");
+            }
+            u32 n = std::min<u32>(static_cast<u32>(names.size()), rec->field_count);
+            for (u32 i = 0; i < n; ++i) {
+                const field_t& f   = rec->fields[i];
+                type_t*        fty = f.type->is_reference() ? f.type : m_sema.types().qual_of(f.type, val_ty->quals);
+                type_t*        bty = (is_ref || f.type->is_reference())
+                                         ? m_sema.types().lref_of(fty->non_ref())
+                                         : fty;
+                expr_t*        br  = m_sema.make_decl_ref_direct(bvar, names[i].second);
+                expr_t*        mem = m_sema.check_member(br, f.name, false, names[i].second);
 
-            decl_t* bd    = m_sema.make_decl(decl_kind_t::var_decl, names[i].first, names[i].second, bty);
-            bd->init      = mem;
-            bd->cxx_flags = ds.cxx_flags | (is_ref ? df_ref_binding : df_none);
-            m_sema.declare_ordinary(bd);
-            bindings.push_back(bd);
+                decl_t* bd    = m_sema.make_decl(decl_kind_t::var_decl, names[i].first, names[i].second, bty);
+                bd->init      = mem;
+                bd->cxx_flags = ds.cxx_flags | (is_ref ? df_ref_binding : df_none);
+                m_sema.declare_ordinary(bd);
+                bindings.push_back(bd);
+            }
         }
     } else {
         m_sema.error(span_t{start_off, cur().offset}, "cannot decompose non-array, non-class type");
@@ -841,6 +990,117 @@ void parser_t::parse_structured_binding(const decl_spec_t& ds, std::vector<decl_
     out.push_back(sbd);
 }
 
+bool parser_t::decompose_tuple_binding(decl_t*                                      bvar,
+                                       type_t*                                      val_ty,
+                                       bool                                         is_ref,
+                                       u32                                          cxx_flags,
+                                       std::span<const std::pair<sym_id_t, span_t>> names,
+                                       std::vector<decl_t*>&                        out_bindings,
+                                       span_t                                       sp) {
+    if (bvar == nullptr || val_ty == nullptr || !val_ty->is_record() || val_ty->record == nullptr)
+        return false;
+
+    ns_decl_t* std_ns = m_sema.lookup_sub_namespace(m_sema.tu().global_ns, m_syms.s_std);
+    if (std_ns == nullptr)
+        return false;
+    template_decl_t* ts_tmpl = m_sema.lookup_template_in_namespace(
+        std_ns, m_sema.interner().intern("tuple_size"), true);
+    if (ts_tmpl == nullptr)
+        return false;
+
+    // Speculatively instantiate `std::tuple_size<E>` and check for `::value`.
+    type_t* ts_ty  = nullptr;
+    i64     ts_val = -1;
+    {
+        bool prev_spec = m_sema.speculating();
+        bool prev_err  = m_sema.spec_had_error();
+        m_sema.set_speculating(true);
+        m_sema.clear_spec_error();
+        template_arg_t arg{tmpl_arg_kind_t::type_arg, false, val_ty->unq, 0, nullptr, nullptr, 0};
+        ts_ty = instantiate_class_or_alias(ts_tmpl, {&arg, 1u}, sp);
+        if (ts_ty != nullptr && !ts_ty->is_error() && ts_ty->is_record() && ts_ty->record != nullptr
+            && !m_sema.spec_had_error()) {
+            m_sema.ensure_record_complete(ts_ty->record, sp);
+            if (decl_t* vd = m_sema.lookup_in_record(ts_ty->record, m_sema.interner().intern("value"))) {
+                if (vd->init != nullptr) {
+                    if (const_val_t iv = m_sema.eval_const_int(vd->init); iv.valid)
+                        ts_val = iv.val;
+                }
+            }
+        }
+        m_sema.set_speculating(prev_spec);
+        if (!prev_err)
+            m_sema.clear_spec_error();
+    }
+    if (ts_val < 0)
+        return false;
+
+    if (static_cast<std::size_t>(ts_val) != names.size()) {
+        m_sema.error(sp, "structured binding count does not match tuple_size");
+        return true;
+    }
+
+    sym_id_t         sym_get = m_sema.interner().intern("get");
+    record_decl_t*   rec     = val_ty->record;
+    template_decl_t* mem_get = m_sema.lookup_template_in_record(rec, sym_get);
+    std::vector<template_decl_t*> free_gets;
+    if (mem_get == nullptr) {
+        expr_t*              probe = m_sema.make_decl_ref_direct(bvar, sp);
+        std::vector<decl_t*> dummy_fns;
+        m_sema.collect_adl_candidates(sym_get, {&probe, 1u}, dummy_fns, free_gets);
+        m_sema.collect_templates_in_namespace(std_ns, sym_get, free_gets);
+    }
+
+    for (std::size_t i = 0u; i < names.size(); ++i) {
+        span_t         nsp = names[i].second;
+        template_arg_t iarg{tmpl_arg_kind_t::value_arg, true, m_sema.types().size_ty(),
+                            static_cast<i64>(i), nullptr, nullptr, 0};
+        expr_t*        br       = m_sema.make_decl_ref_direct(bvar, nsp);
+        expr_t*        get_call = nullptr;
+        type_t*        ret_ty   = nullptr;
+
+        if (mem_get != nullptr) {
+            decl_t* inst = resolve_func_template_call(mem_get, {&iarg, 1u}, {}, rec, val_ty, true, nsp);
+            if (inst != nullptr && inst->type != nullptr && inst->type->is_func()) {
+                ret_ty             = inst->type->fn.ret;
+                expr_t* mc         = m_sema.make_expr(expr_kind_t::member_call, nsp,
+                                                      ret_ty->is_reference() ? ret_ty->pointee : ret_ty->unq);
+                if (ret_ty->is_lvalue_ref()) mc->flags |= ef_lvalue;
+                else if (ret_ty->is_rvalue_ref()) mc->flags |= ef_xvalue;
+                mc->mcall.base      = br;
+                mc->mcall.method    = inst;
+                mc->mcall.arg_count = 0u;
+                get_call            = m_sema.make_bind_temp(mc);
+            }
+        } else {
+            for (template_decl_t* gt : free_gets) {
+                decl_t* inst = resolve_func_template_call(gt, {&iarg, 1u}, {&br, 1u}, nullptr, nullptr, true, nsp);
+                if (inst != nullptr && inst->type != nullptr && inst->type->is_func()) {
+                    ret_ty   = inst->type->fn.ret;
+                    expr_t* ce = m_sema.make_decl_ref_direct(inst, nsp);
+                    get_call = m_sema.check_call(ce, {&br, 1u}, nsp);
+                    break;
+                }
+            }
+        }
+
+        if (get_call == nullptr || ret_ty == nullptr) {
+            m_sema.error(nsp, "cannot resolve 'get<I>' for tuple-like structured binding");
+            return true;
+        }
+        type_t* bty = ret_ty;
+        if (!is_ref && !ret_ty->is_reference())
+            bty = ret_ty->unq;
+        decl_t* bd    = m_sema.make_decl(decl_kind_t::var_decl, names[i].first, nsp, bty);
+        bd->init      = get_call;
+        bd->cxx_flags = cxx_flags | (bty->is_reference() ? df_ref_binding : df_none);
+        m_sema.declare_ordinary(bd);
+        out_bindings.push_back(bd);
+    }
+
+    return true;
+}
+
 void parser_t::parse_ctor_init_list(decl_t* ctor, record_decl_t* rec) {
     if (!match(tok_kind_t::colon))
         return;
@@ -857,7 +1117,23 @@ void parser_t::parse_ctor_init_list(decl_t* ctor, record_decl_t* rec) {
         if (type_t* qty = try_parse_qualified_type()) {
             if (qty->is_record())
                 base_cls = qty->record;
-        } else if (kind() == tok_kind_t::ident) {
+        }
+        if (base_cls == nullptr
+            && (kind() == tok_kind_t::colon_colon
+                || (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::colon_colon))) {
+            // Qualified injected-class-name base initializer: `ParserBase::ParserBase(...)` (ISO C++ [class.qual]/2).
+            parse_tx_t   qtx(*this);
+            qual_scope_t bqs;
+            if (try_parse_qualified_scope(bqs) && bqs.rec != nullptr
+                && kind() == tok_kind_t::ident && cur().sym == bqs.rec->name) {
+                advance();
+                if (kind() == tok_kind_t::less)
+                    skip_template_angle_bracket();
+                base_cls = bqs.rec;
+                qtx.commit();
+            }
+        }
+        if (base_cls == nullptr && kind() == tok_kind_t::ident) {
             name = cur().sym;
             advance();
             if (kind() == tok_kind_t::less) {
@@ -905,9 +1181,11 @@ void parser_t::parse_ctor_init_list(decl_t* ctor, record_decl_t* rec) {
         }
 
         std::vector<expr_t*> args;
+        bool                 is_brace_init = false;
         if (match(tok_kind_t::l_paren)) {
             parse_arg_list(args, tok_kind_t::r_paren);
         } else if (match(tok_kind_t::l_brace)) {
+            is_brace_init = true;
             parse_arg_list(args, tok_kind_t::r_brace);
         }
 
@@ -922,11 +1200,11 @@ void parser_t::parse_ctor_init_list(decl_t* ctor, record_decl_t* rec) {
         if (base_cls == rec) {
             ci.is_delegating = true;
             ci.base_cls      = rec;
-            ci.init_expr     = m_sema.make_construct_expr(rec, args, sp, true);
+            ci.init_expr     = m_sema.make_construct_expr(rec, args, sp, true, is_brace_init);
         } else if (base_cls != nullptr) {
             ci.is_base   = true;
             ci.base_cls  = base_cls;
-            ci.init_expr = m_sema.make_construct_expr(base_cls, args, sp, true);
+            ci.init_expr = m_sema.make_construct_expr(base_cls, args, sp, true, is_brace_init);
         } else if (name != sym_invalid) {
             field_t* fld = nullptr;
             for (u32 i = 0; i < rec->field_count; ++i) {
@@ -944,9 +1222,27 @@ void parser_t::parse_ctor_init_list(decl_t* ctor, record_decl_t* rec) {
             if (fld != nullptr) {
                 if (fld->type->is_record() && fld->type->record != nullptr) {
                     if (args.size() == 1u && args[0]->kind == expr_kind_t::init_list)
-                        ci.init_expr = args[0];
+                        ci.init_expr = m_sema.implicit_convert(args[0], fld->type, sp);
                     else
-                        ci.init_expr = m_sema.make_construct_expr(fld->type->record, args, sp, true);
+                        ci.init_expr = m_sema.make_construct_expr(fld->type->record, args, sp, true, is_brace_init);
+                } else if (fld->type->is_array()) {
+                    if (args.size() == 1u && args[0]->kind == expr_kind_t::str_lit
+                        && fld->type->arr.elem != nullptr && fld->type->arr.elem->is_integer()) {
+                        ci.init_expr = args[0];
+                    } else {
+                        expr_t* il = m_sema.make_expr(expr_kind_t::init_list, sp, fld->type);
+                        il->aux    = static_cast<u32>(args.size());
+                        if (!args.empty()) {
+                            il->init_list.items = m_sema.tu().ast_arena.alloc_array<expr_t*>(args.size());
+                            type_t* ety         = fld->type->arr.elem;
+                            for (std::size_t ai = 0; ai < args.size(); ++ai) {
+                                il->init_list.items[ai] = (ety != nullptr && args[ai] != nullptr)
+                                                              ? m_sema.implicit_convert(args[ai], ety, args[ai]->span)
+                                                              : args[ai];
+                            }
+                        }
+                        ci.init_expr = il;
+                    }
                 } else if (args.size() == 1u) {
                     ci.init_expr = m_sema.implicit_convert(args[0], fld->type, sp);
                 } else if (args.empty()) {
@@ -1004,16 +1300,13 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
     // Deduce `auto` / `auto&&` / `decltype(auto)` return type for in-class/lazy member functions
     // (e.g. libc++ `<variant>` `__base::__as_base() const& { return *this; }`)!
     if (method->type != nullptr && method->type->is_func()
-        && method->type->fn.ret->non_ref()->unq->is_auto() && method->fn.body != nullptr) {
+        && method->type->fn.ret->contains_auto() && method->fn.body != nullptr) {
         type_t* deduced_ret = nullptr;
         auto    find_ret    = [&](auto&& self, const stmt_t* st) -> void {
             if (st == nullptr || deduced_ret != nullptr)
                 return;
             if (st->kind == stmt_kind_t::return_st && st->expr != nullptr) {
-                if (method->type->fn.ret->is_reference())
-                    deduced_ret = m_sema.deduce_auto_type(method->type->fn.ret, st->expr, st->span);
-                else
-                    deduced_ret = m_sema.types().decay(st->expr->type);
+                deduced_ret = m_sema.deduce_auto_type(method->type->fn.ret, st->expr, st->span);
                 return;
             }
             if (st->kind == stmt_kind_t::compound_st) {
@@ -1056,7 +1349,8 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
 }
 
 type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method_env_t* lazy_env) {
-    u32 kw_off = cur().offset;
+    u32 kw_off   = cur().offset;
+    u16 rec_pack = m_cur_pack;
     advance(); // 'class' / 'struct' / 'union'
     skip_attributes();
 
@@ -1244,6 +1538,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     std::vector<template_decl_t*> member_templates;
     struct deferred_field_init_t { u32 field_idx; std::size_t tok_start; bool is_brace; };
     std::vector<deferred_field_init_t> deferred_inits;
+    struct deferred_def_arg_t { decl_t* method; u32 param_idx; u32 tok_start; };
+    std::vector<deferred_def_arg_t> deferred_def_args;
 
     while (!at_eof() && kind() != tok_kind_t::r_brace) {
         if (match(tok_kind_t::semi))
@@ -1267,7 +1563,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
         if (at_sym(sym_kw_using)) {
             std::size_t prev_n = nested_decls.size();
-            parse_using_decl(nested_decls, &member_templates, &methods);
+            parse_using_decl(nested_decls, &member_templates, &methods, cur_acc);
             for (std::size_t ni = prev_n; ni < nested_decls.size(); ++ni)
                 m_sema.add_live_nested(rec, nested_decls[ni]);
             continue;
@@ -1351,8 +1647,11 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             }
             std::size_t prev_mt = member_templates.size();
             parse_template_decl(nested_decls, rec, cur_acc, &member_templates);
-            for (std::size_t mi = prev_mt; mi < member_templates.size(); ++mi)
+            for (std::size_t mi = prev_mt; mi < member_templates.size(); ++mi) {
                 m_sema.add_live_member_tmpl(rec, member_templates[mi]);
+                if (member_templates[mi] != nullptr && member_templates[mi]->is_ctor)
+                    rec->has_user_ctor = true;
+            }
             continue;
         }
 
@@ -1420,6 +1719,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                             friend_classes.push_back(ft->record);
                         } else if (!has_fqs && m_sema.lookup_template(fname) == nullptr) {
                             record_decl_t* frec = m_sema.types().make_record(fname, false, span_t{}, true);
+                            frec->parent_ns     = m_sema.current_ns();
                             decl_t*        ftd  = m_sema.make_decl(decl_kind_t::record_decl, fname, span_t{}, frec->self_type);
                             ftd->record         = frec;
                             m_sema.declare_tag(ftd);
@@ -1482,7 +1782,6 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             fn->parent_ns        = m_sema.current_ns();
             fn->op_kind          = fd.op_kind;
             fn->cxx_flags        = fds.cxx_flags | (fd.op_kind != cxx_op_t::none ? df_operator : df_none);
-            friend_funcs.push_back(fn);
             // Optional C++20 trailing `requires` clause on friend function (e.g. `friend void swap(...) requires requires { ... } { ... }`).
             bool freq_satisfied = true;
             if (at_sym(sym_kw_requires)) {
@@ -1515,11 +1814,31 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             }
 
             if (match(tok_kind_t::eq)) {
-                if (at_sym(sym_kw_default)) { fn->cxx_flags |= df_defaulted | df_in_class_defined; advance(); }
-                else if (at_sym(sym_kw_delete)) { fn->cxx_flags |= df_deleted; advance(); }
+                if (at_sym(sym_kw_default)) {
+                    if (!fd.fn_params.empty()) {
+                        fn->fn.params      = m_sema.tu().sema_arena.alloc_array<decl_t*>(fd.fn_params.size());
+                        fn->fn.param_count = static_cast<u32>(fd.fn_params.size());
+                        for (u32 pi = 0; pi < fd.fn_params.size(); ++pi) {
+                            fn->fn.params[pi] = m_sema.make_decl(decl_kind_t::param_decl, fd.fn_params[pi].name,
+                                                                 fd.fn_params[pi].span, fd.fn_params[pi].type);
+                        }
+                    }
+                    fn->storage   |= sc_inline;
+                    fn->cxx_flags |= df_defaulted | df_in_class_defined;
+                    advance();
+                } else if (at_sym(sym_kw_delete)) {
+                    fn->cxx_flags |= df_deleted;
+                    advance();
+                }
                 expect(tok_kind_t::semi, "';'");
-                if (freq_satisfied)
-                    m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
+                if (freq_satisfied) {
+                    friend_funcs.push_back(fn);
+                    decl_t* cur_ns_mem = m_sema.lookup_in_namespace(m_sema.current_ns(), fn->name, true);
+                    if (cur_ns_mem == nullptr || cur_ns_mem->kind == decl_kind_t::func_decl)
+                        m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
+                    if (fn->is_defaulted())
+                        m_sema.tu().decls.push_back(fn);
+                }
             } else if (kind() == tok_kind_t::l_brace) {
                 if (!fd.fn_params.empty()) {
                     fn->fn.params      = m_sema.tu().sema_arena.alloc_array<decl_t*>(fd.fn_params.size());
@@ -1535,12 +1854,17 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 skip_balanced();
                 fn->fn.body_tok_end    = static_cast<u32>(m_pos);
                 if (freq_satisfied) {
+                    friend_funcs.push_back(fn);
                     deferred_methods.push_back(fn);
-                    m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
+                    decl_t* cur_ns_mem = m_sema.lookup_in_namespace(m_sema.current_ns(), fn->name, true);
+                    if (cur_ns_mem == nullptr || cur_ns_mem->kind == decl_kind_t::func_decl)
+                        m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
                     m_sema.tu().decls.push_back(fn);
                 }
             } else {
                 expect(tok_kind_t::semi, "';'");
+                if (freq_satisfied)
+                    friend_funcs.push_back(fn);
                 decl_t* existing = nullptr;
                 if (fd.qual_scope.rec != nullptr)
                     existing = m_sema.lookup_in_record(fd.qual_scope.rec, fd.name);
@@ -1558,9 +1882,10 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
         // Check for constructor (`ClsName(...)`), destructor (`[virtual] ~ClsName()`),
         // or conversion operator (`[explicit] [virtual] operator Type()`).
-        u32  m_cxx_flags  = df_none;
-        u16  m_storage    = sc_none;
-        bool is_ctor_or_dtor_or_conv = false;
+        std::size_t ctor_decl_start  = m_pos;
+        u32         m_cxx_flags      = df_none;
+        u16         m_storage        = sc_none;
+        bool        is_ctor_or_dtor_or_conv = false;
 
         {
             parse_tx_t tx(*this);
@@ -1583,6 +1908,175 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 is_ctor_or_dtor_or_conv = true;
                 tx.commit();
             } else if (tag_name != sym_invalid && at_sym(tag_name) && peek().kind == tok_kind_t::l_paren) {
+                // Check for C++20 abbreviated constructor template (`constexpr _Empty(auto) noexcept {}` or
+                // `constexpr subrange(__convertible_to_non_slicing<_Iter> auto __iter, _Sent __sent)`).
+                std::size_t lp_pos = m_pos + 1u;
+                std::size_t rp_pos = lp_pos;
+                {
+                    u32 dp = 0u;
+                    for (std::size_t k = lp_pos; k < m_toks.size(); ++k) {
+                        if (m_toks[k].kind == tok_kind_t::l_paren) ++dp;
+                        else if (m_toks[k].kind == tok_kind_t::r_paren) {
+                            if (--dp == 0u) { rp_pos = k; break; }
+                        }
+                    }
+                }
+                bool        has_auto_param = false;
+                u32         pdepth = 0u;
+                for (std::size_t k = lp_pos + 1u; k < rp_pos; ++k) {
+                    tok_kind_t tk = m_toks[k].kind;
+                    if (tk == tok_kind_t::l_paren || tk == tok_kind_t::l_bracket || tk == tok_kind_t::l_brace)
+                        ++pdepth;
+                    else if ((tk == tok_kind_t::r_paren || tk == tok_kind_t::r_bracket || tk == tok_kind_t::r_brace) && pdepth > 0u)
+                        --pdepth;
+                    else if (pdepth == 0u && tk == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
+                        has_auto_param = true;
+                        break;
+                    }
+                }
+                if (has_auto_param) {
+                    span_t csp{cur().offset, cur().offset + cur().len};
+                    m_pos = rp_pos + 1u;
+                    bool has_body = false;
+                    while (!at_eof() && kind() != tok_kind_t::semi) {
+                        if (kind() == tok_kind_t::l_brace) {
+                            skip_balanced();
+                            has_body = true;
+                            break;
+                        }
+                        if (at_sym(sym_kw_requires)) {
+                            advance();
+                            if (kind() == tok_kind_t::l_paren) skip_balanced();
+                            if (kind() == tok_kind_t::l_brace) skip_balanced();
+                        } else if (is_open_bracket(kind())) {
+                            skip_balanced();
+                        } else {
+                            advance();
+                        }
+                    }
+                    std::size_t ctor_end = m_pos;
+                    if (!has_body)
+                        match(tok_kind_t::semi);
+                    else
+                        match(tok_kind_t::semi);
+
+                    // Synthesize a member constructor template replacing each parameter `auto` with `__auto_N`.
+                    std::vector<token_t>          ctoks;
+                    std::vector<template_param_t> cparams;
+                    ctoks.reserve(ctor_end - ctor_decl_start + 2u);
+                    u32 pdep2     = 0u;
+                    u32 auto_idx  = 0u;
+                    std::size_t seg_start = lp_pos + 1u;
+                    for (std::size_t k = ctor_decl_start; k < ctor_end; ++k) {
+                        if (k > lp_pos && k < rp_pos) {
+                            tok_kind_t tk = m_toks[k].kind;
+                            if (tk == tok_kind_t::l_paren || tk == tok_kind_t::l_bracket || tk == tok_kind_t::l_brace)
+                                ++pdep2;
+                            else if ((tk == tok_kind_t::r_paren || tk == tok_kind_t::r_bracket || tk == tok_kind_t::r_brace) && pdep2 > 0u)
+                                --pdep2;
+                            else if (pdep2 == 0u && tk == tok_kind_t::comma) {
+                                seg_start = k + 1u;
+                            } else if (pdep2 == 0u && tk == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
+                                sym_id_t pname = m_sema.interner().intern("__auto_" + std::to_string(auto_idx++));
+                                template_param_t tp{};
+                                tp.kind = tmpl_param_kind_t::type_param;
+                                tp.name = pname;
+                                // Detect optional type-constraint before `auto` (skipping leading `const`/`volatile`).
+                                std::size_t c_lo = seg_start;
+                                while (c_lo < k && m_toks[c_lo].kind == tok_kind_t::ident
+                                       && (m_toks[c_lo].sym == sym_kw_const || m_toks[c_lo].sym == sym_kw_volatile)) {
+                                    ++c_lo;
+                                }
+                                if (c_lo < k) {
+                                    // Strip the concept tokens already pushed to `ctoks` and attach as parameter constraint.
+                                    std::size_t nstrip = k - c_lo;
+                                    if (ctoks.size() >= nstrip)
+                                        ctoks.resize(ctoks.size() - nstrip);
+                                    tp.has_constraint       = true;
+                                    tp.constraint_tok_start = static_cast<u32>(c_lo);
+                                    tp.constraint_tok_end   = static_cast<u32>(k);
+                                }
+                                cparams.push_back(tp);
+                                token_t repl = m_toks[k];
+                                repl.sym     = pname;
+                                ctoks.push_back(repl);
+                                continue;
+                            }
+                        }
+                        ctoks.push_back(m_toks[k]);
+                    }
+                    ctoks.push_back(token_t{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0});
+                    {
+                        std::vector<u32> bstk;
+                        for (u32 bi = 0u; bi < ctoks.size(); ++bi) {
+                            if (is_open_bracket(ctoks[bi].kind)) {
+                                ctoks[bi].ival = 0;
+                                bstk.push_back(bi);
+                            } else if (is_close_bracket(ctoks[bi].kind)) {
+                                ctoks[bi].ival = 0;
+                                if (!bstk.empty()) {
+                                    u32 oi = bstk.back();
+                                    bstk.pop_back();
+                                    i64 d = static_cast<i64>(bi - oi);
+                                    ctoks[oi].ival = d;
+                                    ctoks[bi].ival = -d;
+                                }
+                            }
+                        }
+                    }
+
+                    // Copy both constraint source tokens (if any) and rewritten ctor tokens into sema_arena.
+                    bool has_constr = false;
+                    for (const auto& tp : cparams) {
+                        if (tp.has_constraint)
+                            has_constr = true;
+                    }
+                    u32 tok_base_len = static_cast<u32>(ctoks.size());
+                    std::vector<token_t> combined = std::move(ctoks);
+                    if (has_constr) {
+                        for (auto& tp : cparams) {
+                            if (tp.has_constraint) {
+                                u32 new_lo = static_cast<u32>(combined.size());
+                                for (u32 ci = tp.constraint_tok_start; ci < tp.constraint_tok_end; ++ci)
+                                    combined.push_back(m_toks[ci]);
+                                u32 new_hi = static_cast<u32>(combined.size());
+                                tp.constraint_tok_start = new_lo;
+                                tp.constraint_tok_end   = new_hi;
+                            }
+                        }
+                    }
+                    token_t* arena_toks = m_sema.tu().sema_arena.alloc_array<token_t>(combined.size());
+                    std::memcpy(arena_toks, combined.data(), combined.size() * sizeof(token_t));
+
+                    auto* td            = m_sema.tu().sema_arena.make<template_decl_t>();
+                    td->kind            = tmpl_kind_t::func_tmpl;
+                    td->name            = tag_name;
+                    td->decl_seq        = m_sema.current_decl_seq();
+                    td->span            = csp;
+                    td->parent_ns       = m_sema.current_ns();
+                    td->parent_rec      = rec;
+                    td->access          = cur_acc;
+                    td->is_member       = true;
+                    td->is_ctor         = true;
+                    td->decl_tok_start  = 0u;
+                    td->decl_tok_end    = tok_base_len - 1u;
+                    td->tok_base        = arena_toks;
+                    td->tok_len         = static_cast<u32>(combined.size());
+                    td->param_count     = static_cast<u32>(cparams.size());
+                    td->params          = m_sema.tu().sema_arena.alloc_array<template_param_t>(cparams.size());
+                    std::memcpy(td->params, cparams.data(), cparams.size() * sizeof(template_param_t));
+                    if (lazy_env != nullptr && lazy_env->param_count > 0u) {
+                        td->enclosing_params = const_cast<template_param_t*>(lazy_env->params);
+                        td->enclosing_pc     = lazy_env->param_count;
+                        td->enclosing_args   = const_cast<template_arg_t*>(lazy_env->args);
+                        td->enclosing_argc   = lazy_env->arg_count;
+                    }
+                    member_templates.push_back(td);
+                    m_sema.add_live_member_tmpl(rec, td);
+                    rec->has_user_ctor = true;
+                    tx.commit();
+                    continue;
+                }
                 is_ctor_or_dtor_or_conv = true;
                 tx.commit();
             } else if (at_sym(sym_kw_operator)) {
@@ -1616,7 +2110,19 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 advance();
             }
 
-            declarator_res_t d = parse_declarator(ret_ty, true, true);
+            bool             prev_defer_da = m_defer_member_def_args;
+            m_defer_member_def_args        = true;
+            declarator_res_t d             = parse_declarator(ret_ty, true, true);
+            m_defer_member_def_args        = prev_defer_da;
+            // ISO C++11 [class.dtor]/3: destructors are implicitly `noexcept(true)` unless `noexcept(false)` is specified.
+            if (is_dtor && !d.explicit_noexcept_false && d.type != nullptr && d.type->is_func()
+                && (d.type->flags & tyf_noexcept) == 0) {
+                std::span<type_t* const> dparams(d.type->fn.params, d.type->fn.param_count);
+                d.type = m_sema.types().func_of(d.type->fn.ret, dparams,
+                                                (d.type->flags & tyf_variadic) != 0,
+                                                false,
+                                                static_cast<u16>(d.type->flags | tyf_noexcept));
+            }
             decl_t* md         = m_sema.make_decl(decl_kind_t::func_decl, mname, msp, d.type);
             md->parent_rec     = rec;
             md->parent_ns      = m_sema.current_ns();
@@ -1638,13 +2144,19 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                     decl_t* pd       = m_sema.make_decl(decl_kind_t::param_decl, d.fn_params[pi].name,
                                                         d.fn_params[pi].span, d.fn_params[pi].type);
                     md->fn.params[pi] = pd;
-                    if (d.fn_params[pi].default_arg != nullptr)
+                    if (d.fn_params[pi].default_arg != nullptr || d.fn_params[pi].def_tok_start > 0u)
                         any_def = true;
                 }
                 if (any_def) {
                     md->fn.default_args = m_sema.tu().sema_arena.alloc_zeroed_array<expr_t*>(d.fn_params.size());
-                    for (u32 pi = 0; pi < d.fn_params.size(); ++pi)
+                    for (u32 pi = 0; pi < d.fn_params.size(); ++pi) {
                         md->fn.default_args[pi] = d.fn_params[pi].default_arg;
+                        if (d.fn_params[pi].def_tok_start > 0u) {
+                            deferred_def_args.push_back(deferred_def_arg_t{md, pi, d.fn_params[pi].def_tok_start});
+                            if (pi == 1u)
+                                md->cxx_flags |= df_has_def_p1;
+                        }
+                    }
                 }
             }
 
@@ -1671,8 +2183,11 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 }
                 u32 r1        = static_cast<u32>(m_pos);
                 req_satisfied = evaluate_requires_clause(m_toks.data(), static_cast<u32>(m_toks.size()), r0, r1);
-                if (req_satisfied)
+                if (req_satisfied) {
                     md->cxx_flags |= df_constrained;
+                    if (r1 > r0)
+                        m_sema.set_decl_requires(md, std::span<const token_t>(m_toks.data() + r0, r1 - r0));
+                }
             }
 
             // `= default;`, `= delete;`, `= 0;`, or inline `: inits { ... }` / `{ ... }`!
@@ -1737,6 +2252,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
         // General member declaration (nested type, field, static data member, or member function).
         m_pos = member_start;
+        bool        starts_tag_def = at_sym(sym_kw_enum) || at_sym(sym_kw_struct)
+                                  || at_sym(sym_kw_class) || at_sym(sym_kw_union);
         decl_spec_t mspec = parse_decl_specs();
         if (mspec.align_override > min_align)
             min_align = mspec.align_override;
@@ -1762,6 +2279,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                     f.is_anon_record = true;
                     f.access         = cur_acc;
                     fields.push_back(f);
+                    m_sema.add_live_field(rec, f);
                 }
             } else if (mspec.base_type != nullptr && mspec.base_type->is_enum() && mspec.base_type->enm->name != sym_invalid) {
                 decl_t* nd     = m_sema.make_decl(decl_kind_t::enum_decl, mspec.base_type->enm->name,
@@ -1788,6 +2306,50 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             continue;
         }
 
+        // Register inline nested enum/struct/class/union defined alongside a field declarator
+        // (`enum Kind { Packed, Unpacked } kind;`, `enum class State : uint8_t { ... } state = State::A;`).
+        if (starts_tag_def && mspec.base_type != nullptr) {
+            if (mspec.base_type->is_enum() && mspec.base_type->enm != nullptr
+                && mspec.base_type->enm->name != sym_invalid) {
+                sym_id_t ename = mspec.base_type->enm->name;
+                bool     dup   = false;
+                for (const decl_t* nd : nested_decls) {
+                    if (nd->kind == decl_kind_t::enum_decl && nd->name == ename) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    decl_t* nd     = m_sema.make_decl(decl_kind_t::enum_decl, ename,
+                                                      mspec.base_type->enm->span, mspec.base_type);
+                    nd->enm        = mspec.base_type->enm;
+                    nd->access     = cur_acc;
+                    nd->parent_rec = rec;
+                    nested_decls.push_back(nd);
+                    m_sema.add_live_nested(rec, nd);
+                }
+            } else if (mspec.base_type->is_record() && mspec.base_type->record != nullptr
+                       && mspec.base_type->record->name != sym_invalid) {
+                record_decl_t* nrec = mspec.base_type->record;
+                bool           dup  = false;
+                for (const decl_t* nd : nested_decls) {
+                    if (nd->kind == decl_kind_t::record_decl && nd->name == nrec->name) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && nrec != rec && nrec->parent_rec == rec) {
+                    decl_t* nd     = m_sema.make_decl(decl_kind_t::record_decl, nrec->name,
+                                                      nrec->span, mspec.base_type);
+                    nd->record     = nrec;
+                    nd->access     = cur_acc;
+                    nd->parent_rec = rec;
+                    nested_decls.push_back(nd);
+                    m_sema.add_live_nested(rec, nd);
+                }
+            }
+        }
+
         if (mspec.base_type != nullptr && mspec.base_type->is_enum() && mspec.base_type->enm != nullptr
             && !mspec.base_type->enm->is_scoped) {
             enum_decl_t* en = mspec.base_type->enm;
@@ -1799,6 +2361,160 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 ec->parent_rec = rec;
                 nested_decls.push_back(ec);
                 m_sema.add_live_nested(rec, ec);
+            }
+        }
+
+        // Check for C++20 abbreviated non-constructor member function template
+        // (e.g. `static bool allMatching(std::ranges::range auto&& leftParams, ...);`).
+        if ((mspec.storage & sc_typedef) == 0 && kind() == tok_kind_t::ident && peek().kind == tok_kind_t::l_paren) {
+            std::size_t lp_pos = m_pos + 1u;
+            std::size_t rp_pos = lp_pos;
+            {
+                u32 dp = 0u;
+                for (std::size_t k = lp_pos; k < m_toks.size(); ++k) {
+                    if (m_toks[k].kind == tok_kind_t::l_paren) ++dp;
+                    else if (m_toks[k].kind == tok_kind_t::r_paren) {
+                        if (--dp == 0u) { rp_pos = k; break; }
+                    }
+                }
+            }
+            bool has_auto_param = false;
+            u32  pdepth         = 0u;
+            for (std::size_t k = lp_pos + 1u; k < rp_pos; ++k) {
+                tok_kind_t tk = m_toks[k].kind;
+                if (tk == tok_kind_t::l_paren || tk == tok_kind_t::l_bracket || tk == tok_kind_t::l_brace)
+                    ++pdepth;
+                else if ((tk == tok_kind_t::r_paren || tk == tok_kind_t::r_bracket || tk == tok_kind_t::r_brace) && pdepth > 0u)
+                    --pdepth;
+                else if (pdepth == 0u && tk == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
+                    has_auto_param = true;
+                    break;
+                }
+            }
+            if (has_auto_param) {
+                sym_id_t fname = cur().sym;
+                span_t   fsp{cur().offset, cur().offset + cur().len};
+                m_pos = rp_pos + 1u;
+                while (!at_eof() && kind() != tok_kind_t::semi) {
+                    if (kind() == tok_kind_t::l_brace) {
+                        skip_balanced();
+                        break;
+                    }
+                    if (at_sym(sym_kw_requires)) {
+                        advance();
+                        if (kind() == tok_kind_t::l_paren) skip_balanced();
+                        if (kind() == tok_kind_t::l_brace) skip_balanced();
+                    } else if (is_open_bracket(kind())) {
+                        skip_balanced();
+                    } else {
+                        advance();
+                    }
+                }
+                std::size_t fn_end = m_pos;
+                match(tok_kind_t::semi);
+
+                std::vector<token_t>          ftoks;
+                std::vector<template_param_t> fparams;
+                ftoks.reserve(fn_end - member_start + 2u);
+                u32         pdep2     = 0u;
+                u32         auto_idx  = 0u;
+                std::size_t seg_start = lp_pos + 1u;
+                for (std::size_t k = member_start; k < fn_end; ++k) {
+                    if (k > lp_pos && k < rp_pos) {
+                        tok_kind_t tk = m_toks[k].kind;
+                        if (tk == tok_kind_t::l_paren || tk == tok_kind_t::l_bracket || tk == tok_kind_t::l_brace)
+                            ++pdep2;
+                        else if ((tk == tok_kind_t::r_paren || tk == tok_kind_t::r_bracket || tk == tok_kind_t::r_brace) && pdep2 > 0u)
+                            --pdep2;
+                        else if (pdep2 == 0u && tk == tok_kind_t::comma) {
+                            seg_start = k + 1u;
+                        } else if (pdep2 == 0u && tk == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
+                            sym_id_t         pname = m_sema.interner().intern("__auto_" + std::to_string(auto_idx++));
+                            template_param_t tp{};
+                            tp.kind = tmpl_param_kind_t::type_param;
+                            tp.name = pname;
+                            std::size_t c_lo = seg_start;
+                            while (c_lo < k && m_toks[c_lo].kind == tok_kind_t::ident
+                                   && (m_toks[c_lo].sym == sym_kw_const || m_toks[c_lo].sym == sym_kw_volatile)) {
+                                ++c_lo;
+                            }
+                            if (c_lo < k) {
+                                std::size_t nstrip = k - c_lo;
+                                if (ftoks.size() >= nstrip)
+                                    ftoks.resize(ftoks.size() - nstrip);
+                                tp.has_constraint       = true;
+                                tp.constraint_tok_start = static_cast<u32>(c_lo);
+                                tp.constraint_tok_end   = static_cast<u32>(k);
+                            }
+                            fparams.push_back(tp);
+                            token_t repl = m_toks[k];
+                            repl.sym     = pname;
+                            ftoks.push_back(repl);
+                            continue;
+                        }
+                    }
+                    ftoks.push_back(m_toks[k]);
+                }
+                ftoks.push_back(token_t{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0});
+                {
+                    std::vector<u32> bstk;
+                    for (u32 bi = 0u; bi < ftoks.size(); ++bi) {
+                        if (is_open_bracket(ftoks[bi].kind)) {
+                            ftoks[bi].ival = 0;
+                            bstk.push_back(bi);
+                        } else if (is_close_bracket(ftoks[bi].kind)) {
+                            ftoks[bi].ival = 0;
+                            if (!bstk.empty()) {
+                                u32 oi = bstk.back();
+                                bstk.pop_back();
+                                i64 d = static_cast<i64>(bi - oi);
+                                ftoks[oi].ival = d;
+                                ftoks[bi].ival = -d;
+                            }
+                        }
+                    }
+                }
+                u32                  tok_base_len = static_cast<u32>(ftoks.size());
+                std::vector<token_t> combined     = std::move(ftoks);
+                for (auto& tp : fparams) {
+                    if (tp.has_constraint) {
+                        u32 new_lo = static_cast<u32>(combined.size());
+                        for (u32 ci = tp.constraint_tok_start; ci < tp.constraint_tok_end; ++ci)
+                            combined.push_back(m_toks[ci]);
+                        u32 new_hi              = static_cast<u32>(combined.size());
+                        tp.constraint_tok_start = new_lo;
+                        tp.constraint_tok_end   = new_hi;
+                    }
+                }
+                token_t* arena_toks = m_sema.tu().sema_arena.alloc_array<token_t>(combined.size());
+                std::memcpy(arena_toks, combined.data(), combined.size() * sizeof(token_t));
+
+                auto* td             = m_sema.tu().sema_arena.make<template_decl_t>();
+                td->kind             = tmpl_kind_t::func_tmpl;
+                td->name             = fname;
+                td->decl_seq         = m_sema.current_decl_seq();
+                td->span             = fsp;
+                td->parent_ns        = m_sema.current_ns();
+                td->parent_rec       = rec;
+                td->access           = cur_acc;
+                td->is_member        = true;
+                td->is_static_member = (mspec.storage & sc_static) != 0;
+                td->decl_tok_start   = 0u;
+                td->decl_tok_end     = tok_base_len - 1u;
+                td->tok_base         = arena_toks;
+                td->tok_len          = static_cast<u32>(combined.size());
+                td->param_count      = static_cast<u32>(fparams.size());
+                td->params           = m_sema.tu().sema_arena.alloc_array<template_param_t>(fparams.size());
+                std::memcpy(td->params, fparams.data(), fparams.size() * sizeof(template_param_t));
+                if (lazy_env != nullptr && lazy_env->param_count > 0u) {
+                    td->enclosing_params = const_cast<template_param_t*>(lazy_env->params);
+                    td->enclosing_pc     = lazy_env->param_count;
+                    td->enclosing_args   = const_cast<template_arg_t*>(lazy_env->args);
+                    td->enclosing_argc   = lazy_env->arg_count;
+                }
+                member_templates.push_back(td);
+                m_sema.add_live_member_tmpl(rec, td);
+                continue;
             }
         }
 
@@ -1816,7 +2532,10 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                     f.bit_width = static_cast<u16>(c.val);
                 fields.push_back(f);
             } else {
-                declarator_res_t d = parse_declarator(mspec.base_type, false);
+                bool             prev_defer_da = m_defer_member_def_args;
+                m_defer_member_def_args        = true;
+                declarator_res_t d             = parse_declarator(mspec.base_type, false);
+                m_defer_member_def_args        = prev_defer_da;
                 skip_attributes();
 
                 bool is_td   = (mspec.storage & sc_typedef) != 0;
@@ -1853,13 +2572,16 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                             decl_t* pd       = m_sema.make_decl(decl_kind_t::param_decl, d.fn_params[pi].name,
                                                                 d.fn_params[pi].span, d.fn_params[pi].type);
                             md->fn.params[pi] = pd;
-                            if (d.fn_params[pi].default_arg != nullptr)
+                            if (d.fn_params[pi].default_arg != nullptr || d.fn_params[pi].def_tok_start > 0u)
                                 any_def = true;
                         }
                         if (any_def) {
                             md->fn.default_args = m_sema.tu().sema_arena.alloc_zeroed_array<expr_t*>(d.fn_params.size());
-                            for (u32 pi = 0; pi < d.fn_params.size(); ++pi)
+                            for (u32 pi = 0; pi < d.fn_params.size(); ++pi) {
                                 md->fn.default_args[pi] = d.fn_params[pi].default_arg;
+                                if (d.fn_params[pi].def_tok_start > 0u)
+                                    deferred_def_args.push_back(deferred_def_arg_t{md, pi, d.fn_params[pi].def_tok_start});
+                            }
                         }
                     }
 
@@ -1884,8 +2606,11 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                         }
                         u32 r1        = static_cast<u32>(m_pos);
                         req_satisfied = evaluate_requires_clause(m_toks.data(), static_cast<u32>(m_toks.size()), r0, r1);
-                        if (req_satisfied)
+                        if (req_satisfied) {
                             md->cxx_flags |= df_constrained;
+                            if (r1 > r0)
+                                m_sema.set_decl_requires(md, std::span<const token_t>(m_toks.data() + r0, r1 - r0));
+                        }
                     }
 
                     if (first && kind() == tok_kind_t::l_brace) {
@@ -1897,6 +2622,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                         if (req_satisfied) {
                             deferred_methods.push_back(md);
                             methods.push_back(md);
+                    if (is_stat)
+                        m_sema.add_live_nested(rec, md);
                             if (is_stat) {
                                 m_sema.add_live_nested(rec, md);
                                 if (eff_lazy_env != nullptr)
@@ -1933,6 +2660,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                     }
 
                     methods.push_back(md);
+                    if (is_stat)
+                        m_sema.add_live_nested(rec, md);
                 } else if (is_stat) {
                     decl_t* sm     = m_sema.make_decl(decl_kind_t::var_decl, d.name, d.name_span, d.type);
                     sm->parent_rec = rec;
@@ -1940,15 +2669,21 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                     sm->access     = cur_acc;
                     sm->storage    = mspec.storage;
                     sm->cxx_flags  = mspec.cxx_flags | df_static_member;
+                    bool is_auto_sm = sm->type != nullptr
+                                   && (sm->type->is_auto()
+                                       || (sm->type->is_reference() && sm->type->pointee->is_auto())
+                                       || (sm->type->is_pointer() && sm->type->pointee->is_auto()));
                     if (match(tok_kind_t::eq)) {
-                        sm->init = parse_initializer(sm->type);
+                        sm->init = parse_initializer(is_auto_sm ? nullptr : sm->type);
                         if ((mspec.storage & sc_inline) != 0 || (mspec.cxx_flags & df_constexpr) != 0)
                             sm->cxx_flags |= df_is_defined | df_in_class_defined;
                     } else if (kind() == tok_kind_t::l_brace) {
-                        sm->init = parse_init_list(sm->type);
+                        sm->init = parse_init_list(is_auto_sm ? nullptr : sm->type);
                         if ((mspec.storage & sc_inline) != 0 || (mspec.cxx_flags & df_constexpr) != 0)
                             sm->cxx_flags |= df_is_defined | df_in_class_defined;
                     }
+                    if (is_auto_sm && sm->init != nullptr)
+                        sm->type = m_sema.deduce_auto_type(sm->type, sm->init, d.name_span);
                     static_members.push_back(sm);
                     m_sema.add_live_nested(rec, sm);
                     m_sema.declare_ordinary(sm);
@@ -1973,6 +2708,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
                     u32 fidx = static_cast<u32>(fields.size());
                     if (match(tok_kind_t::eq)) {
+                        f.has_default_init = true;
                         deferred_inits.push_back(deferred_field_init_t{fidx, m_pos, false});
                         while (!at_eof() && kind() != tok_kind_t::comma && kind() != tok_kind_t::semi) {
                             if (is_open_bracket(kind()))
@@ -1981,11 +2717,13 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                                 advance();
                         }
                     } else if (kind() == tok_kind_t::l_brace) {
+                        f.has_default_init = true;
                         deferred_inits.push_back(deferred_field_init_t{fidx, m_pos, true});
                         skip_balanced();
                     }
 
                     fields.push_back(f);
+                    m_sema.add_live_field(rec, f);
                 }
             }
 
@@ -2006,6 +2744,8 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
     if (packed_attr)
         rec->is_packed = true;
+    if (rec_pack > 0u)
+        rec->pack_align = rec_pack;
 
     if (!friend_classes.empty()) {
         rec->friend_class_count = static_cast<u32>(friend_classes.size());
@@ -2066,24 +2806,126 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
 
     m_sema.finalize_class(rec, bases, fields, methods, static_members, nested_decls, min_align);
 
-    // Pass 2: parse deferred default member initializers and inline method bodies now that `rec` is complete!
+    // Pass 2: parse deferred default member initializers, deferred member default args,
+    // and inline method bodies now that `rec` is complete!
+    if (!deferred_def_args.empty()) {
+        std::size_t saved         = m_pos;
+        decl_t*     prev_fn       = m_sema.current_func();
+        u32         prev_fn_depth = m_sema.func_scope_depth();
+        m_sema.set_current_func(nullptr);
+        m_sema.push_class(rec);
+        for (const auto& da : deferred_def_args) {
+            if (da.method == nullptr || da.method->type == nullptr || !da.method->type->is_func()
+                || da.param_idx >= da.method->type->fn.param_count || da.method->fn.default_args == nullptr) {
+                continue;
+            }
+            m_pos = da.tok_start;
+            type_t* param_ty = da.method->type->fn.params[da.param_idx];
+            if (param_ty != nullptr && param_ty->non_ref()->is_record() && param_ty->non_ref()->record != nullptr
+                && !param_ty->non_ref()->record->is_complete) {
+                m_sema.ensure_record_complete(param_ty->non_ref()->record, da.method->span);
+            }
+            if (lazy_env != nullptr) {
+                // ISO C++ [temp.inst]/12: default arguments of member functions of class templates are only
+                // instantiated when actually used (e.g. `const Allocator& = Allocator()` on non-default-constructible
+                // `StackAllocator`); parse speculatively and leave unset if instantiation fails.
+                bool prev_spec = m_sema.speculating();
+                bool prev_serr = m_sema.spec_had_error();
+                auto tx        = m_sema.undo().begin();
+                m_sema.set_speculating(true);
+                m_sema.clear_spec_error();
+                expr_t* def_e = parse_initializer(param_ty);
+                if (def_e != nullptr && param_ty != nullptr)
+                    def_e = m_sema.implicit_convert(def_e, param_ty, def_e->span);
+                bool    ok    = !m_sema.spec_had_error() && def_e != nullptr && !def_e->type->is_error();
+                m_sema.set_speculating(prev_spec);
+                if (!prev_serr)
+                    m_sema.clear_spec_error();
+                if (ok) {
+                    tx.commit();
+                    da.method->fn.default_args[da.param_idx] = def_e;
+                } else {
+                    tx.rollback();
+                    da.method->fn.default_args[da.param_idx] = nullptr;
+                }
+            } else {
+                expr_t* def_e = parse_initializer(param_ty);
+                if (def_e != nullptr && param_ty != nullptr)
+                    def_e = m_sema.implicit_convert(def_e, param_ty, def_e->span);
+                da.method->fn.default_args[da.param_idx] = def_e;
+            }
+            // ISO C++ [class.default.ctor]/1: a constructor whose first parameter has a default argument
+            // (all subsequent parameters must also have default arguments) is a default constructor.
+            if (da.param_idx == 0u && da.method->is_ctor() && da.method->fn.default_args[0] != nullptr
+                && (rec->default_ctor == nullptr || (da.method->cxx_flags & df_constrained) != 0u)) {
+                rec->default_ctor = da.method;
+            }
+        }
+        m_sema.pop_class();
+        m_sema.restore_current_func(prev_fn, prev_fn_depth);
+        m_pos = saved;
+    }
+
     if (!deferred_inits.empty()) {
-        rec->is_trivial   = false;
-        std::size_t saved = m_pos;
+        rec->is_trivial           = false;
+        std::size_t saved         = m_pos;
+        decl_t*     prev_fn       = m_sema.current_func();
+        u32         prev_fn_depth = m_sema.func_scope_depth();
+        m_sema.set_current_func(nullptr);
         m_sema.push_class(rec);
         for (const auto& di : deferred_inits) {
             m_pos = di.tok_start;
             field_t& fld = rec->fields[di.field_idx];
-            if (di.is_brace) {
-                expr_t* il = parse_init_list(fld.type);
-                fld.default_init = (il->aux == 1u && !fld.type->is_record() && !fld.type->is_array())
-                                       ? il->init_list.items[0]
-                                       : il;
+            auto parse_one_dmi = [&]() -> expr_t* {
+                if (di.is_brace) {
+                    if (fld.type != nullptr && fld.type->is_record() && fld.type->record != nullptr)
+                        m_sema.ensure_record_complete(fld.type->record, fld.span);
+                    if (fld.type != nullptr && fld.type->is_record() && fld.type->record != nullptr
+                        && fld.type->record->has_user_ctor) {
+                        advance(); // '{'
+                        std::vector<expr_t*> args;
+                        parse_arg_list(args, tok_kind_t::r_brace);
+                        return m_sema.make_construct_expr(fld.type->record, args, fld.span, true, true);
+                    }
+                    expr_t* il = parse_init_list(fld.type);
+                    expr_t* e  = (il->aux == 1u && !fld.type->is_record() && !fld.type->is_array())
+                                     ? il->init_list.items[0]
+                                     : il;
+                    if (e != nullptr && fld.type != nullptr && !fld.type->contains_auto())
+                        e = m_sema.implicit_convert(e, fld.type, e->span);
+                    return e;
+                }
+                expr_t* e = parse_initializer(fld.type);
+                if (e != nullptr && fld.type != nullptr && !fld.type->contains_auto())
+                    e = m_sema.implicit_convert(e, fld.type, e->span);
+                return e;
+            };
+            if (lazy_env != nullptr) {
+                // ISO C++ [temp.inst]/2: default member initializers of class templates are only
+                // instantiated when used by a constructor that omits that member (e.g. `reverse_view<ref_view>`).
+                bool prev_spec = m_sema.speculating();
+                bool prev_serr = m_sema.spec_had_error();
+                auto tx        = m_sema.undo().begin();
+                m_sema.set_speculating(true);
+                m_sema.clear_spec_error();
+                expr_t* init_e = parse_one_dmi();
+                bool    ok     = !m_sema.spec_had_error() && init_e != nullptr && !init_e->type->is_error();
+                m_sema.set_speculating(prev_spec);
+                if (!prev_serr)
+                    m_sema.clear_spec_error();
+                if (ok) {
+                    tx.commit();
+                    fld.default_init = init_e;
+                } else {
+                    tx.rollback();
+                    fld.default_init = nullptr;
+                }
             } else {
-                fld.default_init = parse_initializer(fld.type);
+                fld.default_init = parse_one_dmi();
             }
         }
         m_sema.pop_class();
+        m_sema.restore_current_func(prev_fn, prev_fn_depth);
         m_pos = saved;
     }
 
@@ -2115,7 +2957,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     if (deferred_methods.size() > 1u) {
         std::stable_partition(deferred_methods.begin(), deferred_methods.end(), [](decl_t* dm) {
             return dm != nullptr && dm->type != nullptr && dm->type->is_func()
-                && dm->type->fn.ret->non_ref()->unq->is_auto();
+                && dm->type->fn.ret->contains_auto();
         });
     }
 
@@ -2127,7 +2969,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
         } else if (std_lazy_env != nullptr && !dm->is_virtual() && !dm->is_constexpr()
                    && (dm->cxx_flags & df_consteval) == 0
                    && !(dm->type != nullptr && dm->type->is_func()
-                        && dm->type->fn.ret->non_ref()->unq->is_auto())) {
+                        && dm->type->fn.ret->contains_auto())) {
             dm->fn.lazy_env = std_lazy_env;
             dm->cxx_flags  &= ~df_is_defined;
         } else if (enclosing_incomplete) {
@@ -2175,9 +3017,14 @@ void parser_t::parse_out_of_line_member_def(const decl_spec_t&      ds,
         }
         sm->storage   |= ds.storage;
         sm->cxx_flags |= ds.cxx_flags | df_is_defined;
-        m_sema.push_class(rec);
+        ns_decl_t* saved_sm_ns  = m_sema.current_ns();
+        if (rec->parent_ns != nullptr)
+            m_sema.set_current_ns(rec->parent_ns);
+        auto saved_sm_cls = m_sema.swap_class_stack(rec);
         if (match(tok_kind_t::eq)) {
             sm->init = parse_initializer(sm->type);
+            if (sm->init != nullptr && sm->type != nullptr && !sm->type->contains_auto())
+                sm->init = m_sema.implicit_convert(sm->init, sm->type, sm->init->span);
         } else if (match(tok_kind_t::l_paren)) {
             std::vector<expr_t*> args;
             parse_arg_list(args, tok_kind_t::r_paren);
@@ -2186,9 +3033,28 @@ void parser_t::parse_out_of_line_member_def(const decl_spec_t&      ds,
             else if (!args.empty())
                 sm->init = args[0];
         } else if (kind() == tok_kind_t::l_brace) {
-            sm->init = parse_init_list(sm->type);
+            if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr)
+                m_sema.ensure_record_complete(sm->type->record, d.name_span);
+            if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr
+                && sm->type->record->has_user_ctor) {
+                advance(); // '{'
+                std::vector<expr_t*> args;
+                parse_arg_list(args, tok_kind_t::r_brace);
+                sm->init = m_sema.make_construct_expr(sm->type->record, args, d.name_span, true, true);
+            } else {
+                sm->init = parse_init_list(sm->type);
+                if (sm->init != nullptr && sm->type != nullptr && !sm->type->contains_auto())
+                    sm->init = m_sema.implicit_convert(sm->init, sm->type, sm->init->span);
+            }
+        } else if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr) {
+            m_sema.ensure_record_complete(sm->type->record, d.name_span);
+            if (!sm->type->record->is_trivial
+                && (sm->type->record->default_ctor != nullptr || sm->type->record->member_template_count > 0u)) {
+                sm->init = m_sema.make_construct_expr(sm->type->record, {}, d.name_span, true);
+            }
         }
-        m_sema.pop_class();
+        m_sema.restore_class_stack(std::move(saved_sm_cls));
+        m_sema.set_current_ns(saved_sm_ns);
         expect(tok_kind_t::semi, "';'");
         out.push_back(sm);
         return;
@@ -2256,7 +3122,10 @@ void parser_t::parse_out_of_line_member_def(const decl_spec_t&      ds,
         return;
     }
 
-    m_sema.push_class(rec);
+    ns_decl_t* saved_fn_ns = m_sema.current_ns();
+    if (rec->parent_ns != nullptr)
+        m_sema.set_current_ns(rec->parent_ns);
+    auto saved_fn_cls = m_sema.swap_class_stack(rec);
     m_sema.push_scope();
     decl_t* prev_fn       = m_sema.current_func();
     u32     prev_fn_depth = m_sema.func_scope_depth();
@@ -2283,7 +3152,8 @@ void parser_t::parse_out_of_line_member_def(const decl_spec_t&      ds,
 
     m_sema.restore_current_func(prev_fn, prev_fn_depth);
     m_sema.pop_scope();
-    m_sema.pop_class();
+    m_sema.restore_class_stack(std::move(saved_fn_cls));
+    m_sema.set_current_ns(saved_fn_ns);
 
     out.push_back(target);
 }
@@ -2297,15 +3167,18 @@ bool parser_t::is_cxx_decl_stmt_start() {
         return true;
     }
 
-    // `auto [a, b] = ...` or `const auto& [a, b] = ...`
+    // `auto [a, b] = ...`, `const auto& [a, b] = ...`, or `alignas(...) T x;`
     if (at_sym(sym_kw_auto) || at_sym(sym_kw_constexpr) || at_sym(sym_kw_consteval)
-        || at_sym(sym_kw_constinit) || at_sym(sym_kw_class)) {
+        || at_sym(sym_kw_constinit) || at_sym(sym_kw_class)
+        || at_sym(sym_kw_alignas) || at_sym(m_syms.s_Alignas)) {
         return true;
     }
 
     // Qualified type name or qualified CTAD class template starting a declaration (`ns::Foo x;`, `std::shared_lock lk(m);`).
+    // Exclude `const ::ns::Type x;` / `static ::ns::Type x;` (handled by `is_decl_spec_start()` below!).
     if (kind() == tok_kind_t::colon_colon
-        || (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::colon_colon)) {
+        || (kind() == tok_kind_t::ident && !is_type_qualifier(cur().sym) && !is_storage_spec(cur().sym)
+            && peek().kind == tok_kind_t::colon_colon)) {
         parse_tx_t tx(*this);
         bool prev_spec = m_sema.speculating();
         m_sema.set_speculating(true);
@@ -2324,7 +3197,7 @@ bool parser_t::is_cxx_decl_stmt_start() {
                                               : m_sema.lookup_template_in_namespace(cqs.ns, cur().sym, true);
                 while (ct != nullptr && ct->alias_target != nullptr)
                     ct = ct->alias_target;
-                if (ct != nullptr && ct->kind == tmpl_kind_t::class_tmpl)
+                if (ct != nullptr && (ct->kind == tmpl_kind_t::class_tmpl || ct->kind == tmpl_kind_t::alias_tmpl))
                     is_decl = true;
             }
         }
@@ -2333,6 +3206,10 @@ bool parser_t::is_cxx_decl_stmt_start() {
     }
 
     if (is_decl_spec_start()) {
+        // An identifier immediately followed by `=` (e.g. `hash = child.token();` where `hash`
+        // is a member field that collides with namespace template `slang::hash`) is an assignment!
+        if (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::eq)
+            return false;
         // Distinguish template-id temporary `Tmpl<Args>(...)` / `Tmpl<Args>{...}` or static member call
         // `Tmpl<Args>::func(...)` from a variable declaration `Tmpl<Args> x;` or `Tmpl<Args>::Type x;`!
         if (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::less && m_sema.is_template_name(cur().sym)) {
@@ -2360,8 +3237,8 @@ bool parser_t::is_cxx_decl_stmt_start() {
             }
         }
         // Distinguish functional cast expression `Foo(1);` or `__destroy_vector (*this)();`
-        // from declaration `Foo x;`, `int (*fp)(int);`, or `int (C::*mp)()`.
-        if (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::l_paren) {
+        // from declaration `Foo x;`, `decltype(e) x;`, `int (*fp)(int);`, or `int (C::*mp)()`.
+        if (kind() == tok_kind_t::ident && !at_sym(sym_kw_decltype) && peek().kind == tok_kind_t::l_paren) {
             const token_t& t2 = peek(2u);
             if (t2.kind == tok_kind_t::star || t2.kind == tok_kind_t::amp || t2.kind == tok_kind_t::amp_amp) {
                 // Skip leading pointer/ref/paren/cv tokens; a valid parenthesized declarator must
@@ -2517,6 +3394,8 @@ stmt_t* parser_t::parse_range_for_stmt(u32 start_off) {
             items.push_back(parse_assignment_expr());
             if (!match(tok_kind_t::comma))
                 break;
+            if (kind() == tok_kind_t::r_brace)
+                break;
         }
         expect(tok_kind_t::r_brace, "'}'");
         type_t* ety = (!is_sb && elem_decl.type != nullptr && !elem_decl.type->non_ref()->is_auto())
@@ -2568,16 +3447,18 @@ stmt_t* parser_t::parse_range_for_stmt(u32 start_off) {
             type_t*              vt = bty->non_ref();
             std::vector<decl_t*> bds;
             if (vt->is_record() && vt->record != nullptr) {
-                u32 n = std::min<u32>(static_cast<u32>(sb_names.size()), vt->record->field_count);
-                for (u32 i = 0; i < n; ++i) {
-                    const field_t& f   = vt->record->fields[i];
-                    type_t*        fty = (sb_lref || sb_rref) ? m_sema.types().lref_of(f.type->non_ref()) : f.type;
-                    expr_t*        mem = m_sema.check_member(m_sema.make_decl_ref_direct(bvar, sb_names[i].second),
-                                                             f.name, false, sb_names[i].second);
-                    decl_t*        bd  = m_sema.make_decl(decl_kind_t::var_decl, sb_names[i].first, sb_names[i].second, fty);
-                    bd->init           = mem;
-                    m_sema.declare_ordinary(bd);
-                    bds.push_back(bd);
+                if (!decompose_tuple_binding(bvar, vt, sb_lref || sb_rref, df_none, sb_names, bds, elem_expr->span)) {
+                    u32 n = std::min<u32>(static_cast<u32>(sb_names.size()), vt->record->field_count);
+                    for (u32 i = 0; i < n; ++i) {
+                        const field_t& f   = vt->record->fields[i];
+                        type_t*        fty = (sb_lref || sb_rref) ? m_sema.types().lref_of(f.type->non_ref()) : f.type;
+                        expr_t*        mem = m_sema.check_member(m_sema.make_decl_ref_direct(bvar, sb_names[i].second),
+                                                                 f.name, false, sb_names[i].second);
+                        decl_t*        bd  = m_sema.make_decl(decl_kind_t::var_decl, sb_names[i].first, sb_names[i].second, fty);
+                        bd->init           = mem;
+                        m_sema.declare_ordinary(bd);
+                        bds.push_back(bd);
+                    }
                 }
             }
             auto* sb          = m_sema.tu().sema_arena.make<structured_binding_data_t>();
@@ -2796,6 +3677,54 @@ expr_t* parser_t::parse_cxx_cast_expr(cxx_cast_kind_t k) {
     expect_template_gt("'>'");
     m_stop_at_gt      = prev_stop;
     expect(tok_kind_t::l_paren, "'('");
+    // ISO C++ [over.over]: `static_cast<Ret(&)(Args...)>(ns::func_tmpl)` or `static_cast<Ret(*)(Args...)>(&ns::func_tmpl)`
+    // (e.g. `static_cast<std::ostream& (&)(std::ostream&)>(std::endl)` in `BS_thread_pool.hpp`).
+    if (k == cxx_cast_kind_t::static_c && target != nullptr
+        && (target->is_pointer() || target->is_reference())
+        && target->pointee != nullptr && target->pointee->is_func()) {
+        parse_tx_t tx(*this);
+        bool       took_addr = match(tok_kind_t::amp);
+        qual_scope_t qs;
+        bool         has_q = try_parse_qualified_scope(qs);
+        if (kind() == tok_kind_t::ident && peek().kind == tok_kind_t::r_paren) {
+            sym_id_t leaf = cur().sym;
+            span_t   lsp{cur().offset, cur().offset + cur().len};
+            template_decl_t* td = nullptr;
+            if (has_q) {
+                if (qs.rec != nullptr)      td = m_sema.lookup_template_in_record(qs.rec, leaf);
+                else if (qs.ns != nullptr)  td = m_sema.lookup_template_in_namespace(qs.ns, leaf, true);
+            } else {
+                td = m_sema.lookup_template(leaf);
+            }
+            if (td != nullptr && td->kind == tmpl_kind_t::func_tmpl) {
+                advance(); // leaf
+                u32 eo = cur().offset + cur().len;
+                advance(); // ')'
+                type_t*              fn_ty = target->pointee;
+                std::vector<expr_t*> dargs;
+                dargs.reserve(fn_ty->fn.param_count);
+                for (u32 pi = 0u; pi < fn_ty->fn.param_count; ++pi) {
+                    type_t* pty = fn_ty->fn.params[pi];
+                    expr_t* de  = m_sema.make_expr(expr_kind_t::int_lit, lsp,
+                                                   pty != nullptr ? pty->non_ref() : m_sema.types().int_ty());
+                    if (pty != nullptr && pty->is_lvalue_ref())
+                        de->flags |= ef_lvalue;
+                    else if (pty != nullptr && pty->is_rvalue_ref())
+                        de->flags |= ef_xvalue;
+                    dargs.push_back(de);
+                }
+                if (decl_t* inst = resolve_func_template_call(td, {}, dargs, qs.rec,
+                                                              qs.rec ? qs.rec->self_type : nullptr,
+                                                              true, span_t{start_off, eo})) {
+                    tx.commit();
+                    expr_t* ref = m_sema.make_decl_ref_direct(inst, lsp);
+                    if (target->is_pointer() || took_addr)
+                        return m_sema.check_unary(unary_op_t::addr_of, ref, span_t{start_off, eo});
+                    return ref;
+                }
+            }
+        }
+    }
     expr_t* op = parse_expression();
     u32     eo = cur().offset + cur().len;
     expect(tok_kind_t::r_paren, "')'");
@@ -2919,41 +3848,89 @@ expr_t* parser_t::parse_new_expr(bool global_scope) {
         }
     }
 
-    type_t* alloc_ty = nullptr;
+    type_t*              alloc_ty = nullptr;
+    bool                 is_array = false;
+    expr_t*              arr_len  = nullptr;
+    std::vector<expr_t*> args;
+    expr_t*              init_ex  = nullptr;
+    bool                 ctad_done = false;
+
     if (kind() == tok_kind_t::l_paren) {
         if (!try_parse_paren_type_name(alloc_ty))
             alloc_ty = m_sema.types().error_ty();
     } else {
-        decl_spec_t ds = parse_decl_specs();
-        alloc_ty       = ds.base_type;
-        while (match(tok_kind_t::star)) {
-            alloc_ty = m_sema.types().ptr_of(alloc_ty);
-            if (at_sym(sym_kw_const)) { advance(); alloc_ty = m_sema.types().qual_of(alloc_ty, qual_const); }
+        // C++17 [expr.new]/2: CTAD in new-expressions (`new value{ expr }`, `new ns::Box(expr)`).
+        template_decl_t* ctad_tmpl = nullptr;
+        {
+            parse_tx_t   ctx(*this);
+            qual_scope_t qs;
+            bool         has_q = try_parse_qualified_scope(qs);
+            if (kind() == tok_kind_t::ident && (peek().kind == tok_kind_t::l_brace || peek().kind == tok_kind_t::l_paren)) {
+                // ISO C++ [temp.local]/1: inside a class template `C<T>`, unqualified `C` without `<`
+                // names the injected-class-name `C<T>`, NOT CTAD (`new wrapexcept(*this)`!).
+                bool is_icn = false;
+                if (!has_q) {
+                    for (record_decl_t* cc = m_sema.current_class(); cc != nullptr; cc = cc->parent_rec) {
+                        if (cc->name == cur().sym) {
+                            is_icn = true;
+                            break;
+                        }
+                    }
+                }
+                template_decl_t* td = is_icn
+                                          ? nullptr
+                                          : (has_q
+                                                 ? (qs.rec ? m_sema.lookup_template_in_record(qs.rec, cur().sym)
+                                                           : m_sema.lookup_template_in_namespace(qs.ns, cur().sym, true))
+                                                 : m_sema.lookup_template(cur().sym));
+                if (td != nullptr && td->kind == tmpl_kind_t::class_tmpl) {
+                    advance();
+                    ctx.commit();
+                    ctad_tmpl = td;
+                }
+            }
+        }
+        if (ctad_tmpl != nullptr) {
+            bool       is_br   = (kind() == tok_kind_t::l_brace);
+            tok_kind_t close_k = is_br ? (advance(), tok_kind_t::r_brace) : (advance(), tok_kind_t::r_paren);
+            parse_arg_list(args, close_k);
+            alloc_ty  = deduce_class_template_ctad(ctad_tmpl, args, span_t{start_off, cur().offset}, is_br);
+            ctad_done = true;
+        } else {
+            decl_spec_t ds = parse_decl_specs();
+            alloc_ty       = ds.base_type;
+            while (match(tok_kind_t::star)) {
+                alloc_ty = m_sema.types().ptr_of(alloc_ty);
+                if (at_sym(sym_kw_const)) { advance(); alloc_ty = m_sema.types().qual_of(alloc_ty, qual_const); }
+            }
         }
     }
 
-    bool    is_array = false;
-    expr_t* arr_len  = nullptr;
-    if (match(tok_kind_t::l_bracket)) {
-        is_array = true;
-        arr_len  = parse_expression();
-        expect(tok_kind_t::r_bracket, "']'");
-    }
+    if (!ctad_done) {
+        if (match(tok_kind_t::l_bracket)) {
+            is_array = true;
+            arr_len  = parse_expression();
+            expect(tok_kind_t::r_bracket, "']'");
+        }
 
-    std::vector<expr_t*> args;
-    expr_t*              init_ex = nullptr;
-
-    if (match(tok_kind_t::l_paren)) {
-        parse_arg_list(args, tok_kind_t::r_paren);
-        if (!alloc_ty->is_record() && args.size() == 1u)
-            init_ex = args[0];
-    } else if (kind() == tok_kind_t::l_brace) {
-        if (alloc_ty->is_record()) {
-            advance();
-            parse_arg_list(args, tok_kind_t::r_brace);
-        } else {
-            expr_t* il = parse_init_list(alloc_ty);
-            init_ex    = il->aux == 1u ? il->init_list.items[0] : il;
+        if (match(tok_kind_t::l_paren)) {
+            parse_arg_list(args, tok_kind_t::r_paren);
+            if (args.empty()) {
+                // ISO C++ [expr.new]/18: `new T()`, `new T[n]()` value-initializes (zero-inits scalars/aggregates).
+                init_ex = m_sema.make_expr(expr_kind_t::init_list, span_t{start_off, cur().offset}, alloc_ty);
+            } else if (!alloc_ty->is_record() && args.size() == 1u) {
+                init_ex = args[0];
+            }
+        } else if (kind() == tok_kind_t::l_brace) {
+            if (alloc_ty->is_record() && !is_array) {
+                advance();
+                parse_arg_list(args, tok_kind_t::r_brace);
+                if (args.empty())
+                    init_ex = m_sema.make_expr(expr_kind_t::init_list, span_t{start_off, cur().offset}, alloc_ty);
+            } else {
+                expr_t* il = parse_init_list(alloc_ty);
+                init_ex    = (!is_array && il->aux == 1u) ? il->init_list.items[0] : il;
+            }
         }
     }
 
@@ -3017,7 +3994,12 @@ expr_t* parser_t::parse_lambda_expr() {
             cs.is_this = true;
             cs.name    = m_sema.interner().intern("__this");
             cs.span    = span_t{cur().offset, cur().offset + cur().len};
-            cs.init    = m_sema.make_this_expr(cs.span);
+            if (record_decl_t* enc_lam = m_sema.current_class();
+                enc_lam != nullptr && enc_lam->is_lambda && m_sema.types().lookup_field(enc_lam, cs.name).found()) {
+                cs.init = m_sema.check_member(m_sema.make_this_expr(cs.span), cs.name, true, cs.span);
+            } else {
+                cs.init = m_sema.make_this_expr(cs.span);
+            }
             advance();
             caps.push_back(cs);
         } else {
@@ -3060,14 +4042,18 @@ expr_t* parser_t::parse_lambda_expr() {
     }
 
     if (has_lambda_tparams || has_auto_param) {
-        std::size_t sig_start     = m_pos;
-        bool        is_static_lam = false;
+        std::size_t sig_start      = m_pos;
+        bool        is_static_lam  = false;
+        bool        is_mutable_lam = false;
         if (kind() == tok_kind_t::l_paren)
             skip_balanced();
+        std::size_t param_end     = m_pos;
         while (at_sym(sym_kw_mutable) || at_sym(sym_kw_constexpr) || at_sym(sym_kw_consteval)
                || at_sym(sym_kw_static) || at_sym(sym_kw_noexcept)) {
             if (at_sym(sym_kw_static))
                 is_static_lam = true;
+            if (at_sym(sym_kw_mutable))
+                is_mutable_lam = true;
             advance();
             if (kind() == tok_kind_t::l_paren)
                 skip_balanced();
@@ -3102,7 +4088,21 @@ expr_t* parser_t::parse_lambda_expr() {
             std::unordered_set<sym_id_t> already;
             for (const auto& c : caps)
                 already.insert(c.name);
-            record_decl_t* enc_cls = m_sema.current_class();
+            record_decl_t* enc_cls   = m_sema.current_class();
+            record_decl_t* real_enc  = enc_cls;
+            bool           via_outer = false;
+            sym_id_t       sym_this  = m_sema.interner().intern("__this");
+            if (enc_cls != nullptr && enc_cls->is_lambda) {
+                field_lookup_t tlk = m_sema.types().lookup_field(enc_cls, sym_this);
+                if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
+                    && tlk.field->type->non_ref()->unq->is_pointer()) {
+                    type_t* pt = tlk.field->type->non_ref()->unq->pointee->unq;
+                    if (pt->is_record() && pt->record != nullptr) {
+                        real_enc  = pt->record;
+                        via_outer = true;
+                    }
+                }
+            }
             for (std::size_t k = body_start; k < body_end; ++k) {
                 if (m_toks[k].kind != tok_kind_t::ident)
                     continue;
@@ -3121,17 +4121,29 @@ expr_t* parser_t::parse_lambda_expr() {
                     }
                     continue;
                 }
-                if (enc_cls != nullptr
-                    && (s == sym_kw_this || m_sema.types().lookup_field(enc_cls, s).found()
-                        || m_sema.lookup_in_record(enc_cls, s) != nullptr
-                        || m_sema.lookup_template_in_record(enc_cls, s) != nullptr)) {
-                    sym_id_t ts = m_sema.interner().intern("__this");
-                    if (already.insert(ts).second) {
+                if (enc_cls != nullptr && enc_cls->is_lambda && s != sym_this
+                    && m_sema.types().lookup_field(enc_cls, s).found()) {
+                    if (already.insert(s).second) {
+                        cap_spec_t cs;
+                        cs.name   = s;
+                        cs.by_ref = (cap_default == cap_def_t::by_ref);
+                        cs.span   = span_t{m_toks[k].offset, m_toks[k].offset + m_toks[k].len};
+                        cs.init   = m_sema.check_member(m_sema.make_this_expr(cs.span), s, true, cs.span);
+                        caps.push_back(cs);
+                    }
+                    continue;
+                }
+                if (real_enc != nullptr
+                    && (s == sym_kw_this || m_sema.types().lookup_field(real_enc, s).found()
+                        || m_sema.lookup_in_record(real_enc, s) != nullptr
+                        || m_sema.lookup_template_in_record(real_enc, s) != nullptr)) {
+                    if (already.insert(sym_this).second) {
                         cap_spec_t cs;
                         cs.is_this = true;
-                        cs.name    = ts;
+                        cs.name    = sym_this;
                         cs.span    = span_t{m_toks[k].offset, m_toks[k].offset + m_toks[k].len};
-                        cs.init    = m_sema.make_this_expr(cs.span);
+                        cs.init    = via_outer ? m_sema.check_member(m_sema.make_this_expr(cs.span), sym_this, true, cs.span)
+                                               : m_sema.make_this_expr(cs.span);
                         caps.push_back(cs);
                     }
                 }
@@ -3149,7 +4161,14 @@ expr_t* parser_t::parse_lambda_expr() {
 
         u32 auto_idx = static_cast<u32>(lam_tparams.size());
         for (std::size_t k = sig_start; k < body_end; ++k) {
-            if (k < body_start && m_toks[k].kind == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
+            if (k == param_end && !is_mutable_lam && !is_static_lam)
+                synth_op.push_back(token_t{tok_kind_t::ident, tf_space, 5u, start_off, sym_kw_const, 0u, 0});
+            if (k >= param_end && k < body_start && m_toks[k].kind == tok_kind_t::ident
+                && (m_toks[k].sym == sym_kw_mutable || m_toks[k].sym == sym_kw_static
+                    || m_toks[k].sym == sym_kw_constexpr || m_toks[k].sym == sym_kw_consteval)) {
+                continue;
+            }
+            if (k < param_end && m_toks[k].kind == tok_kind_t::ident && m_toks[k].sym == sym_kw_auto) {
                 sym_id_t         tnm = m_sema.interner().intern("__lam_T" + std::to_string(auto_idx));
                 template_param_t tp;
                 tp.kind  = tmpl_param_kind_t::type_param;
@@ -3163,6 +4182,33 @@ expr_t* parser_t::parse_lambda_expr() {
                 synth_op.push_back(nt);
             } else {
                 synth_op.push_back(m_toks[k]);
+            }
+        }
+
+        u32 synth_decl_end = static_cast<u32>(synth_op.size());
+        for (auto& tp : lam_tparams) {
+            if (tp.type_tok_end > tp.type_tok_start && tp.type_tok_end <= m_toks.size()) {
+                u32 new_lo = static_cast<u32>(synth_op.size());
+                for (u32 ci = tp.type_tok_start; ci < tp.type_tok_end; ++ci)
+                    synth_op.push_back(m_toks[ci]);
+                tp.type_tok_start = new_lo;
+                tp.type_tok_end   = static_cast<u32>(synth_op.size());
+            }
+            if (tp.has_constraint && tp.constraint_tok_end > tp.constraint_tok_start
+                && tp.constraint_tok_end <= m_toks.size()) {
+                u32 new_lo = static_cast<u32>(synth_op.size());
+                for (u32 ci = tp.constraint_tok_start; ci < tp.constraint_tok_end; ++ci)
+                    synth_op.push_back(m_toks[ci]);
+                tp.constraint_tok_start = new_lo;
+                tp.constraint_tok_end   = static_cast<u32>(synth_op.size());
+            }
+            if (tp.has_default && tp.default_tok_end > tp.default_tok_start
+                && tp.default_tok_end <= m_toks.size()) {
+                u32 new_lo = static_cast<u32>(synth_op.size());
+                for (u32 ci = tp.default_tok_start; ci < tp.default_tok_end; ++ci)
+                    synth_op.push_back(m_toks[ci]);
+                tp.default_tok_start = new_lo;
+                tp.default_tok_end   = static_cast<u32>(synth_op.size());
             }
         }
 
@@ -3208,7 +4254,7 @@ expr_t* parser_t::parse_lambda_expr() {
         mtmpl->tok_base         = arena_toks;
         mtmpl->tok_len          = static_cast<u32>(synth_op.size());
         mtmpl->decl_tok_start   = 0u;
-        mtmpl->decl_tok_end     = static_cast<u32>(synth_op.size());
+        mtmpl->decl_tok_end     = synth_decl_end;
         if (!lam_tparams.empty()) {
             mtmpl->param_count = static_cast<u32>(lam_tparams.size());
             mtmpl->params      = m_sema.tu().sema_arena.alloc_array<template_param_t>(lam_tparams.size());
@@ -3247,7 +4293,7 @@ expr_t* parser_t::parse_lambda_expr() {
             type_t*          pt = (pd.type->is_array() || pd.type->is_func()) ? m_sema.types().decay(pd.type) : pd.type;
             expr_t*          da = nullptr;
             if (match(tok_kind_t::eq))
-                da = parse_assignment_expr();
+                da = parse_initializer(pt);
             params.push_back(param_info_t{pd.name, pt, da, false, pd.name_span});
             if (!match(tok_kind_t::comma))
                 break;
@@ -3316,18 +4362,44 @@ expr_t* parser_t::parse_lambda_expr() {
                 }
                 continue;
             }
-            if (enc_cls != nullptr
+            record_decl_t* real_enc  = enc_cls;
+            bool           via_outer = false;
+            sym_id_t       sym_this  = m_sema.interner().intern("__this");
+            if (enc_cls != nullptr && enc_cls->is_lambda) {
+                field_lookup_t tlk = m_sema.types().lookup_field(enc_cls, sym_this);
+                if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
+                    && tlk.field->type->non_ref()->unq->is_pointer()) {
+                    type_t* pt = tlk.field->type->non_ref()->unq->pointee->unq;
+                    if (pt->is_record() && pt->record != nullptr) {
+                        real_enc  = pt->record;
+                        via_outer = true;
+                    }
+                }
+            }
+            if (enc_cls != nullptr && enc_cls->is_lambda && s != sym_this
+                && m_sema.types().lookup_field(enc_cls, s).found()) {
+                if (already.insert(s).second) {
+                    cap_spec_t cs;
+                    cs.name   = s;
+                    cs.by_ref = (cap_default == cap_def_t::by_ref);
+                    cs.span   = span_t{m_toks[k].offset, m_toks[k].offset + m_toks[k].len};
+                    cs.init   = m_sema.check_member(m_sema.make_this_expr(cs.span), s, true, cs.span);
+                    caps.push_back(cs);
+                }
+                continue;
+            }
+            if (real_enc != nullptr
                 && (s == sym_kw_this
-                    || m_sema.types().lookup_field(enc_cls, s).found()
-                    || m_sema.lookup_in_record(enc_cls, s) != nullptr
-                    || m_sema.lookup_template_in_record(enc_cls, s) != nullptr)) {
-                sym_id_t ts = m_sema.interner().intern("__this");
-                if (already.insert(ts).second) {
+                    || m_sema.types().lookup_field(real_enc, s).found()
+                    || m_sema.lookup_in_record(real_enc, s) != nullptr
+                    || m_sema.lookup_template_in_record(real_enc, s) != nullptr)) {
+                if (already.insert(sym_this).second) {
                     cap_spec_t cs;
                     cs.is_this = true;
-                    cs.name    = ts;
+                    cs.name    = sym_this;
                     cs.span    = span_t{m_toks[k].offset, m_toks[k].offset + m_toks[k].len};
-                    cs.init    = m_sema.make_this_expr(cs.span);
+                    cs.init    = via_outer ? m_sema.check_member(m_sema.make_this_expr(cs.span), sym_this, true, cs.span)
+                                           : m_sema.make_this_expr(cs.span);
                     caps.push_back(cs);
                 }
             }
@@ -3424,20 +4496,22 @@ expr_t* parser_t::parse_lambda_expr() {
 
     op_call->fn.body = parse_compound_stmt(false);
 
-    // Deduce return type from first return statement if trailing `-> Ret` was omitted!
-    if (ret_ty == nullptr && op_call->fn.body != nullptr) {
+    // Deduce return type from first return statement if trailing `-> Ret` was omitted or uses `auto` (`-> auto&&`, `-> decltype(auto)`)!
+    if ((ret_ty == nullptr || ret_ty->contains_auto()) && op_call->fn.body != nullptr) {
         type_t* deduced = nullptr;
         auto find_ret = [&](auto&& self, const stmt_t* st) -> void {
             if (st == nullptr || deduced != nullptr)
                 return;
             if (st->kind == stmt_kind_t::return_st && st->expr != nullptr) {
-                deduced = m_sema.types().decay(st->expr->type);
+                deduced = (ret_ty != nullptr && ret_ty->contains_auto())
+                              ? m_sema.deduce_auto_type(ret_ty, st->expr, st->span)
+                              : m_sema.types().decay(st->expr->type);
                 return;
             }
             if (st->kind == stmt_kind_t::compound_st) {
                 for (u32 i = 0; i < st->count; ++i)
                     self(self, st->items[i]);
-            } else if (st->kind == stmt_kind_t::if_st) {
+            } else if (st->kind == stmt_kind_t::if_st || st->kind == stmt_kind_t::if_consteval_st) {
                 self(self, st->if_s.then_st);
                 self(self, st->if_s.else_st);
             } else if (st->kind == stmt_kind_t::while_st || st->kind == stmt_kind_t::do_while_st
@@ -3465,6 +4539,107 @@ expr_t* parser_t::parse_lambda_expr() {
     m_sema.restore_current_func(prev_fn, prev_fn_depth);
     m_sema.pop_scope();
     m_sema.pop_class();
+
+    // ISO C++ [expr.prim.lambda.closure]/7: a non-capturing non-generic lambda has an implicit
+    // conversion function to a pointer to function with the same parameter/return types.
+    if (caps.empty() && op_call->type != nullptr && op_call->type->is_func()
+        && op_call->type->fn.ret != nullptr && !op_call->type->fn.ret->contains_auto()
+        && !op_call->type->fn.ret->is_error()) {
+        span_t  lsp       = span_t{start_off, cur().offset};
+        type_t* final_ret = op_call->type->fn.ret;
+        u16     fp_flags  = is_noexcept ? tyf_noexcept : tyf_none;
+        type_t* inv_fty   = m_sema.types().func_of(final_ret, ptypes, is_variadic, false, fp_flags);
+        type_t* fp_ty     = m_sema.types().ptr_of(inv_fty);
+
+        // Static thunk `static Ret __invoke(Params...)` that forwards to `crec{}.operator()(Params...)`.
+        sym_id_t inv_name  = m_sema.interner().intern("__invoke");
+        decl_t*  inv_fn    = m_sema.make_decl(decl_kind_t::func_decl, inv_name, lsp, inv_fty);
+        inv_fn->parent_rec = crec;
+        inv_fn->parent_ns  = m_sema.current_ns();
+        inv_fn->access     = access_t::pub;
+        inv_fn->storage    = sc_inline | sc_static;
+        inv_fn->cxx_flags  = df_is_method | df_static_member | df_in_class_defined
+                           | (is_constexpr ? df_constexpr : df_none);
+
+        std::vector<decl_t*> ipdecls;
+        std::vector<expr_t*> call_args;
+        ipdecls.reserve(params.size());
+        call_args.reserve(params.size());
+        for (std::size_t pi = 0u; pi < params.size(); ++pi) {
+            decl_t* pd = m_sema.make_decl(decl_kind_t::param_decl, params[pi].name, params[pi].span, ptypes[pi]);
+            ipdecls.push_back(pd);
+            expr_t* pref = m_sema.make_decl_ref_direct(pd, lsp);
+            if (ptypes[pi]->is_rvalue_ref())
+                pref->flags = static_cast<u16>((pref->flags & ~ef_lvalue) | ef_xvalue);
+            call_args.push_back(pref);
+        }
+        if (!ipdecls.empty()) {
+            inv_fn->fn.params      = m_sema.tu().sema_arena.alloc_array<decl_t*>(ipdecls.size());
+            inv_fn->fn.param_count = static_cast<u32>(ipdecls.size());
+            std::memcpy(inv_fn->fn.params, ipdecls.data(), ipdecls.size() * sizeof(decl_t*));
+        }
+        decl_t* tmp_d = m_sema.make_decl(decl_kind_t::var_decl, m_sema.interner().intern("__lam_tmp"), lsp, crec->self_type);
+        stmt_t* decl_s = m_sema.make_stmt(stmt_kind_t::decl_st, lsp);
+        decl_s->count  = 1u;
+        decl_s->decls  = m_sema.tu().ast_arena.alloc_array<decl_t*>(1u);
+        decl_s->decls[0] = tmp_d;
+
+        expr_t* mc_res          = m_sema.make_expr(expr_kind_t::member_call, lsp,
+                                                   final_ret->is_reference() ? final_ret->pointee : final_ret);
+        mc_res->mcall.base      = m_sema.make_decl_ref_direct(tmp_d, lsp);
+        mc_res->mcall.method    = op_call;
+        mc_res->mcall.arg_count = static_cast<u32>(call_args.size());
+        if (!call_args.empty()) {
+            mc_res->mcall.args = m_sema.tu().ast_arena.alloc_array<expr_t*>(call_args.size());
+            std::memcpy(mc_res->mcall.args, call_args.data(), call_args.size() * sizeof(expr_t*));
+        }
+        stmt_t* call_s = final_ret->is_void() ? m_sema.make_stmt(stmt_kind_t::expr_st, lsp)
+                                              : m_sema.make_stmt(stmt_kind_t::return_st, lsp);
+        call_s->expr   = mc_res;
+
+        stmt_t* inv_body   = m_sema.make_stmt(stmt_kind_t::compound_st, lsp);
+        inv_body->count    = 2u;
+        inv_body->items    = m_sema.tu().ast_arena.alloc_array<stmt_t*>(2u);
+        inv_body->items[0] = decl_s;
+        inv_body->items[1] = call_s;
+        inv_fn->fn.body    = inv_body;
+
+        // Conversion operator `operator Ret(*)(Params...)() const noexcept { return &__invoke; }`.
+        type_t*  conv_fty  = m_sema.types().func_of(fp_ty, {}, false, false,
+                                                    static_cast<u16>(tyf_const_method | tyf_noexcept));
+        sym_id_t conv_name = m_sema.interner().intern("operator_conv");
+        decl_t*  conv_op   = m_sema.make_decl(decl_kind_t::func_decl, conv_name, lsp, conv_fty);
+        conv_op->parent_rec = crec;
+        conv_op->parent_ns  = m_sema.current_ns();
+        conv_op->access     = access_t::pub;
+        conv_op->storage    = sc_inline;
+        conv_op->op_kind    = cxx_op_t::conv;
+        conv_op->cxx_flags  = df_is_method | df_operator | df_conv_op | df_in_class_defined
+                            | (is_constexpr ? df_constexpr : df_none);
+
+        expr_t* inv_ref   = m_sema.make_decl_ref_direct(inv_fn, lsp);
+        expr_t* inv_addr  = m_sema.make_expr(expr_kind_t::unary, lsp, fp_ty);
+        inv_addr->op      = static_cast<u16>(unary_op_t::addr_of);
+        inv_addr->unary.operand = inv_ref;
+        stmt_t* ret_fp    = m_sema.make_stmt(stmt_kind_t::return_st, lsp);
+        ret_fp->expr      = inv_addr;
+        stmt_t* conv_body = m_sema.make_stmt(stmt_kind_t::compound_st, lsp);
+        conv_body->count  = 1u;
+        conv_body->items  = m_sema.tu().ast_arena.alloc_array<stmt_t*>(1u);
+        conv_body->items[0] = ret_fp;
+        conv_op->fn.body  = conv_body;
+
+        u32      old_mc = crec->method_count;
+        decl_t** all_m  = m_sema.tu().sema_arena.alloc_array<decl_t*>(old_mc + 2u);
+        if (old_mc > 0u && crec->methods != nullptr)
+            std::memcpy(all_m, crec->methods, old_mc * sizeof(decl_t*));
+        all_m[old_mc]      = inv_fn;
+        all_m[old_mc + 1u] = conv_op;
+        crec->methods      = all_m;
+        crec->method_count = old_mc + 2u;
+        m_sema.types().build_method_index(crec);
+        m_sema.types().rebuild_bloom_filters(crec);
+    }
 
     auto* ld          = m_sema.tu().ast_arena.make<lambda_data_t>();
     ld->closure_rec   = crec;

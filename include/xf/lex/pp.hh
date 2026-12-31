@@ -225,7 +225,9 @@ private:
                       const active_file_t&     ctx,
                       std::vector<token_t>&    out);
 
-    void handle_pragma_tokens(std::span<const token_t> toks, const active_file_t& ctx);
+    void handle_pragma_tokens(std::span<const token_t> toks,
+                              const active_file_t&     ctx,
+                              std::vector<token_t>*    out = nullptr);
 
     static sym_id_t detect_include_guard(std::span<const token_t> toks) noexcept;
 

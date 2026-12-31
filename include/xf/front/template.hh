@@ -24,6 +24,7 @@ enum class tmpl_arg_kind_t : u8 {
     value_arg,
     template_arg,
     pack_arg,
+    default_arg,
 };
 
 enum class tmpl_kind_t : u8 {
@@ -58,12 +59,14 @@ struct template_arg_t {
     template_decl_t*      tmpl        = nullptr; // template_arg target
     const template_arg_t* pack_items  = nullptr; // pack_arg elements (in sema_arena)
     u32                   pack_count  = 0;
+    decl_t*               ref_decl    = nullptr; // function/object pointer NTTP target
 };
 
 struct template_inst_info_t {
-    template_decl_t* primary   = nullptr;
-    template_arg_t*  args      = nullptr;
-    u32              arg_count = 0;
+    template_decl_t* primary               = nullptr;
+    template_arg_t*  args                  = nullptr;
+    u32              arg_count             = 0;
+    bool             is_ool_nested_nontmpl = false;
     // For function template specializations, map parameter index (0..N-1) -> template param idx (-1 if non-dependent).
     i32*             param_tidx = nullptr;
     u32              param_cnt  = 0;
@@ -95,6 +98,8 @@ struct template_spec_t {
     u32               param_count     = 0;
     u32               spec_args_start = 0;
     u32               spec_args_end   = 0;
+    u32               qual_tok_start  = 0;
+    u32               qual_tok_end    = 0;
     u32               requires_start  = 0;
     u32               requires_end    = 0;
     u32               decl_tok_start  = 0;
@@ -219,7 +224,8 @@ bool constraint_subsumes(const constraint_dnf_t& a, const constraint_dnf_t& b) n
 
 // Normalize a constraint token slice (expanding named concepts recursively) into DNF.
 constraint_dnf_t normalize_constraint(std::span<const token_t> toks,
-                                      sema_t&                  sema,
-                                      u32                      depth = 0u);
+                                      const sema_t&            sema,
+                                      u32                      depth     = 0u,
+                                      ns_decl_t*               lookup_ns = nullptr);
 
 } // namespace xf

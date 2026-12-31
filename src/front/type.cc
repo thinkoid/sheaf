@@ -112,6 +112,29 @@ bool has_empty_at_offset(const std::vector<std::pair<const record_decl_t*, u64>>
 
 void record_empty_subobjects(const record_decl_t*                              cls,
                              u64                                               base_off,
+                             std::vector<std::pair<const record_decl_t*, u64>>& placed);
+
+void record_empty_subobjects_ty(const type_t*                                     ty,
+                                u64                                               base_off,
+                                std::vector<std::pair<const record_decl_t*, u64>>& placed) {
+    if (ty == nullptr)
+        return;
+    if (ty->is_record() && ty->record != nullptr) {
+        record_empty_subobjects(ty->record, base_off, placed);
+    } else if (ty->is_array() && ty->arr.elem != nullptr && ty->arr.count > 0u) {
+        // Check/record element subobjects (cap huge arrays if elem has no empty subobjects).
+        u64 elem_sz = std::max<u64>(1u, ty->arr.elem->size);
+        std::size_t before = placed.size();
+        record_empty_subobjects_ty(ty->arr.elem, base_off, placed);
+        if (placed.size() > before) {
+            for (u64 i = 1u; i < ty->arr.count && i < 64u; ++i)
+                record_empty_subobjects_ty(ty->arr.elem, base_off + i * elem_sz, placed);
+        }
+    }
+}
+
+void record_empty_subobjects(const record_decl_t*                              cls,
+                             u64                                               base_off,
                              std::vector<std::pair<const record_decl_t*, u64>>& placed) {
     if (cls == nullptr)
         return;
@@ -125,9 +148,51 @@ void record_empty_subobjects(const record_decl_t*                              c
     }
     for (u32 i = 0; i < cls->field_count; ++i) {
         const field_t& f = cls->fields[i];
-        if (f.type != nullptr && f.type->is_record() && f.type->record != nullptr)
-            record_empty_subobjects(f.type->record, base_off + f.byte_offset, placed);
+        if (f.type != nullptr)
+            record_empty_subobjects_ty(f.type, base_off + f.byte_offset, placed);
     }
+}
+
+bool has_empty_conflict(const std::vector<std::pair<const record_decl_t*, u64>>& placed,
+                        const record_decl_t*                                     cls,
+                        u64                                                      base_off) noexcept;
+
+bool has_empty_conflict_ty(const std::vector<std::pair<const record_decl_t*, u64>>& placed,
+                           const type_t*                                            ty,
+                           u64                                                      base_off) noexcept {
+    if (placed.empty() || ty == nullptr)
+        return false;
+    if (ty->is_record() && ty->record != nullptr)
+        return has_empty_conflict(placed, ty->record, base_off);
+    if (ty->is_array() && ty->arr.elem != nullptr && ty->arr.count > 0u) {
+        u64 elem_sz = std::max<u64>(1u, ty->arr.elem->size);
+        for (u64 i = 0u; i < ty->arr.count && i < 64u; ++i) {
+            if (has_empty_conflict_ty(placed, ty->arr.elem, base_off + i * elem_sz))
+                return true;
+        }
+    }
+    return false;
+}
+
+bool has_empty_conflict(const std::vector<std::pair<const record_decl_t*, u64>>& placed,
+                        const record_decl_t*                                     cls,
+                        u64                                                      base_off) noexcept {
+    if (placed.empty() || cls == nullptr)
+        return false;
+    if (cls->is_empty && has_empty_at_offset(placed, cls, base_off))
+        return true;
+    for (u32 i = 0; i < cls->base_count; ++i) {
+        if (!cls->bases[i].is_virtual && cls->bases[i].base != nullptr
+            && has_empty_conflict(placed, cls->bases[i].base, base_off + cls->bases[i].offset)) {
+            return true;
+        }
+    }
+    for (u32 i = 0; i < cls->field_count; ++i) {
+        const field_t& f = cls->fields[i];
+        if (f.type != nullptr && has_empty_conflict_ty(placed, f.type, base_off + f.byte_offset))
+            return true;
+    }
+    return false;
 }
 
 void collect_all_bases_for_vmi(const record_decl_t*                     rec,
@@ -297,7 +362,9 @@ type_system_t::type_system_t(arena_t& sema_arena, bool char_is_signed)
     m_ldouble  = make_builtin(type_kind_t::ldouble_ty, 16u, 16u);
     m_float128 = make_builtin(type_kind_t::float128_ty, 16u, 16u);
     m_nullptr  = make_builtin(type_kind_t::nullptr_ty, 8u, 8u);
-    m_auto     = make_builtin(type_kind_t::auto_ty, 0u, 1u);
+    m_auto                  = make_builtin(type_kind_t::auto_ty, 0u, 1u);
+    m_decltype_auto         = make_builtin(type_kind_t::auto_ty, 0u, 1u);
+    m_decltype_auto->flags |= tyf_decltype_auto;
 
 #if defined(__aarch64__)
     m_va_list = make_builtin(type_kind_t::va_list_ty, 32u, 8u);
@@ -458,6 +525,30 @@ type_t* type_system_t::array_of(type_t* elem, u64 count, bool has_size, bool is_
     if (elem == nullptr)
         elem = m_error;
 
+    if (!is_vla) {
+        u64 key_cnt = has_size ? count : ~u64{0};
+        u64 h       = hash_u64(reinterpret_cast<u64>(elem)) ^ hash_u64(key_cnt ^ (has_size ? 0x9e3779b97f4a7c15ull : 0x517cc1b727220a95ull));
+        if (!m_array_table.empty()) {
+            std::size_t mask = m_array_table.size() - 1u;
+            std::size_t idx  = static_cast<std::size_t>(h) & mask;
+            for (;;) {
+                type_t* cand = m_array_table[idx];
+                if (cand == nullptr)
+                    break;
+                bool cand_has_size = (cand->flags & tyf_incomplete_array) == 0;
+                if (cand->arr.elem == elem && cand_has_size == has_size && (!has_size || cand->arr.count == count)) {
+                    if (has_size && elem->is_complete() && !cand->is_complete()) {
+                        cand->align = elem->align;
+                        cand->size  = elem->size * count;
+                        cand->flags = tyf_complete;
+                    }
+                    return cand;
+                }
+                idx = (idx + 1u) & mask;
+            }
+        }
+    }
+
     auto* a       = m_arena.make<type_t>();
     a->kind       = type_kind_t::array_ty;
     a->quals      = qual_none;
@@ -479,6 +570,35 @@ type_t* type_system_t::array_of(type_t* elem, u64 count, bool has_size, bool is_
     } else {
         a->flags = tyf_incomplete_array;
         a->size  = 0u;
+    }
+
+    if (!is_vla) {
+        if (m_array_table.empty() || (m_array_count + 1u) * 2u > m_array_table.size()) {
+            std::size_t          ncap = m_array_table.empty() ? 128u : m_array_table.size() * 2u;
+            std::vector<type_t*> ntab(ncap, nullptr);
+            std::size_t          nmask = ncap - 1u;
+            for (type_t* old : m_array_table) {
+                if (old == nullptr)
+                    continue;
+                bool oh  = (old->flags & tyf_incomplete_array) == 0;
+                u64  okc = oh ? old->arr.count : ~u64{0};
+                u64  kh  = hash_u64(reinterpret_cast<u64>(old->arr.elem)) ^ hash_u64(okc ^ (oh ? 0x9e3779b97f4a7c15ull : 0x517cc1b727220a95ull));
+                std::size_t ni = static_cast<std::size_t>(kh) & nmask;
+                while (ntab[ni] != nullptr)
+                    ni = (ni + 1u) & nmask;
+                ntab[ni] = old;
+            }
+            m_array_table = std::move(ntab);
+        }
+        u64         key_cnt = has_size ? count : ~u64{0};
+        u64         h       = hash_u64(reinterpret_cast<u64>(elem)) ^ hash_u64(key_cnt ^ (has_size ? 0x9e3779b97f4a7c15ull : 0x517cc1b727220a95ull));
+        std::size_t mask    = m_array_table.size() - 1u;
+        std::size_t idx     = static_cast<std::size_t>(h) & mask;
+        while (m_array_table[idx] != nullptr)
+            idx = (idx + 1u) & mask;
+        m_array_table[idx] = a;
+        ++m_array_count;
+        ++m_persist_epoch;
     }
 
     return a;
@@ -662,12 +782,21 @@ void type_system_t::layout_record(record_decl_t*           rec,
     u32 rec_align = std::max<u32>(1u, min_align);
     u64 offset    = 0u;
 
+    auto eff_align = [&](u32 raw_aln) noexcept -> u32 {
+        if (rec->is_packed)
+            return 1u;
+        u32 a = std::max<u32>(1u, raw_aln);
+        if (rec->pack_align > 0u)
+            a = std::min<u32>(a, rec->pack_align);
+        return a;
+    };
+
     if (rec->is_union) {
         u64 max_size = 0u;
 
         for (u32 i = 0; i < rec->field_count; ++i) {
             field_t& f     = rec->fields[i];
-            u32      f_aln = rec->is_packed ? 1u : std::max<u32>(1u, f.type->align);
+            u32      f_aln = eff_align(f.type->align);
             u64      f_sz  = f.is_bitfield ? ((static_cast<u64>(f.bit_width) + 7u) / 8u) : f.type->size;
 
             f.byte_offset = 0u;
@@ -693,7 +822,7 @@ void type_system_t::layout_record(record_decl_t*           rec,
 
     for (u32 i = 0; i < rec->field_count; ++i) {
         field_t& f     = rec->fields[i];
-        u32      f_aln = rec->is_packed ? 1u : std::max<u32>(1u, f.type->align);
+        u32      f_aln = eff_align(f.type->align);
 
         if (f.is_bitfield) {
             u64 unit_bytes = std::max<u64>(1u, f.type->size);
@@ -778,6 +907,11 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
         || (!rec->has_user_copy_ctor && !rec->has_user_move_ctor
             && !rec->has_user_copy_assign && !rec->has_user_move_assign);
 
+    bool has_eligible_copy_or_move_ctor =
+        (rec->copy_ctor != nullptr && !rec->copy_ctor->is_deleted())
+        || (rec->move_ctor != nullptr && !rec->move_ctor->is_deleted())
+        || (!rec->has_user_copy_ctor && !rec->has_user_move_ctor);
+
     bool poly       = rec->is_polymorphic;
     bool has_vbases = false;
     bool triv_copy  = has_eligible_copy_or_move
@@ -788,17 +922,32 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
                    && !is_nontrivial_special(rec->dtor);
     bool triv_dtor  = !is_nontrivial_special(rec->dtor)
                    && (rec->dtor == nullptr || !rec->dtor->is_deleted());
+    bool triv_abi   = has_eligible_copy_or_move_ctor
+                   && !is_nontrivial_special(rec->copy_ctor)
+                   && !is_nontrivial_special(rec->move_ctor)
+                   && triv_dtor;
     bool is_triv    = triv_copy && !rec->has_user_ctor;
     bool is_std_lay = true;
     bool is_agg     = !rec->has_user_ctor;
+    // Itanium C++ ABI §1.1: POD for the purpose of layout (C++03 POD).
+    bool pod_lay    = !poly && !has_vbases && rec->base_count == 0u
+                   && !rec->has_user_ctor && !rec->has_user_dtor
+                   && !rec->has_user_copy_ctor && !rec->has_user_move_ctor
+                   && !rec->has_user_copy_assign && !rec->has_user_move_assign;
 
     for (u32 i = 0; i < rec->method_count; ++i) {
         if (rec->methods[i]->is_virtual())
             poly = true;
         if (rec->methods[i]->is_ctor() && (rec->methods[i]->cxx_flags & df_implicit) == 0) {
             is_agg = false;
-            if (!rec->methods[i]->is_defaulted())
+            if (!rec->methods[i]->is_defaulted()) {
                 is_triv = false;
+                pod_lay = false;
+            }
+        }
+        if (rec->methods[i]->is_dtor() && (rec->methods[i]->cxx_flags & df_implicit) == 0
+            && !rec->methods[i]->is_defaulted()) {
+            pod_lay = false;
         }
     }
 
@@ -817,6 +966,8 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
             triv_copy = false;
         if (!b->is_trivially_destructible)
             triv_dtor = false;
+        if (!b->is_trivial_for_calls())
+            triv_abi = false;
         if (!b->is_trivial)
             is_triv = false;
         if (!b->is_standard_layout)
@@ -827,9 +978,11 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
 
     if (poly || has_vbases) {
         triv_copy  = false;
+        triv_abi   = false;
         is_triv    = false;
         is_std_lay = false;
         is_agg     = false;
+        pod_lay    = false;
     }
     if (non_empty_base_count > 1u || (non_empty_base_count > 0u && rec->field_count > 0u))
         is_std_lay = false;
@@ -837,19 +990,25 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     access_t first_field_acc = access_t::pub;
     bool     has_field_acc   = false;
     for (u32 i = 0; i < rec->field_count; ++i) {
-        if (rec->fields[i].access != access_t::pub)
-            is_agg = false;
+        if (rec->fields[i].access != access_t::pub) {
+            is_agg  = false;
+            pod_lay = false;
+        }
         if (!has_field_acc) {
             first_field_acc = rec->fields[i].access;
             has_field_acc   = true;
         } else if (rec->fields[i].access != first_field_acc) {
             is_std_lay = false;
         }
-        if (rec->fields[i].default_init != nullptr)
+        if (rec->fields[i].has_default_init || rec->fields[i].default_init != nullptr) {
             is_triv = false;
+            pod_lay = false;
+        }
         type_t* ft = rec->fields[i].type;
-        if (ft != nullptr && ft->is_reference())
+        if (ft != nullptr && ft->is_reference()) {
             is_std_lay = false;
+            pod_lay    = false;
+        }
         while (ft != nullptr && ft->is_array())
             ft = ft->arr.elem;
         if (ft != nullptr && ft->is_record() && ft->record != nullptr) {
@@ -857,10 +1016,14 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
                 triv_copy = false;
             if (!ft->record->is_trivially_destructible)
                 triv_dtor = false;
+            if (!ft->record->is_trivial_for_calls())
+                triv_abi = false;
             if (!ft->record->is_trivial)
                 is_triv = false;
             if (!ft->record->is_standard_layout)
                 is_std_lay = false;
+            if (!ft->record->is_pod_for_layout)
+                pod_lay = false;
         }
     }
 
@@ -868,9 +1031,11 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     rec->has_virtual_bases         = has_vbases;
     rec->is_trivially_copyable     = triv_copy;
     rec->is_trivially_destructible = triv_dtor;
+    rec->is_trivial_abi            = triv_abi;
     rec->is_trivial                = is_triv;
     rec->is_standard_layout        = is_std_lay;
     rec->is_aggregate              = is_agg;
+    rec->is_pod_for_layout         = pod_lay;
 
     // Collect all unique virtual bases in DFS left-to-right order (only when virtual bases exist).
     std::vector<const record_decl_t*> vbase_list;
@@ -897,15 +1062,30 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
         }
     }
 
-    // Unions have no bases and follow C union layout (with C++ empty size = 1).
+    // Unions have no bases; compute dsize respecting [[no_unique_address]] tail padding (Itanium ABI §2.4).
     if (rec->is_union) {
         layout_record(rec, fields, min_align);
         rec->is_empty = (rec->field_count == 0u);
         if (rec->size == 0u) {
             rec->size   = 1u;
             rec->nvsize = 1u;
-            sync_record_quals(rec);
         }
+        if (pod_lay) {
+            rec->dsize = rec->size;
+        } else {
+            u64 max_dsize = 0u;
+            for (u32 i = 0; i < rec->field_count; ++i) {
+                const field_t& f    = rec->fields[i];
+                u64            f_sz = f.is_bitfield ? ((static_cast<u64>(f.bit_width) + 7u) / 8u) : f.type->size;
+                u64            f_ds = (f.is_no_unique_address && f.type != nullptr && f.type->is_record()
+                                       && f.type->record != nullptr)
+                                          ? f.type->record->dsize
+                                          : f_sz;
+                max_dsize           = std::max(max_dsize, f_ds);
+            }
+            rec->dsize = max_dsize;
+        }
+        sync_record_quals(rec);
         rebuild_bloom_filters(rec);
         return;
     }
@@ -941,42 +1121,58 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     u64                                               dsize     = 0u;
     std::vector<std::pair<const record_decl_t*, u64>> empty_placed;
 
+    auto eff_align = [&](u32 raw_aln) noexcept -> u32 {
+        if (rec->is_packed)
+            return 1u;
+        u32 a = std::max<u32>(1u, raw_aln);
+        if (rec->pack_align > 0u)
+            a = std::min<u32>(a, rec->pack_align);
+        return a;
+    };
+
     if (primary != nullptr) {
         if (!prim_is_vb) {
             rec->bases[prim_bi].offset = 0u;
-            rec_align                  = std::max(rec_align, primary->nvalign);
+            rec_align                  = std::max(rec_align, eff_align(primary->nvalign));
             dsize                      = primary->dsize;
             record_empty_subobjects(primary, 0u, empty_placed);
         } else {
-            rec_align = std::max<u32>(rec_align, 8u);
+            rec_align = std::max<u32>(rec_align, eff_align(8u));
             dsize     = 8u;
         }
     } else if (poly) {
         // Own vptr at offset 0.
-        rec_align = std::max<u32>(rec_align, 8u);
+        rec_align = std::max<u32>(rec_align, eff_align(8u));
         dsize     = 8u;
     }
 
     // Non-virtual, non-primary direct bases.
+    u64 max_empty_end = 0u;
     for (u32 i = 0; i < rec->base_count; ++i) {
         base_spec_t& bs = rec->bases[i];
         if (bs.is_virtual || bs.is_primary || bs.base == nullptr)
             continue;
 
         record_decl_t* b     = bs.base;
-        u32            b_aln = rec->is_packed ? 1u : std::max<u32>(1u, b->nvalign);
+        u32            b_aln = eff_align(b->nvalign);
         rec_align            = std::max(rec_align, b_aln);
 
         if (b->is_empty) {
             u64 off = 0u;
-            while (has_empty_at_offset(empty_placed, b, off))
-                off = align_up(off + 1u, b_aln);
+            if (has_empty_conflict(empty_placed, b, 0u)) {
+                off = align_up(dsize, b_aln);
+                while (has_empty_conflict(empty_placed, b, off))
+                    off = align_up(off + 1u, b_aln);
+                max_empty_end = std::max(max_empty_end, off + std::max<u64>(1u, b->nvsize));
+            }
             bs.offset = off;
             record_empty_subobjects(b, off, empty_placed);
             if (off >= dsize && dsize == 0u && off > 0u)
                 dsize = off + 1u;
         } else {
-            u64 off   = align_up(dsize, b_aln);
+            u64 off = align_up(dsize, b_aln);
+            while (has_empty_conflict(empty_placed, b, off))
+                off += b_aln;
             bs.offset = off;
             record_empty_subobjects(b, off, empty_placed);
             dsize     = off + b->dsize;
@@ -985,12 +1181,11 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
 
     // Non-static data members (packed starting at dsize, allowing tail-padding reuse!).
     u64  bit_cursor          = dsize * 8u;
-    u64  max_empty_end       = 0u;
     bool has_non_empty_field = false;
 
     for (u32 i = 0; i < rec->field_count; ++i) {
         field_t& f     = rec->fields[i];
-        u32      f_aln = rec->is_packed ? 1u : std::max<u32>(1u, f.type->align);
+        u32      f_aln = eff_align(f.type->align);
 
         if (f.is_bitfield) {
             u64 unit_bytes = std::max<u64>(1u, f.type->size);
@@ -1024,9 +1219,9 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
             // offset 0 first; on same-type empty-subobject collision, try from dsize upward.
             record_decl_t* fr  = f.type->record;
             u64            off = 0u;
-            if (has_empty_at_offset(empty_placed, fr, 0u)) {
+            if (has_empty_conflict(empty_placed, fr, 0u)) {
                 off = align_up((bit_cursor + 7u) / 8u, f_aln);
-                while (has_empty_at_offset(empty_placed, fr, off))
+                while (has_empty_conflict(empty_placed, fr, off))
                     off = align_up(off + 1u, f_aln);
                 max_empty_end = std::max(max_empty_end, off + std::max<u64>(1u, fr->size));
             }
@@ -1037,10 +1232,21 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
         } else {
             has_non_empty_field = true;
             u64 off             = align_up((bit_cursor + 7u) / 8u, f_aln);
+            if (!empty_placed.empty() && f.type != nullptr) {
+                while (has_empty_conflict_ty(empty_placed, f.type, off))
+                    off += f_aln;
+            }
             f.byte_offset       = off;
             f.bit_offset        = 0u;
             rec_align           = std::max(rec_align, f_aln);
-            bit_cursor          = (off + f.type->size) * 8u;
+            record_empty_subobjects_ty(f.type, off, empty_placed);
+            u64 end_size        = off + f.type->size;
+            max_empty_end       = std::max(max_empty_end, end_size);
+            u64 end_dsize       = (f.is_no_unique_address && f.type != nullptr && f.type->is_record()
+                                   && f.type->record != nullptr)
+                                      ? (off + f.type->record->dsize)
+                                      : end_size;
+            bit_cursor          = end_dsize * 8u;
         }
     }
 
@@ -1071,7 +1277,7 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
         for (u32 vi = 0; vi < vbase_list.size(); ++vi) {
             record_decl_t* vb    = const_cast<record_decl_t*>(vbase_list[vi]);
             bool           is_pr = (prim_is_vb && vb == primary);
-            u32            b_aln = rec->is_packed ? 1u : std::max<u32>(1u, vb->nvalign);
+            u32            b_aln = eff_align(vb->nvalign);
             rec_align            = std::max(rec_align, b_aln);
 
             u64 off = 0u;
@@ -1119,6 +1325,10 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     rec->align       = rec_align;
     u64 tot_end      = std::max(dsize, max_empty_end);
     rec->size        = tot_end == 0u ? std::max<u64>(1u, rec_align) : align_up(tot_end, rec_align);
+    if (pod_lay) {
+        rec->dsize  = rec->size;
+        rec->nvsize = rec->size;
+    }
     rec->is_complete = true;
     sync_record_quals(rec);
 
@@ -1667,7 +1877,7 @@ field_lookup_t type_system_t::lookup_field(record_decl_t* rec, sym_id_t name) {
         if (f.is_anon_record && f.type != nullptr && f.type->is_record()) {
             field_lookup_t sub = lookup_field(f.type->record, name);
             if (sub.found())
-                return field_lookup_t{sub.field, sub.owner, f.byte_offset + sub.byte_offset, 0, nullptr, f.access, false};
+                return field_lookup_t{sub.field, rec, f.byte_offset + sub.byte_offset, 0, nullptr, f.access, false};
         }
     }
 
@@ -1710,10 +1920,14 @@ field_lookup_t type_system_t::lookup_field(record_decl_t* rec, sym_id_t name) {
             }
         }
 
-        if (bs.access == access_t::priv)
+        if (bs.access == access_t::priv) {
+            if (cand.access != access_t::priv)
+                cand.owner = rec; // private inheritance restricts access from outside `rec`, not inside `rec`
             cand.access = access_t::priv;
-        else if (bs.access == access_t::prot && cand.access == access_t::pub)
+        } else if (bs.access == access_t::prot && cand.access == access_t::pub) {
+            cand.owner  = rec;
             cand.access = access_t::prot;
+        }
 
         if (!best.found()) {
             best = cand;

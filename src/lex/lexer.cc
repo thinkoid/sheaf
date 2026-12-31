@@ -469,6 +469,26 @@ struct raw_lex_state_t {
                     ++p;
 
                 std::size_t len = static_cast<std::size_t>(p - start);
+                if (opts.cpp_mode && len >= 2u && len <= 6u) {
+                    std::string_view sv(start, len);
+                    tok_kind_t       alt = tok_kind_t::eof;
+                    if (sv == "and")         alt = tok_kind_t::amp_amp;
+                    else if (sv == "or")     alt = tok_kind_t::pipe_pipe;
+                    else if (sv == "not")    alt = tok_kind_t::bang;
+                    else if (sv == "bitand") alt = tok_kind_t::amp;
+                    else if (sv == "bitor")  alt = tok_kind_t::pipe;
+                    else if (sv == "xor")    alt = tok_kind_t::caret;
+                    else if (sv == "compl")  alt = tok_kind_t::tilde;
+                    else if (sv == "and_eq") alt = tok_kind_t::amp_eq;
+                    else if (sv == "or_eq")  alt = tok_kind_t::pipe_eq;
+                    else if (sv == "xor_eq") alt = tok_kind_t::caret_eq;
+                    else if (sv == "not_eq") alt = tok_kind_t::bang_eq;
+                    if (alt != tok_kind_t::eof) {
+                        emit(alt, flags, rel, len);
+                        flags = tf_none;
+                        continue;
+                    }
+                }
                 sym_id_t    sym = icache.lookup_or_intern(start, len, end, interner);
                 emit(tok_kind_t::ident, flags, rel, len, sym);
                 flags = tf_none;

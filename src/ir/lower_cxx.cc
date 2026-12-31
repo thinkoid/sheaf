@@ -941,6 +941,7 @@ void lowerer_t::emit_global_ctors() {
             emit_temp_cleanups();
         } else if (d->type->is_record() && d->type->record != nullptr && d->type->record->default_ctor != nullptr) {
             lower_construct_at(gaddr, d->type->record->default_ctor, {});
+            emit_temp_cleanups();
         }
 
         if (d->type->is_record() && d->type->record != nullptr
@@ -1208,6 +1209,7 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
             lower_construct_at(m_this_val, ci.init_expr->ctor.ctor,
                                std::span<expr_t* const>(ci.init_expr->ctor.args, ci.init_expr->ctor.arg_count),
                                kind == ctor_kind_t::base, m_vtt_val);
+            emit_temp_cleanups();
             if (ctor->fn.body != nullptr)
                 lower_stmt(ctor->fn.body);
             finish_fn_blocks();
@@ -1239,9 +1241,11 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         }
     }
 
-    // Defaulted copy/move ctor on a union (e.g. `std::__variant_detail::__union`) copies the raw object bytes!
+    // Defaulted copy/move ctor on a union (e.g. `std::__variant_detail::__union` / `std::expected::__union_t`)
+    // copies dsize bytes (never clobbering tail padding reused via [[no_unique_address]]).
     if ((is_default_copy || is_default_move) && rec->is_union && copy_src_ptr != invalid_id) {
-        emit_memcpy(m_this_val, copy_src_ptr, emit_const_int(val_ty_t::i64, std::max<u64>(1u, rec->size)), rec->align);
+        u64 copy_sz = rec->dsize > 0u ? rec->dsize : std::max<u64>(1u, rec->size);
+        emit_memcpy(m_this_val, copy_src_ptr, emit_const_int(val_ty_t::i64, copy_sz), rec->align);
         finish_fn_blocks();
         return;
     }
@@ -1281,6 +1285,7 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
             } else if (vb->default_ctor != nullptr) {
                 lower_construct_at(bptr, vb->default_ctor, {}, true);
             }
+            emit_temp_cleanups();
             push_obj_cleanup(bptr, vb, true);
         }
     }
@@ -1335,11 +1340,13 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 add_op(ci, sb);
                 emit_call_or_invoke(std::move(ci));
             } else if (!b->is_empty && b->size > 0u) {
-                emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, b->size), b->align);
+                u64 copy_sz = (!b->is_union && b->dsize > 0u) ? b->dsize : b->size;
+                emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, copy_sz), b->align);
             }
         } else if (b->default_ctor != nullptr) {
             lower_construct_at(bptr, b->default_ctor, {}, true, sub_vtt);
         }
+        emit_temp_cleanups();
         push_obj_cleanup(bptr, b, true);
     }
 
@@ -1440,13 +1447,18 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 add_op(cc, sf);
                 emit_call_or_invoke(std::move(cc));
             } else if (!(f.type->is_record() && f.type->record != nullptr && f.type->record->is_empty)) {
-                emit_memcpy(fptr, sf, emit_const_int(val_ty_t::i64, std::max<u64>(1u, f.type->size)), f.type->align);
+                u64 copy_sz = (f.is_no_unique_address && f.type->is_record() && f.type->record != nullptr
+                               && f.type->record->dsize > 0u)
+                                  ? f.type->record->dsize
+                                  : std::max<u64>(1u, f.type->size);
+                emit_memcpy(fptr, sf, emit_const_int(val_ty_t::i64, copy_sz), f.type->align);
             }
         } else if (f.default_init != nullptr) {
             lower_field_init(fptr, f, f.default_init);
         } else if (!rec->is_union && f.type->is_record() && f.type->record != nullptr
                    && f.type->record->default_ctor != nullptr && !f.type->record->is_trivial) {
             lower_construct_at(fptr, f.type->record->default_ctor, {});
+            emit_temp_cleanups();
         }
 
         if (f.type->is_record() && f.type->record != nullptr)
@@ -2399,7 +2411,8 @@ u32 lowerer_t::lower_new_expr(const expr_t* e) {
     u32  cnt_raw     = lower_expr(nd->array_len);
     u32  cnt         = emit_cast(cnt_raw, nd->array_len->type, m_tu.types.ulong_ty());
     bool need_cookie = ty->is_record() && ty->record != nullptr && !ty->record->is_trivially_destructible;
-    u32  bytes       = emit_binop(op_t::mul, val_ty_t::i64, cnt, emit_const_int(val_ty_t::i64, es));
+    u32  elem_bytes  = emit_binop(op_t::mul, val_ty_t::i64, cnt, emit_const_int(val_ty_t::i64, es));
+    u32  bytes       = elem_bytes;
     if (need_cookie)
         bytes = emit_binop(op_t::add, val_ty_t::i64, bytes, emit_const_int(val_ty_t::i64, 8u));
 
@@ -2415,6 +2428,17 @@ u32 lowerer_t::lower_new_expr(const expr_t* e) {
     if (need_cookie) {
         emit_store(cnt, raw_p, 8u);
         elem_base = emit_gep_bytes(raw_p, emit_const_int(val_ty_t::i64, 8u));
+    }
+
+    if (nd->init_expr != nullptr) {
+        // ISO C++ [expr.new]/18: value-initialization (`new T[n]()` / `new T[n]{}`) zero-initializes!
+        emit_memset(elem_base, emit_const_int(val_ty_t::i8, 0u), elem_bytes, std::max<u32>(1u, ty->align));
+        if (nd->init_expr->kind == expr_kind_t::init_list && nd->init_expr->aux > 0u) {
+            for (u32 k = 0u; k < nd->init_expr->aux; ++k) {
+                u32 ep = (k == 0u) ? elem_base : emit_gep_bytes(elem_base, emit_const_int(val_ty_t::i64, k * es));
+                lower_local_init(ep, ty, nd->init_expr->init_list.items[k]);
+            }
+        }
     }
 
     if (nd->ctor != nullptr) {
@@ -2575,10 +2599,15 @@ u32 lowerer_t::lower_throw_expr(const expr_t* e) {
     fe.obj_ptr     = buf;
     fe.scope_depth = m_scope_depth;
     fe.eh_only     = true;
+    const std::size_t fe_idx = m_cleanups.size();
     m_cleanups.push_back(fe);
 
     lower_local_init(buf, exn_ty, op);
-    m_cleanups.pop_back();
+    emit_temp_cleanups();
+    if (fe_idx < m_cleanups.size() && m_cleanups[fe_idx].kind == cleanup_item_t::kind_t::free_exn
+        && m_cleanups[fe_idx].obj_ptr == buf) {
+        m_cleanups.erase(m_cleanups.begin() + static_cast<std::ptrdiff_t>(fe_idx));
+    }
 
     u32    zti_gid = ensure_rtti(exn_ty);
     inst_t ga;
@@ -2749,30 +2778,63 @@ void lowerer_t::lower_try_stmt(const stmt_t* s) {
 }
 
 void lowerer_t::lower_local_static_cxx(decl_t* d) {
-    std::string var_name = mangle_decl(d, m_interner);
-    global_t    g;
-    g.name      = var_name;
-    g.linkage   = linkage_t::internal;
-    g.is_const  = false;
-    g.byte_size = std::max<u64>(1u, d->type->size);
-    g.align     = d->align_override > 0 ? d->align_override : std::max<u32>(1u, d->type->align);
-    u32 gid     = m_mod.add_global(std::move(g));
-    m_global_map[d] = gid;
+    // ISO C++ [basic.link]/8 & Itanium C++ ABI §5.2.2: function-local statics (and their
+    // initialization guards) inside inline / template-instantiation functions share vague
+    // (`linkonce_odr`) linkage across translation units.
+    bool is_vague = (cur_fn().linkage == linkage_t::linkonce_odr
+                     || cur_fn().linkage == linkage_t::weak_odr);
+    linkage_t var_link = is_vague ? linkage_t::linkonce_odr : linkage_t::internal;
+
+    u32  gid         = invalid_id;
+    bool first_visit = false;
+    if (auto it = m_global_map.find(d); it != m_global_map.end()) {
+        gid = it->second;
+    } else {
+        std::string var_name = mangle_decl(d, m_interner);
+        global_t    g;
+        g.name      = var_name;
+        g.linkage   = var_link;
+        g.is_const  = false;
+        g.byte_size = std::max<u64>(1u, d->type->size);
+        g.align     = d->align_override > 0 ? d->align_override : std::max<u32>(1u, d->type->align);
+        gid         = m_mod.add_global(std::move(g));
+        m_global_map[d] = gid;
+        first_visit = true;
+    }
 
     bool needs_dtor = d->type->is_record() && d->type->record != nullptr && !d->type->record->is_trivially_destructible;
-    if (d->init != nullptr && is_const_init_expr(d->type, d->init) && !needs_dtor) {
-        fill_global_init(gid, d->type, d->init);
-        return;
+    if (!needs_dtor) {
+        if (d->init != nullptr && is_const_init_expr(d->type, d->init)) {
+            if (first_visit)
+                fill_global_init(gid, d->type, d->init);
+            return;
+        }
+        if (d->init == nullptr
+            && (!d->type->is_record() || d->type->record == nullptr || d->type->record->is_trivial
+                || d->type->record->default_ctor == nullptr)) {
+            return;
+        }
     }
 
     // Thread-safe guarded local static via __cxa_guard_acquire / release / abort!
     std::string guard_name = mangle_guard(d, m_interner);
-    global_t    gg;
-    gg.name      = guard_name;
-    gg.linkage   = linkage_t::internal;
-    gg.byte_size = 8u;
-    gg.align     = 8u;
-    u32 ggid     = m_mod.add_global(std::move(gg));
+    u32         ggid       = invalid_id;
+    if (!first_visit) {
+        for (const global_t& eg : m_mod.globals) {
+            if (eg.name == guard_name) {
+                ggid = eg.id;
+                break;
+            }
+        }
+    }
+    if (ggid == invalid_id) {
+        global_t gg;
+        gg.name      = guard_name;
+        gg.linkage   = var_link;
+        gg.byte_size = 8u;
+        gg.align     = 8u;
+        ggid         = m_mod.add_global(std::move(gg));
+    }
 
     inst_t gga;
     gga.op        = op_t::global_addr;
@@ -2826,6 +2888,7 @@ void lowerer_t::lower_local_static_cxx(decl_t* d) {
         emit_temp_cleanups();
     } else if (d->type->is_record() && d->type->record->default_ctor != nullptr) {
         lower_construct_at(vaddr, d->type->record->default_ctor, {});
+        emit_temp_cleanups();
     }
 
     m_cleanups.pop_back(); // initialization succeeded -> disarm guard_abort!
@@ -2926,6 +2989,7 @@ void lowerer_t::lower_local_tls_cxx(decl_t* d) {
         emit_temp_cleanups();
     } else if (d->type->is_record() && d->type->record->default_ctor != nullptr) {
         lower_construct_at(vaddr, d->type->record->default_ctor, {});
+        emit_temp_cleanups();
     }
 
     if (needs_dtor && d->type->record->dtor != nullptr) {
@@ -3056,7 +3120,9 @@ u32 lowerer_t::lower_cxx_expr(const expr_t* e) {
             return addr;
         }
         if (e->cast.target != nullptr && e->cast.target->is_reference()) {
-            u32 addr = lower_ref_init_addr(e->cast.operand, e->cast.target);
+            u32 addr = (k == cxx_cast_kind_t::reinterpret_c || k == cxx_cast_kind_t::const_c)
+                           ? lower_lval(e->cast.operand).addr
+                           : lower_ref_init_addr(e->cast.operand, e->cast.target);
             if (e->type != nullptr && !e->type->is_record() && !e->type->is_array() && !e->type->is_void())
                 return load_lval(lval_t{addr, e->type, nullptr, false});
             return addr;

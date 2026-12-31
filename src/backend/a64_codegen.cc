@@ -2300,6 +2300,7 @@ private:
 
         case op_t::fcmp_oeq:
         case op_t::fcmp_one:
+        case op_t::fcmp_une:
         case op_t::fcmp_olt:
         case op_t::fcmp_ole:
         case op_t::fcmp_ogt:
@@ -2319,6 +2320,7 @@ private:
                 a64_cond_t cc = cc_eq;
                 switch (ins.op) {
                 case op_t::fcmp_oeq: cc = cc_eq; break;
+                case op_t::fcmp_une: cc = cc_ne; break; // Z==0: LT, GT, or unordered (NaN)
                 case op_t::fcmp_olt: cc = cc_mi; break;
                 case op_t::fcmp_ole: cc = cc_ls; break;
                 case op_t::fcmp_ogt: cc = cc_gt; break;

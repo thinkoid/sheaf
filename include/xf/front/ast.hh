@@ -427,6 +427,8 @@ enum decl_flag_t : u32 {
     df_odr_cached       = 1u << 27,
     df_constrained      = 1u << 28,
     df_transient_tparam = 1u << 29,
+    df_has_def_p1       = 1u << 30,
+    df_explicit_inst    = 1u << 31,
 };
 
 enum class cxx_op_t : u8 {
@@ -480,6 +482,7 @@ enum class cxx_op_t : u8 {
 struct ctor_init_t {
     bool           is_base       = false;
     bool           is_delegating = false;
+    bool           is_inherited  = false;
     record_decl_t* base_cls      = nullptr;
     field_t*       field         = nullptr;
     expr_t**       args          = nullptr;

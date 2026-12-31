@@ -74,6 +74,7 @@ enum class tok_kind_t : u8 {
     hash,
     hash_hash,
     other,
+    pragma,
 
     count,
 };

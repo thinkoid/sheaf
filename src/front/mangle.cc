@@ -138,11 +138,20 @@ public:
             encode_type(arg.type);
             break;
         case tmpl_arg_kind_t::value_arg:
+            if (arg.ref_decl != nullptr) {
+                m_out.push_back('X');
+                m_out.push_back('L');
+                std::string sym = mangle_decl(arg.ref_decl, m_in);
+                m_out.append(sym);
+                m_out.push_back('E');
+                m_out.push_back('E');
+                break;
+            }
             m_out.push_back('L');
             encode_type(arg.type);
             if (arg.type != nullptr && arg.type->is_bool()) {
                 m_out.push_back(arg.ival != 0 ? '1' : '0');
-            } else if (arg.ival < 0) {
+            } else if (arg.ival < 0 && (arg.type == nullptr || arg.type->is_signed())) {
                 m_out.push_back('n');
                 append_u64(m_out, static_cast<u64>(-(arg.ival + 1)) + 1u);
             } else {
@@ -155,8 +164,12 @@ public:
                 append_source_name(m_out, m_in.view(arg.tmpl->name));
             break;
         case tmpl_arg_kind_t::pack_arg:
+            m_out.push_back('J');
             for (u32 i = 0; i < arg.pack_count; ++i)
                 encode_template_arg(arg.pack_items[i]);
+            m_out.push_back('E');
+            break;
+        case tmpl_arg_kind_t::default_arg:
             break;
         }
     }
@@ -202,6 +215,10 @@ public:
                 append_u64(k, reinterpret_cast<u64>(a.type));
                 k.push_back(':');
                 append_i64(k, a.ival);
+                if (a.ref_decl != nullptr) {
+                    k.push_back('@');
+                    append_u64(k, reinterpret_cast<u64>(a.ref_decl));
+                }
             } else if (a.kind == tmpl_arg_kind_t::template_arg) {
                 k.push_back('M');
                 append_u64(k, reinterpret_cast<u64>(a.tmpl));
@@ -214,73 +231,138 @@ public:
         return k;
     }
 
-    u32 hash_scoped_parent(const decl_t* fn) const {
-        u32  h     = 2166136261u;
+    u64 hash_scoped_parent(const decl_t* fn, u32 depth = 0u) const {
+        u64  h     = 14695981039346656037ull;
         auto mix_b = [&](u8 b) {
             h ^= b;
-            h *= 16777619u;
+            h *= 1099511628211ull;
+        };
+        auto mix_u64 = [&](u64 v) {
+            for (u32 b = 0u; b < 8u; ++b)
+                mix_b(static_cast<u8>((v >> (b * 8u)) & 0xffu));
         };
         auto mix_sv = [&](std::string_view sv) {
             for (unsigned char c : sv)
                 mix_b(c);
             mix_b(0xffu);
         };
-        auto mix_ty = [&](auto&& self, const type_t* t, u32 depth) -> void {
-            if (t == nullptr || depth > 4u) {
+        auto mix_ns = [&](auto&& self, const ns_decl_t* ns, u32 d) -> void {
+            if (ns == nullptr || d > 12u)
+                return;
+            self(self, ns->parent, d + 1u);
+            if (ns->name != sym_invalid)
+                mix_sv(m_in.view(ns->name));
+            else
+                mix_b(0xfdu);
+        };
+        auto mix_ty = [&](auto&& self_ty, auto&& self_rec, auto&& self_targs, const type_t* t, u32 d) -> void {
+            if (t == nullptr || d > 12u) {
                 mix_b(0xfeu);
                 return;
             }
             mix_b(static_cast<u8>(t->kind));
             mix_b(t->quals);
             if (t->is_reference() || t->is_pointer()) {
-                self(self, t->pointee, depth + 1u);
+                self_ty(self_ty, self_rec, self_targs, t->pointee, d + 1u);
+            } else if (t->is_array()) {
+                mix_u64(t->arr.count);
+                self_ty(self_ty, self_rec, self_targs, t->arr.elem, d + 1u);
+            } else if (t->is_func()) {
+                mix_u64(t->fn.param_count);
+                self_ty(self_ty, self_rec, self_targs, t->fn.ret, d + 1u);
+                for (u32 i = 0u; i < t->fn.param_count; ++i)
+                    self_ty(self_ty, self_rec, self_targs, t->fn.params[i], d + 1u);
             } else if (t->is_record() && t->record != nullptr) {
-                if (t->record->name != sym_invalid)
-                    mix_sv(m_in.view(t->record->name));
+                self_rec(self_rec, self_ty, self_targs, t->record, d + 1u);
+            } else if (t->is_enum() && t->enm != nullptr) {
+                if (t->enm->name != sym_invalid)
+                    mix_sv(m_in.view(t->enm->name));
                 else
-                    mix_b(static_cast<u8>(t->record->anon_id & 0xffu));
-            } else if (t->is_enum() && t->enm != nullptr && t->enm->name != sym_invalid) {
-                mix_sv(m_in.view(t->enm->name));
+                    mix_b(0xfcu);
             }
         };
+        auto mix_targs = [&](auto&& self_targs, auto&& self_ty, auto&& self_rec,
+                             const template_arg_t* args, u32 count, u32 d) -> void {
+            if (args == nullptr || d > 12u)
+                return;
+            mix_u64(count);
+            for (u32 i = 0u; i < count; ++i) {
+                const auto& a = args[i];
+                mix_b(static_cast<u8>(a.kind));
+                if (a.kind == tmpl_arg_kind_t::type_arg) {
+                    self_ty(self_ty, self_rec, self_targs, a.type, d + 1u);
+                } else if (a.kind == tmpl_arg_kind_t::value_arg) {
+                    mix_u64(static_cast<u64>(a.ival));
+                    if (a.ref_decl != nullptr && a.ref_decl->name != sym_invalid)
+                        mix_sv(m_in.view(a.ref_decl->name));
+                } else if (a.kind == tmpl_arg_kind_t::pack_arg) {
+                    self_targs(self_targs, self_ty, self_rec, a.pack_items, a.pack_count, d + 1u);
+                }
+            }
+        };
+        auto mix_rec = [&](auto&& self_rec, auto&& self_ty, auto&& self_targs,
+                           const record_decl_t* rec, u32 d) -> void {
+            if (rec == nullptr || d > 12u) {
+                mix_b(0xfbu);
+                return;
+            }
+            if (rec->parent_rec != nullptr)
+                self_rec(self_rec, self_ty, self_targs, rec->parent_rec, d + 1u);
+            else if (rec->parent_ns != nullptr)
+                mix_ns(mix_ns, rec->parent_ns, d + 1u);
+            if (rec->name != sym_invalid) {
+                mix_sv(m_in.view(rec->name));
+                if (rec->parent_func != nullptr && depth + d < 12u)
+                    mix_u64(hash_scoped_parent(rec->parent_func, depth + d + 1u));
+            } else {
+                mix_b(rec->is_lambda ? 0xfau : 0xf9u);
+                mix_u64(rec->anon_id);
+                if (rec->parent_func != nullptr && depth + d < 12u)
+                    mix_u64(hash_scoped_parent(rec->parent_func, depth + d + 1u));
+            }
+            if (rec->tmpl_info != nullptr)
+                self_targs(self_targs, self_ty, self_rec, rec->tmpl_info->args, rec->tmpl_info->arg_count, d + 1u);
+        };
+
+        if (fn == nullptr || depth > 12u)
+            return h;
+        if (fn->parent_rec != nullptr)
+            mix_rec(mix_rec, mix_ty, mix_targs, fn->parent_rec, 0u);
+        else if (fn->parent_ns != nullptr)
+            mix_ns(mix_ns, fn->parent_ns, 0u);
         if (fn->name != sym_invalid)
             mix_sv(m_in.view(fn->name));
         mix_b(static_cast<u8>(fn->op_kind));
         if (fn->type != nullptr && fn->type->is_func()) {
-            mix_b(static_cast<u8>(fn->type->fn.param_count));
+            mix_u64(fn->type->fn.param_count);
             for (u32 i = 0u; i < fn->type->fn.param_count; ++i)
-                mix_ty(mix_ty, fn->type->fn.params[i], 0u);
+                mix_ty(mix_ty, mix_rec, mix_targs, fn->type->fn.params[i], 0u);
         }
-        if (fn->tmpl_info != nullptr) {
-            mix_b(static_cast<u8>(fn->tmpl_info->arg_count));
-            for (u32 i = 0u; i < fn->tmpl_info->arg_count; ++i) {
-                const auto& a = fn->tmpl_info->args[i];
-                mix_b(static_cast<u8>(a.kind));
-                if (a.kind == tmpl_arg_kind_t::type_arg) {
-                    mix_ty(mix_ty, a.type, 0u);
-                } else if (a.kind == tmpl_arg_kind_t::value_arg) {
-                    u64 v = static_cast<u64>(a.ival);
-                    for (u32 b = 0u; b < 8u; ++b)
-                        mix_b(static_cast<u8>((v >> (b * 8u)) & 0xffu));
-                }
-            }
-        }
+        if (fn->tmpl_info != nullptr)
+            mix_targs(mix_targs, mix_ty, mix_rec, fn->tmpl_info->args, fn->tmpl_info->arg_count, 0u);
         return h;
     }
 
-    static void append_hex32(std::string& dst, u32 v) {
+    static void append_hex64(std::string& dst, u64 v) {
         static constexpr char k_hex[] = "0123456789abcdef";
-        for (int shift = 28; shift >= 0; shift -= 4)
+        for (int shift = 60; shift >= 0; shift -= 4)
             dst.push_back(k_hex[(v >> shift) & 0xfu]);
     }
 
     std::string record_leaf_name(const record_decl_t* rec) const {
-        if (rec->name != sym_invalid)
+        if (rec->name != sym_invalid) {
+            if (rec->parent_func != nullptr) {
+                std::string s(m_in.view(rec->name));
+                s += "_L";
+                append_hex64(s, hash_scoped_parent(rec->parent_func));
+                return s;
+            }
             return std::string(m_in.view(rec->name));
+        }
         if (rec->is_lambda) {
             if (rec->parent_func != nullptr) {
                 std::string s = "UlvE";
-                append_hex32(s, hash_scoped_parent(rec->parent_func));
+                append_hex64(s, hash_scoped_parent(rec->parent_func));
                 s.push_back('_');
                 append_u64(s, rec->anon_id);
                 s.push_back('_');
@@ -290,7 +372,7 @@ public:
         }
         if (rec->parent_func != nullptr) {
             std::string s = "_anon_";
-            append_hex32(s, hash_scoped_parent(rec->parent_func));
+            append_hex64(s, hash_scoped_parent(rec->parent_func));
             s.push_back('_');
             append_u64(s, rec->anon_id);
             return s;
@@ -308,10 +390,10 @@ public:
         scope_item_t si;
         si.name = record_leaf_name(rec);
         // Out-of-line nested non-template class inside a class template (e.g. `basic_ostream<C,T>::sentry`)
-        // carries `tmpl_info` only to drive on-demand completion, NOT its own template argument list!
-        bool is_ool_nested_nontmpl = (rec->tmpl_info != nullptr && rec->tmpl_info->primary != nullptr
-                                      && rec->parent_rec != nullptr && rec->parent_rec->tmpl_info != nullptr
-                                      && rec->tmpl_info->primary->parent_rec == rec->parent_rec);
+        // carries `tmpl_info` only to drive on-demand completion, NOT its own template argument list.
+        // Real member class templates (e.g. `move_only_function<R(Args...)>::func_model<F>`) MUST keep
+        // their template argument list!
+        bool is_ool_nested_nontmpl = (rec->tmpl_info != nullptr && rec->tmpl_info->is_ool_nested_nontmpl);
         si.tmpl_info               = is_ool_nested_nontmpl ? nullptr : rec->tmpl_info;
         out.push_back(std::move(si));
     }
@@ -329,10 +411,14 @@ public:
             std::string full_unq_key = "N:" + std::string(key_leaf) + leaf_ti_key;
             if (record_leaf_sub && emit_sub(full_unq_key))
                 return;
-            m_out.append(leaf_encoded.data(), leaf_encoded.size());
-            if (leaf_ti != nullptr) {
-                add_sub("N:" + std::string(key_leaf));
+            if (leaf_ti != nullptr && emit_sub("N:" + std::string(key_leaf))) {
                 encode_template_args_inplace(leaf_ti);
+            } else {
+                m_out.append(leaf_encoded.data(), leaf_encoded.size());
+                if (leaf_ti != nullptr) {
+                    add_sub("N:" + std::string(key_leaf));
+                    encode_template_args_inplace(leaf_ti);
+                }
             }
             if (record_leaf_sub)
                 add_sub(full_unq_key);
@@ -344,11 +430,15 @@ public:
             std::string full_std_key = "N:std::" + std::string(key_leaf) + leaf_ti_key;
             if (record_leaf_sub && emit_sub(full_std_key))
                 return;
-            m_out += "St";
-            m_out.append(leaf_encoded.data(), leaf_encoded.size());
-            if (leaf_ti != nullptr) {
-                add_sub("N:std::" + std::string(key_leaf));
+            if (leaf_ti != nullptr && emit_sub("N:std::" + std::string(key_leaf))) {
                 encode_template_args_inplace(leaf_ti);
+            } else {
+                m_out += "St";
+                m_out.append(leaf_encoded.data(), leaf_encoded.size());
+                if (leaf_ti != nullptr) {
+                    add_sub("N:std::" + std::string(key_leaf));
+                    encode_template_args_inplace(leaf_ti);
+                }
             }
             if (record_leaf_sub)
                 add_sub(full_std_key);
@@ -390,6 +480,16 @@ public:
         else if ((method_quals & tyf_rref_method) != 0)
             m_out.push_back('O');
 
+        // Itanium C++ ABI §5.1.8: a nested template-name prefix (`N <prefix> <name>`) is itself
+        // a substitution candidate (e.g. `std::__1::allocator` -> `S6_`, emitting `NS6_I<args>EE`).
+        if (leaf_ti != nullptr && emit_sub(prefix_leaf_key)) {
+            encode_template_args_inplace(leaf_ti);
+            m_out.push_back('E');
+            if (record_leaf_sub)
+                add_sub(full_key);
+            return;
+        }
+
         // Emit prefixes with longest matching substitution prefix.
         std::size_t start_idx = 0u;
         for (std::size_t len = prefixes.size(); len > 0u; --len) {
@@ -420,8 +520,7 @@ public:
 
         m_out.append(leaf_encoded.data(), leaf_encoded.size());
         if (leaf_ti != nullptr) {
-            if (record_leaf_sub)
-                add_sub(prefix_leaf_key);
+            add_sub(prefix_leaf_key);
             encode_template_args_inplace(leaf_ti);
         }
         m_out.push_back('E');
@@ -488,6 +587,24 @@ public:
         if (ty == nullptr) {
             m_out.push_back('v');
             return;
+        }
+
+        if (m_fn_tparam_mask != 0u && m_fn_tparams != nullptr && ty->quals == qual_none) {
+            for (u32 k = 0u; k < m_fn_tparams->arg_count && k < 32u; ++k) {
+                if ((m_fn_tparam_mask & (1u << k)) != 0u
+                    && m_fn_tparams->args[k].kind == tmpl_arg_kind_t::type_arg
+                    && m_fn_tparams->args[k].type == ty) {
+                    std::string tk = "TP:" + std::to_string(k);
+                    if (emit_sub(tk))
+                        return;
+                    m_out.push_back('T');
+                    if (k > 0u)
+                        append_u64(m_out, k - 1u);
+                    m_out.push_back('_');
+                    add_sub(tk);
+                    return;
+                }
+            }
         }
 
         // CV-qualifiers (on non-reference types) are substitutable as a compound type.
@@ -700,7 +817,35 @@ public:
             // Function template specializations encode return type before bare parameter types!
             if (d->tmpl_info != nullptr && !d->is_ctor() && !d->is_dtor() && (d->cxx_flags & df_conv_op) == 0
                 && d->type != nullptr && d->type->is_func()) {
+                u32 mask = 0u;
+                if (const template_decl_t* pri = d->tmpl_info->primary;
+                    pri != nullptr && pri->tok_base != nullptr && pri->decl_tok_end > pri->decl_tok_start
+                    && pri->param_count > 0u && d->type->fn.ret != nullptr && d->type->fn.ret->is_record()
+                    && d->type->fn.ret->record != nullptr && d->type->fn.ret->record->tmpl_info != nullptr) {
+                    u32 name_pos = pri->decl_tok_end;
+                    for (u32 ti = pri->decl_tok_start; ti < pri->decl_tok_end; ++ti) {
+                        if (pri->tok_base[ti].kind == tok_kind_t::ident && pri->tok_base[ti].sym == pri->name) {
+                            name_pos = ti;
+                            break;
+                        }
+                    }
+                    for (u32 k = 0u; k < pri->param_count && k < d->tmpl_info->arg_count && k < 32u; ++k) {
+                        if (pri->params[k].kind != tmpl_param_kind_t::type_param || pri->params[k].name == sym_invalid)
+                            continue;
+                        for (u32 ti = pri->decl_tok_start; ti < name_pos; ++ti) {
+                            if (pri->tok_base[ti].kind == tok_kind_t::ident
+                                && pri->tok_base[ti].sym == pri->params[k].name) {
+                                mask |= (1u << k);
+                                break;
+                            }
+                        }
+                    }
+                }
+                m_fn_tparams     = d->tmpl_info;
+                m_fn_tparam_mask = mask;
                 encode_type(d->type->fn.ret);
+                m_fn_tparams     = nullptr;
+                m_fn_tparam_mask = 0u;
             }
             if (d->has_explicit_obj())
                 m_out.push_back('H');
@@ -709,10 +854,12 @@ public:
     }
 
 private:
-    const interner_t&        m_in;
-    std::string              m_out;
-    std::vector<std::string> m_subs;
-    bool                     m_record_subs = true;
+    const interner_t&           m_in;
+    std::string                 m_out;
+    std::vector<std::string>    m_subs;
+    bool                        m_record_subs    = true;
+    const template_inst_info_t* m_fn_tparams     = nullptr;
+    u32                         m_fn_tparam_mask = 0u;
 };
 
 bool is_unmangled_decl(const decl_t* d, const interner_t& in) noexcept {

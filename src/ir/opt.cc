@@ -322,6 +322,7 @@ bool is_pure_licm_op(op_t op) noexcept {
     case op_t::icmp_uge:
     case op_t::fcmp_oeq:
     case op_t::fcmp_one:
+    case op_t::fcmp_une:
     case op_t::fcmp_olt:
     case op_t::fcmp_ole:
     case op_t::fcmp_ogt:
@@ -364,6 +365,7 @@ bool is_commutative_op(op_t op) noexcept {
     case op_t::fmul:
     case op_t::fcmp_oeq:
     case op_t::fcmp_one:
+    case op_t::fcmp_une:
         return true;
     default:
         return false;

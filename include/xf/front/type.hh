@@ -86,6 +86,7 @@ enum type_flag_t : u16 {
     tyf_rref_method      = 1u << 8,
     tyf_noexcept         = 1u << 9,
     tyf_scoped_enum      = 1u << 10,
+    tyf_decltype_auto    = 1u << 11,
 };
 
 struct field_t {
@@ -98,6 +99,7 @@ struct field_t {
     bool     is_anon_record       = false;
     bool     is_mutable           = false;
     bool     is_no_unique_address = false;
+    bool     has_default_init     = false;
     access_t access         = access_t::pub;
     expr_t*  default_init   = nullptr;
     span_t   span{};
@@ -199,9 +201,11 @@ struct record_decl_t {
     bool is_lambda                 = false;
     bool is_trivially_copyable     = true;
     bool is_trivially_destructible = true;
+    bool is_trivial_abi            = true;
     bool is_trivial                = true;
     bool is_standard_layout        = true;
     bool is_aggregate              = true;
+    bool is_pod_for_layout         = true;
     bool has_user_ctor             = false;
     bool has_user_dtor             = false;
     bool has_user_copy_ctor        = false;
@@ -210,6 +214,7 @@ struct record_decl_t {
     bool has_user_move_assign      = false;
     bool vmi_non_diamond_repeat    = false;
     bool vmi_diamond_shaped        = false;
+    u16  pack_align                = 0u; // active #pragma pack(N), 0 = natural alignment
 
     u32 align   = 1u;
     u64 size    = 0;
@@ -245,6 +250,7 @@ struct record_decl_t {
     decl_t*          move_assign  = nullptr;
     vtable_layout_t*      vtable    = nullptr;
     type_t*               self_type = nullptr;
+    decl_t*               self_decl = nullptr;
     template_inst_info_t* tmpl_info = nullptr;
     template_decl_t**     member_templates      = nullptr;
     u32                   member_template_count = 0;
@@ -263,7 +269,7 @@ struct record_decl_t {
     u32  method_hash_mask = 0;
 
     bool is_trivial_for_calls() const noexcept {
-        return is_trivially_copyable && is_trivially_destructible;
+        return is_trivial_abi && is_trivially_destructible;
     }
 };
 
@@ -331,6 +337,20 @@ struct type_t {
     bool is_bool() const noexcept { return kind == type_kind_t::bool_ty; }
     bool is_nullptr() const noexcept { return kind == type_kind_t::nullptr_ty; }
     bool is_auto() const noexcept { return kind == type_kind_t::auto_ty; }
+    bool is_decltype_auto() const noexcept { return kind == type_kind_t::auto_ty && (flags & tyf_decltype_auto) != 0; }
+    bool contains_auto() const noexcept {
+        const type_t* t = this;
+        while (t != nullptr) {
+            t = t->unq;
+            if (t->is_auto())
+                return true;
+            if (t->is_reference() || t->is_pointer())
+                t = t->pointee;
+            else
+                return false;
+        }
+        return false;
+    }
     bool is_pointer() const noexcept { return kind == type_kind_t::pointer_ty; }
     bool is_lvalue_ref() const noexcept { return kind == type_kind_t::lvalue_ref_ty; }
     bool is_rvalue_ref() const noexcept { return kind == type_kind_t::rvalue_ref_ty; }
@@ -392,6 +412,7 @@ public:
     type_t* float128_ty() const noexcept { return m_float128; }
     type_t* nullptr_ty() const noexcept { return m_nullptr; }
     type_t* auto_ty() const noexcept { return m_auto; }
+    type_t* decltype_auto_ty() const noexcept { return m_decltype_auto; }
     type_t* va_list_ty() const noexcept { return m_va_list; }
     type_t* size_ty() const noexcept { return m_ulong; }
     type_t* ptrdiff_ty() const noexcept { return m_long; }
@@ -443,6 +464,8 @@ private:
     u64      m_persist_epoch = 0u;
     std::vector<type_t*> m_func_table;
     std::size_t          m_func_count = 0u;
+    std::vector<type_t*> m_array_table;
+    std::size_t          m_array_count = 0u;
 
     type_t* m_error    = nullptr;
     type_t* m_void     = nullptr;
@@ -469,7 +492,8 @@ private:
     type_t* m_ldouble  = nullptr;
     type_t* m_float128 = nullptr;
     type_t* m_nullptr  = nullptr;
-    type_t* m_auto     = nullptr;
+    type_t* m_auto          = nullptr;
+    type_t* m_decltype_auto = nullptr;
     type_t* m_va_list  = nullptr;
 };
 

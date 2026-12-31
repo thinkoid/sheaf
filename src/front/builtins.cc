@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "xf/front/parser.hh"
 #include "xf/front/sema.hh"
 
 namespace xf {
@@ -175,14 +176,44 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema, bool allow_
                 return false;
             if (ts.same_type(fd->pointee, tu->pointee, true))
                 return true;
-            if (fd->pointee->is_array() && tu->pointee->is_array()
-                && ((fd->pointee->flags & tyf_incomplete_array) != 0)
-                       == ((tu->pointee->flags & tyf_incomplete_array) != 0)
-                && ((fd->pointee->flags & tyf_incomplete_array) != 0
-                    || fd->pointee->arr.count == tu->pointee->arr.count)
-                && (fd->pointee->arr.elem->quals & ~tu->pointee->arr.elem->quals) == 0u
-                && ts.same_type(fd->pointee->arr.elem, tu->pointee->arr.elem, true)) {
-                return true;
+            // ISO C++ [conv.qual]: multi-level qualification conversion across pointer/array levels
+            // (e.g. `int** -> const int* const*`, `T* (*)[] -> const T* const (*)[]` for `std::span`!).
+            {
+                const type_t* s_cur          = fd->pointee;
+                const type_t* d_cur          = tu->pointee;
+                bool          all_prev_const = true;
+                bool          qual_ok        = true;
+                while (s_cur != nullptr && d_cur != nullptr) {
+                    u8 sq = s_cur->quals;
+                    u8 dq = d_cur->quals;
+                    if ((sq & ~dq) != 0u) {
+                        qual_ok = false;
+                        break;
+                    }
+                    if (dq != sq && !all_prev_const) {
+                        qual_ok = false;
+                        break;
+                    }
+                    if (ts.same_type(s_cur, d_cur, true))
+                        break;
+                    if (s_cur->is_pointer() && d_cur->is_pointer()) {
+                        if ((dq & qual_const) == 0u)
+                            all_prev_const = false;
+                        s_cur = s_cur->pointee;
+                        d_cur = d_cur->pointee;
+                    } else if (s_cur->is_array() && d_cur->is_array()
+                               && ((d_cur->flags & tyf_incomplete_array) != 0
+                                   || ((s_cur->flags & tyf_incomplete_array) == 0
+                                       && s_cur->arr.count == d_cur->arr.count))) {
+                        s_cur = s_cur->arr.elem;
+                        d_cur = d_cur->arr.elem;
+                    } else {
+                        qual_ok = false;
+                        break;
+                    }
+                }
+                if (qual_ok && s_cur != nullptr && d_cur != nullptr && ts.same_type(s_cur, d_cur, true))
+                    return true;
             }
             if (tu->is_void_ptr() && !fd->pointee->is_func())
                 return true;
@@ -191,7 +222,8 @@ bool check_convertible_types(type_t* from, type_t* to, sema_t& sema, bool allow_
                 return bp.found && !bp.ambiguous && bp.accessible;
             }
         }
-        return false;
+        if (!(allow_user_conv && fnr->is_record()))
+            return false;
     }
     if (tu->is_member_ptr() && fd->is_nullptr())
         return true;
@@ -277,8 +309,20 @@ bool check_constructible_types(std::span<type_t* const> args,
     }
 
     record_decl_t* rec = target->record;
-    if (rec == nullptr || !rec->is_complete || rec->is_abstract)
+    if (rec == nullptr)
         return false;
+    if (!rec->is_complete)
+        sema.ensure_record_complete(rec);
+    if (!rec->is_complete || rec->is_abstract)
+        return false;
+
+    bool prev_unev = sema.in_unevaluated();
+    sema.set_in_unevaluated(true);
+    struct unev_guard_t {
+        sema_t& s;
+        bool    prev;
+        ~unev_guard_t() { s.set_in_unevaluated(prev); }
+    } ug{sema, prev_unev};
 
     std::vector<expr_t*> dummy_args;
     dummy_args.reserve(args.size() - 1u);
@@ -289,6 +333,20 @@ bool check_constructible_types(std::span<type_t* const> args,
     for (u32 i = 0; i < rec->method_count; ++i) {
         if (rec->methods[i]->is_ctor())
             ctors.push_back(rec->methods[i]);
+    }
+    if (sema.active_parser() != nullptr && rec->member_template_count > 0u) {
+        for (u32 mi = 0; mi < rec->member_template_count; ++mi) {
+            template_decl_t* mt = rec->member_templates[mi];
+            if (mt == nullptr || !mt->is_ctor)
+                continue;
+            std::vector<decl_t*> insts;
+            sema.active_parser()->resolve_func_template_call(
+                mt, {}, dummy_args, rec, rec->self_type, false, span_t{}, &insts, {}, true);
+            for (decl_t* m : insts) {
+                if (m != nullptr && !m->is_deleted() && m->access == access_t::pub)
+                    ctors.push_back(m);
+            }
+        }
     }
 
     overload_res_t r = sema.resolve_overload(ctors, dummy_args);
@@ -306,9 +364,9 @@ bool check_constructible_types(std::span<type_t* const> args,
             type_t* src_nr = args[1]->non_ref();
             if (src_nr->is_record() && src_nr->record != nullptr
                 && (src_nr->record == rec || sema.types().is_derived_from(src_nr->record, rec))) {
-                if (require_trivial && !rec->is_trivially_copyable)
+                if (require_trivial && !rec->is_trivial_abi)
                     return false;
-                if (require_nothrow && !rec->is_trivially_copyable)
+                if (require_nothrow && !rec->is_trivial_abi)
                     return false;
                 return true;
             }
@@ -322,7 +380,7 @@ bool check_constructible_types(std::span<type_t* const> args,
             return false;
         if (args.size() == 1u && !rec->is_trivial)
             return false;
-        if (args.size() == 2u && !rec->is_trivially_copyable)
+        if (args.size() == 2u && !rec->is_trivial_abi)
             return false;
     }
     if (require_nothrow) {
@@ -375,12 +433,37 @@ bool check_assignable_types(type_t* lhs, type_t* rhs,
     }
 
     record_decl_t* rec = lnr->record;
-    if (rec == nullptr || !rec->is_complete)
+    if (rec == nullptr)
         return false;
+    if (!rec->is_complete)
+        sema.ensure_record_complete(rec);
+    if (!rec->is_complete)
+        return false;
+
+    bool prev_unev = sema.in_unevaluated();
+    sema.set_in_unevaluated(true);
+    struct unev_guard_t {
+        sema_t& s;
+        bool    prev;
+        ~unev_guard_t() { s.set_in_unevaluated(prev); }
+    } ug{sema, prev_unev};
 
     sym_id_t             op_eq = sema.interner().intern("operator=");
     std::vector<decl_t*> ops;
     sema.types().lookup_methods(rec, op_eq, ops);
+
+    expr_t* da[1] = {make_dummy_expr(rhs, sema)};
+    if (sema.active_parser() != nullptr) {
+        if (template_decl_t* mt = sema.lookup_template_in_record(rec, op_eq)) {
+            std::vector<decl_t*> insts;
+            sema.active_parser()->resolve_func_template_call(
+                mt, {}, da, rec, lnr, lhs->is_lvalue_ref(), span_t{}, &insts, {}, true);
+            for (decl_t* m : insts) {
+                if (m != nullptr)
+                    ops.push_back(m);
+            }
+        }
+    }
 
     if (ops.empty()) {
         // Implicit copy/move assignment when not user-declared.
@@ -395,7 +478,6 @@ bool check_assignable_types(type_t* lhs, type_t* rhs,
         return false;
     }
 
-    expr_t*        da[1] = {make_dummy_expr(rhs, sema)};
     overload_res_t r     = sema.resolve_overload(ops, da, lnr, lhs->is_lvalue_ref());
     if (r.best == nullptr || r.best->is_deleted())
         return false;
@@ -680,6 +762,48 @@ u64 eval_builtin_trait(builtin_trait_kind_t     kind,
     type_t*        t0 = type_args[0];
     type_t*        u0 = t0->unq;
     type_system_t& ts = sema.types();
+
+    // Complete deferred record types for traits that inspect class layout/special members.
+    auto ensure_elem_complete = [&](type_t* ty) {
+        if (ty == nullptr)
+            return;
+        type_t* e = ty->non_ref()->unq;
+        while (e->is_array())
+            e = e->arr.elem->unq;
+        if (e->is_record() && e->record != nullptr && !e->record->is_complete)
+            sema.ensure_record_complete(e->record);
+    };
+    switch (kind) {
+    case builtin_trait_kind_t::is_trivial:
+    case builtin_trait_kind_t::is_trivially_copyable:
+    case builtin_trait_kind_t::is_trivially_relocatable:
+    case builtin_trait_kind_t::is_implicit_lifetime:
+    case builtin_trait_kind_t::is_standard_layout:
+    case builtin_trait_kind_t::is_pod:
+    case builtin_trait_kind_t::is_literal_type:
+    case builtin_trait_kind_t::is_empty:
+    case builtin_trait_kind_t::is_polymorphic:
+    case builtin_trait_kind_t::is_abstract:
+    case builtin_trait_kind_t::is_final:
+    case builtin_trait_kind_t::is_aggregate:
+    case builtin_trait_kind_t::has_virtual_destructor:
+    case builtin_trait_kind_t::has_unique_object_representations:
+    case builtin_trait_kind_t::is_destructible:
+    case builtin_trait_kind_t::is_trivially_destructible:
+    case builtin_trait_kind_t::has_trivial_destructor:
+    case builtin_trait_kind_t::is_nothrow_destructible:
+        ensure_elem_complete(t0);
+        break;
+    case builtin_trait_kind_t::is_base_of:
+    case builtin_trait_kind_t::is_virtual_base_of:
+    case builtin_trait_kind_t::is_pointer_interconvertible_base_of:
+        ensure_elem_complete(t0);
+        if (type_args.size() >= 2u)
+            ensure_elem_complete(type_args[1]);
+        break;
+    default:
+        break;
+    }
 
     switch (kind) {
     case builtin_trait_kind_t::is_void:

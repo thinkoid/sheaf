@@ -19,6 +19,7 @@ def run_cmd(cmd, cwd=None):
 
 
 STRESS_CXX_SRC = r"""
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
@@ -202,9 +203,15 @@ int main() {
     test_fp_cmp(2.5, 3.5);
     volatile double z = 0.0;
     double nan_v = z / z;
-    printf("nan: %d%d%d%d%d\n",
-           (nan_v == nan_v) ? 1 : 0, (nan_v < 1.0) ? 1 : 0,
-           (nan_v <= 1.0) ? 1 : 0, (nan_v > 1.0) ? 1 : 0, (nan_v >= 1.0) ? 1 : 0);
+    volatile float zf = 0.0f;
+    float nan_f = zf / zf;
+    printf("nan: %d%d%d%d%d%d%d%d %d%d %.2f\n",
+           (nan_v == nan_v) ? 1 : 0, (nan_v != nan_v) ? 1 : 0,
+           (nan_v != 1.0) ? 1 : 0, nan_v ? 1 : 0,
+           (nan_v < 1.0) ? 1 : 0, (nan_v <= 1.0) ? 1 : 0,
+           (nan_v > 1.0) ? 1 : 0, (nan_v >= 1.0) ? 1 : 0,
+           (nan_f != nan_f) ? 1 : 0, std::isnan(nan_v) ? 1 : 0,
+           std::sqrt(4.0));
 
     int eh_acc = run_eh_cases();
     printf("eh: %d trace=", eh_acc);
@@ -224,6 +231,7 @@ int main() {
 
 
 CROSS_TU_A = r"""
+#include <cmath>
 #include <cstdint>
 struct SmallPair { int64_t a; int64_t b; };
 struct Hfa3 { double x, y, z; };
@@ -247,6 +255,7 @@ int run_cross_a() {
 
 CROSS_TU_B = r"""
 #include <cstdio>
+#include <cmath>
 #include <cstdint>
 struct SmallPair { int64_t a; int64_t b; };
 struct Hfa3 { double x, y, z; };
@@ -286,9 +295,10 @@ def main():
         out_clang, _ = run_cmd([ref_clang])
 
         ref_llvm = os.path.join(td, "stress_llvm")
-        run_cmd([args.xf, "-std=c++23", "-O0", "--backend=llvm", src, "-o", ref_llvm])
+        run_cmd([args.xf, "-std=c++23", "-O2", "--backend=llvm", src, "-o", ref_llvm])
         out_llvm, _ = run_cmd([ref_llvm])
         assert out_llvm == out_clang, f"LLVM vs Clang mismatch:\n{out_llvm}\nvs\n{out_clang}"
+        assert "nan: 01110000 11 2.00" in out_llvm, f"unexpected NaN/cmath output: {out_llvm}"
 
         # 2. Verify Stage 2 native backend bit-for-bit against oracle at -O0, -O1, -O2!
         for opt in ["-O0", "-O1", "-O2"]:

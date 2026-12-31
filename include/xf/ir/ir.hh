@@ -200,6 +200,7 @@ enum class op_t : u8 {
     icmp_uge,
     fcmp_oeq,
     fcmp_one,
+    fcmp_une,
     fcmp_olt,
     fcmp_ole,
     fcmp_ogt,

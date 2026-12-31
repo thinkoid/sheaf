@@ -577,6 +577,7 @@ private:
 
                 case op_t::fcmp_oeq: os << "  " << dst << " = fcmp oeq " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;
                 case op_t::fcmp_one: os << "  " << dst << " = fcmp one " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;
+                case op_t::fcmp_une: os << "  " << dst << " = fcmp une " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;
                 case op_t::fcmp_olt: os << "  " << dst << " = fcmp olt " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;
                 case op_t::fcmp_ole: os << "  " << dst << " = fcmp ole " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;
                 case op_t::fcmp_ogt: os << "  " << dst << " = fcmp ogt " << op_ty(0) << " " << op_ref(0) << ", " << op_ref(1) << "\n"; break;

@@ -154,6 +154,13 @@ test(
 )
 
 test(
+    'cxx23_conformance_and_abi_diff',
+    python3,
+    args: [files('test_cxx23_conformance_diff.py'), '--xf', xf_exe.full_path()],
+    depends: [xf_exe],
+)
+
+test(
     'host_stdlib_and_xfi_overlay',
     python3,
     args: [files('test_stdlib_and_xfi.py'), '--xf', xf_exe.full_path(), '--xf-img', xf_img_exe.full_path()],

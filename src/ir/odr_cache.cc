@@ -522,7 +522,7 @@ func_t odr_to_func(const odr_func_t& f, u32 fid) {
 namespace {
 
 constexpr char k_odr_magic[8] = {'X', 'F', 'O', 'D', 'R', 'C', '0', '2'};
-constexpr u32  k_odr_version  = 2u;
+constexpr u32  k_odr_version  = 3u;
 
 struct odr_writer_t {
     std::vector<u8> buf;

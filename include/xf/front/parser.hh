@@ -16,6 +16,7 @@ public:
           m_syms(sema.parser_syms()),
           m_prev_active_parser(sema.active_parser()) {
         m_sema.set_active_parser(this);
+        consume_pragmas();
     }
 
     ~parser_t() noexcept {
@@ -49,10 +50,14 @@ public:
                                        type_t*                         obj_ty,
                                        bool                            obj_is_lval,
                                        span_t                          sp,
-                                       std::vector<decl_t*>*           out_extra_cands = nullptr);
+                                       std::vector<decl_t*>*           out_extra_cands = nullptr,
+                                       std::span<decl_t* const>        competing_nt    = {},
+                                       bool                            sig_only        = false);
+    decl_t* resolve_conv_op_template(record_decl_t* src_rec, type_t* dst_ty, span_t sp);
     type_t* deduce_class_template_ctad(template_decl_t*         tmpl,
                                        std::span<expr_t* const> args,
-                                       span_t                   sp);
+                                       span_t                   sp,
+                                       bool                     is_braced = false);
     bool    deduce_template_args_from_call(template_decl_t*                tmpl,
                                            std::span<const template_arg_t> explicit_args,
                                            std::span<expr_t* const>        call_args,
@@ -69,6 +74,8 @@ private:
         undo_log_t::tx_guard_t tx;
         std::size_t      saved_pos;
         u32              saved_gt;
+        u16              saved_pack;
+        std::size_t      saved_pack_depth;
         u64              saved_epoch;
         arena_t::mark_t  sema_mark;
         arena_t::mark_t  ast_mark;
@@ -79,6 +86,8 @@ private:
               tx(parser.m_sema.undo().begin()),
               saved_pos(parser.m_pos),
               saved_gt(parser.m_pending_gt),
+              saved_pack(parser.m_cur_pack),
+              saved_pack_depth(parser.m_pack_stack.size()),
               saved_epoch(parser.m_sema.persist_epoch()),
               sema_mark(parser.m_sema.tu().sema_arena.mark()),
               ast_mark(parser.m_sema.tu().ast_arena.mark()) {}
@@ -87,6 +96,9 @@ private:
                 tx.rollback();
                 p.m_pos        = saved_pos;
                 p.m_pending_gt = saved_gt;
+                p.m_cur_pack   = saved_pack;
+                if (p.m_pack_stack.size() > saved_pack_depth)
+                    p.m_pack_stack.resize(saved_pack_depth);
                 if (p.m_sema.persist_epoch() == saved_epoch) {
                     p.m_sema.tu().sema_arena.rewind(sema_mark);
                     p.m_sema.tu().ast_arena.rewind(ast_mark);
@@ -115,6 +127,7 @@ private:
         expr_t*  default_arg      = nullptr;
         bool     is_explicit_obj  = false; // C++23 deducing this (`this Self&& self`)
         span_t   span{};
+        u32      def_tok_start    = 0u;    // deferred default argument token offset inside incomplete class body
     };
 
     struct qual_scope_t {
@@ -122,6 +135,7 @@ private:
         ns_decl_t*     ns          = nullptr;
         record_decl_t* rec         = nullptr;
         enum_decl_t*   enm         = nullptr;
+        sym_id_t       last_sym    = sym_invalid;
         bool           found       = false;
     };
 
@@ -135,9 +149,10 @@ private:
         cxx_op_t                  op_kind     = cxx_op_t::none;
         bool                      is_dtor     = false;
         bool                      is_conv_op  = false;
-        bool                      is_override = false;
-        bool                      is_final    = false;
-        bool                      has_explicit_obj = false;
+        bool                      is_override             = false;
+        bool                      is_final                = false;
+        bool                      has_explicit_obj        = false;
+        bool                      explicit_noexcept_false = false;
     };
 
     static inline constexpr token_t s_eof_tok{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0};
@@ -146,7 +161,14 @@ private:
         return m_pos < m_toks.size() ? m_toks[m_pos] : s_eof_tok;
     }
     const token_t& peek(std::size_t ahead = 1u) const noexcept {
-        return m_pos + ahead < m_toks.size() ? m_toks[m_pos + ahead] : s_eof_tok;
+        std::size_t idx = m_pos;
+        while (ahead > 0u && idx < m_toks.size()) {
+            ++idx;
+            while (idx < m_toks.size() && m_toks[idx].kind == tok_kind_t::pragma)
+                ++idx;
+            --ahead;
+        }
+        return idx < m_toks.size() ? m_toks[idx] : s_eof_tok;
     }
     tok_kind_t     kind() const noexcept { return cur().kind; }
     bool           at_eof() const noexcept { return cur().kind == tok_kind_t::eof; }
@@ -157,10 +179,47 @@ private:
     }
     bool           cpp_mode() const noexcept { return m_sema.cpp_mode(); }
 
+    void apply_pragma_tok(const token_t& pt) noexcept {
+        if (pt.sym == sym_invalid)
+            return;
+        std::string_view sv = m_sema.interner().view(pt.sym);
+        if (sv == "__xf_pack_reset") {
+            m_cur_pack = 0u;
+        } else if (sv == "__xf_pack_push") {
+            m_pack_stack.push_back(m_cur_pack);
+        } else if (sv == "__xf_pack_pop") {
+            if (!m_pack_stack.empty()) {
+                m_cur_pack = m_pack_stack.back();
+                m_pack_stack.pop_back();
+            } else {
+                m_cur_pack = 0u;
+            }
+        } else if (sv.starts_with("__xf_pack_push_")) {
+            m_pack_stack.push_back(m_cur_pack);
+            u16 v = 0u;
+            for (char c : sv.substr(15u))
+                v = static_cast<u16>(v * 10u + static_cast<u16>(c - '0'));
+            m_cur_pack = v;
+        } else if (sv.starts_with("__xf_pack_set_")) {
+            u16 v = 0u;
+            for (char c : sv.substr(14u))
+                v = static_cast<u16>(v * 10u + static_cast<u16>(c - '0'));
+            m_cur_pack = v;
+        }
+    }
+    void consume_pragmas() noexcept {
+        while (m_pos < m_toks.size() && m_toks[m_pos].kind == tok_kind_t::pragma) {
+            apply_pragma_tok(m_toks[m_pos]);
+            ++m_pos;
+        }
+    }
+
     const token_t& advance() noexcept {
         const token_t& t = cur();
-        if (m_pos < m_toks.size() && t.kind != tok_kind_t::eof)
+        if (m_pos < m_toks.size() && t.kind != tok_kind_t::eof) {
             ++m_pos;
+            consume_pragmas();
+        }
         return t;
     }
     bool           match(tok_kind_t k) noexcept {
@@ -215,9 +274,13 @@ private:
     void    parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline = false);
     void    parse_using_decl(std::vector<decl_t*>& out,
                              std::vector<template_decl_t*>* out_member_tmpls = nullptr,
-                             std::vector<decl_t*>*          out_methods      = nullptr);
+                             std::vector<decl_t*>*          out_methods      = nullptr,
+                             access_t                       cur_acc          = access_t::pub);
     void    parse_extern_c(std::vector<decl_t*>& out);
     void    parse_structured_binding(const decl_spec_t& ds, std::vector<decl_t*>& out);
+    bool    decompose_tuple_binding(decl_t* bvar, type_t* val_ty, bool is_ref, u32 cxx_flags,
+                                    std::span<const std::pair<sym_id_t, span_t>> names,
+                                    std::vector<decl_t*>& out_bindings, span_t sp);
     void    parse_ctor_init_list(decl_t* ctor, record_decl_t* rec);
     void    parse_deferred_method_body(decl_t* method, record_decl_t* rec);
     void    parse_out_of_line_member_def(const decl_spec_t& ds, const declarator_res_t& d,
@@ -273,8 +336,11 @@ private:
         lazy_method_env_t* lazy_env = nullptr;
     };
     std::vector<pending_nested_method_t> m_pending_nested_methods;
-    bool                     m_stop_at_gt         = false; // stop relational parsing at `>` inside `<...>`
-    static constexpr u32     max_inst_depth       = 128u;
+    bool                     m_stop_at_gt            = false; // stop relational parsing at `>` inside `<...>`
+    bool                     m_defer_member_def_args = false;
+    u16                      m_cur_pack              = 0u;
+    std::vector<u16>         m_pack_stack;
+    static constexpr u32     max_inst_depth          = 128u;
 };
 
 } // namespace xf

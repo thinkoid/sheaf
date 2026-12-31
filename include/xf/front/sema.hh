@@ -299,10 +299,47 @@ public:
     template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
     void             collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
                                                     std::vector<template_decl_t*>& out) const;
+    void             collect_in_namespace(ns_decl_t* ns, sym_id_t name, std::vector<decl_t*>& out) const;
+    void             collect_unqualified_decls(sym_id_t name, std::vector<decl_t*>& out) const;
+    void             add_friend_tmpl_func(const record_decl_t* owner, sym_id_t name, ns_decl_t* ns) {
+        if (owner != nullptr && name != sym_invalid)
+            m_friend_tmpl_funcs[owner].push_back({name, ns});
+    }
+    void             add_using_field_access(const record_decl_t* cls, sym_id_t field_name, access_t acc) {
+        if (cls != nullptr && field_name != sym_invalid)
+            m_using_field_access[cls].push_back({field_name, acc});
+    }
+    bool             lookup_using_field_access(const record_decl_t* cls, sym_id_t field_name, access_t& out_acc) const noexcept {
+        if (cls == nullptr || field_name == sym_invalid)
+            return false;
+        if (auto it = m_using_field_access.find(cls); it != m_using_field_access.end()) {
+            for (const auto& [fn, acc] : it->second) {
+                if (fn == field_name) {
+                    out_acc = acc;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     decl_t*        lookup_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
     template_decl_t* lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept;
 
-    void           push_class(record_decl_t* rec) { m_class_stack.push_back(rec); }
+    void ensure_self_decl(record_decl_t* rec) {
+        if (rec != nullptr && rec->name != sym_invalid && rec->self_decl == nullptr) {
+            bump_persist_epoch();
+            decl_t* d      = make_decl(decl_kind_t::record_decl, rec->name, rec->span, rec->self_type);
+            d->record      = rec;
+            d->parent_ns   = rec->parent_ns;
+            d->parent_rec  = rec->parent_rec;
+            rec->self_decl = d;
+            mark_type_name(rec->name);
+        }
+    }
+    void           push_class(record_decl_t* rec) {
+        ensure_self_decl(rec);
+        m_class_stack.push_back(rec);
+    }
     void           add_live_nested(record_decl_t* rec, decl_t* d) {
         bump_persist_epoch();
         if (d != nullptr && (d->kind == decl_kind_t::typedef_decl
@@ -343,6 +380,22 @@ public:
         }
     }
     void           clear_live_ctors(record_decl_t* rec) { m_live_ctors.erase(rec); }
+    void           add_live_field(record_decl_t* rec, const field_t& f) {
+        if (rec != nullptr && f.name != sym_invalid)
+            m_live_fields[rec].push_back(f);
+    }
+    const field_t* lookup_live_field(record_decl_t* rec, sym_id_t name) const noexcept {
+        if (rec == nullptr || name == sym_invalid)
+            return nullptr;
+        if (auto it = m_live_fields.find(rec); it != m_live_fields.end()) {
+            for (const field_t& f : it->second) {
+                if (f.name == name)
+                    return &f;
+            }
+        }
+        return nullptr;
+    }
+    void           clear_live_fields(record_decl_t* rec) { m_live_fields.erase(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
     record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
     std::vector<record_decl_t*> swap_class_stack(record_decl_t* rec) {
@@ -351,8 +404,10 @@ public:
             return saved;
         saved.swap(m_class_stack);
         if (rec != nullptr) {
-            for (record_decl_t* r = rec; r != nullptr; r = r->parent_rec)
+            for (record_decl_t* r = rec; r != nullptr; r = r->parent_rec) {
+                ensure_self_decl(r);
                 m_class_stack.push_back(r);
+            }
             if (m_class_stack.size() > 1u)
                 std::reverse(m_class_stack.begin(), m_class_stack.end());
         }
@@ -377,6 +432,7 @@ public:
     decl_t*          lookup_type(sym_id_t name) const noexcept;
     template_decl_t* lookup_template(sym_id_t name) const noexcept;
     bool             has_local_template(sym_id_t name) const noexcept;
+    bool             is_local_value_name(sym_id_t name) const noexcept;
     bool             is_typedef(sym_id_t name) const noexcept;
     bool             is_type_name(sym_id_t name) const noexcept;
     bool             is_namespace_name(sym_id_t name) const noexcept;
@@ -423,6 +479,30 @@ public:
     void set_active_parser(parser_t* p) noexcept { m_active_parser = p; }
     parser_t* active_parser() const noexcept { return m_active_parser; }
     void ensure_lazy_defined(decl_t* d);
+    bool in_tu_finalize() const noexcept { return m_in_tu_finalize; }
+    void set_in_tu_finalize(bool v) noexcept { m_in_tu_finalize = v; }
+    struct pending_func_tmpl_t {
+        template_decl_t*            tmpl = nullptr;
+        std::vector<template_arg_t> args;
+        decl_t*                     fn   = nullptr;
+        span_t                      sp{};
+    };
+    void add_pending_lazy_method(decl_t* d) { m_pending_lazy_methods.push_back(d); }
+    void add_pending_func_tmpl(template_decl_t* t, std::vector<template_arg_t> a, decl_t* fn, span_t sp) {
+        m_pending_func_tmpls.push_back(pending_func_tmpl_t{t, std::move(a), fn, sp});
+    }
+    bool has_pending_lazy_methods() const noexcept { return !m_pending_lazy_methods.empty(); }
+    bool has_pending_func_tmpls() const noexcept { return !m_pending_func_tmpls.empty(); }
+    std::vector<decl_t*> take_pending_lazy_methods() {
+        std::vector<decl_t*> out;
+        out.swap(m_pending_lazy_methods);
+        return out;
+    }
+    std::vector<pending_func_tmpl_t> take_pending_func_tmpls() {
+        std::vector<pending_func_tmpl_t> out;
+        out.swap(m_pending_func_tmpls);
+        return out;
+    }
     bool try_odr_skip_func(decl_t* d);
     void materialize_odr_cached(decl_t* d);
     void ensure_record_complete(record_decl_t* rec, span_t sp = {}) const;
@@ -482,7 +562,8 @@ public:
     void set_current_ns(ns_decl_t* ns) noexcept { m_current_ns = ns; }
 
     // Access control & class finalization.
-    bool check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what);
+    bool check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what,
+                      record_decl_t* naming_cls = nullptr);
     void finalize_class(record_decl_t*               rec,
                         std::span<const base_spec_t> bases,
                         std::span<const field_t>     fields,
@@ -490,6 +571,27 @@ public:
                         std::span<decl_t* const>     static_members,
                         std::span<decl_t* const>     nested_decls,
                         u32                          min_align = 1u);
+
+    struct decl_requires_t {
+        const token_t* toks  = nullptr;
+        u32            count = 0;
+    };
+    void set_decl_requires(const decl_t* d, std::span<const token_t> toks) {
+        if (d == nullptr || toks.empty())
+            return;
+        bump_persist_epoch();
+        token_t* copy = m_tu.sema_arena.alloc_array<token_t>(toks.size());
+        std::memcpy(copy, toks.data(), toks.size() * sizeof(token_t));
+        m_decl_requires[d] = decl_requires_t{copy, static_cast<u32>(toks.size())};
+    }
+    std::span<const token_t> decl_requires(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return {};
+        auto it = m_decl_requires.find(d);
+        if (it == m_decl_requires.end())
+            return {};
+        return std::span<const token_t>(it->second.toks, it->second.count);
+    }
 
     // Overload resolution (with direct-mapped cache + XF_VERIFY_MEMO).
     overload_res_t resolve_overload(std::span<decl_t* const> candidates,
@@ -500,6 +602,7 @@ public:
                                        std::span<expr_t* const> args,
                                        span_t                   sp,
                                        bool                     allow_explicit = true);
+    decl_t*        synthesize_inherited_ctor(record_decl_t* rec, decl_t* base_ctor, span_t sp);
     expr_t*        resolve_member_call(expr_t*                  base,
                                        sym_id_t                 name,
                                        bool                     is_arrow,
@@ -533,7 +636,8 @@ public:
     expr_t* make_decl_ref(sym_id_t name, span_t sp);
     expr_t* make_decl_ref_direct(decl_t* d, span_t sp);
     expr_t* make_derived_to_base(expr_t* operand, record_decl_t* from_cls, record_decl_t* to_cls, span_t sp);
-    expr_t* make_construct_expr(record_decl_t* rec, std::span<expr_t* const> args, span_t sp, bool allow_explicit = true);
+    expr_t* make_construct_expr(record_decl_t* rec, std::span<expr_t* const> args, span_t sp,
+                                bool allow_explicit = true, bool is_braced = false);
     expr_t* make_bind_temp(expr_t* operand);
 
     expr_t* check_unary(unary_op_t op, expr_t* operand, span_t sp);
@@ -643,6 +747,13 @@ private:
     std::vector<u8>                   m_builtin_xform;
     std::vector<u8>                   m_std_fast_kinds;
     bool                              m_in_std_fast_verify = false;
+    bool                              m_in_tu_finalize     = false;
+    std::vector<decl_t*>              m_pending_lazy_methods;
+    std::vector<pending_func_tmpl_t>  m_pending_func_tmpls;
+    std::unordered_map<const record_decl_t*, std::vector<std::pair<sym_id_t, ns_decl_t*>>> m_friend_tmpl_funcs;
+    std::unordered_map<const record_decl_t*, std::vector<std::pair<sym_id_t, access_t>>>   m_using_field_access;
+    std::unordered_map<const decl_t*, decl_requires_t>                                     m_decl_requires;
+    std::unordered_map<const record_decl_t*, std::vector<std::pair<const decl_t*, decl_t*>>> m_inherited_ctor_cache;
     odr_probe_t                       m_odr_probe{};
     std::vector<u64>                  m_known_tmpl_bits;
     std::vector<u64>                  m_known_ns_decl_bits;
@@ -656,6 +767,7 @@ private:
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
     std::unordered_map<record_decl_t*, std::vector<template_decl_t*>> m_live_member_tmpls;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_ctors;
+    std::unordered_map<record_decl_t*, std::vector<field_t>> m_live_fields;
     std::unordered_map<const void*, u32>                     m_scoped_anon_next;
     ns_decl_t*                        m_current_ns        = nullptr;
     u32                               m_depth             = 0;

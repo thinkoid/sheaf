@@ -102,8 +102,9 @@ private:
 
     struct frame_t {
         std::unordered_map<const decl_t*, i32> locals;
-        i32                                    this_obj = -1;
-        i64                                    this_off = 0;
+        i32                                    this_obj   = -1;
+        i64                                    this_off   = 0;
+        bool                                   ret_is_ref = false;
         ce_val_t                               ret_val;
     };
 
@@ -233,6 +234,41 @@ private:
         return nullptr;
     }
 
+    static bool call_returns_ref(const expr_t* e) noexcept {
+        if (e == nullptr)
+            return false;
+        if (e->type != nullptr && e->type->is_reference())
+            return true;
+        if (e->kind == expr_kind_t::member_call && e->mcall.method != nullptr) {
+            const type_t* ft = e->mcall.method->type;
+            return ft != nullptr && ft->is_func() && ft->fn.ret != nullptr && ft->fn.ret->is_reference();
+        }
+        if (e->kind == expr_kind_t::call && e->call.callee != nullptr
+            && e->call.callee->kind == expr_kind_t::decl_ref && e->call.callee->ref.decl != nullptr) {
+            const type_t* ft = e->call.callee->ref.decl->type;
+            return ft != nullptr && ft->is_func() && ft->fn.ret != nullptr && ft->fn.ret->is_reference();
+        }
+        return false;
+    }
+
+    ce_val_t* resolve_ptr_slot(i32 obj_id, i64 byte_off, i64 index) {
+        if (obj_id < 0 || static_cast<std::size_t>(obj_id) >= m_store.size())
+            return nullptr;
+        ce_val_t& obj = m_store[static_cast<std::size_t>(obj_id)];
+        if (obj.kind == ce_val_t::kind_t::agg_v && (obj.ty == nullptr || obj.ty->is_array())
+            && byte_off == 0 && index >= 0 && static_cast<std::size_t>(index) < obj.elems.size()) {
+            return &obj.elems[static_cast<std::size_t>(index)];
+        }
+        if (ce_val_t* f = resolve_field_slot(obj, static_cast<u64>(byte_off))) {
+            if (f->kind == ce_val_t::kind_t::agg_v && f->ty != nullptr && f->ty->is_array()
+                && index >= 0 && static_cast<std::size_t>(index) < f->elems.size()) {
+                return &f->elems[static_cast<std::size_t>(index)];
+            }
+            return f;
+        }
+        return &obj;
+    }
+
     ce_lval_t eval_lval(const expr_t* e) {
         ce_lval_t res;
         if (!tick() || e == nullptr)
@@ -333,14 +369,20 @@ private:
             ce_val_t  bv  = eval_rval(e->binary.lhs);
             ce_val_t  iv  = eval_rval(e->binary.rhs);
             if (bv.kind == ce_val_t::kind_t::ptr_v && bv.ptr_obj >= 0 && iv.kind == ce_val_t::kind_t::int_v) {
-                ce_val_t& arr = m_store[static_cast<std::size_t>(bv.ptr_obj)];
-                i64       idx = bv.ptr_index + iv.ival;
-                if (arr.kind == ce_val_t::kind_t::agg_v && idx >= 0
-                    && static_cast<std::size_t>(idx) < arr.elems.size()) {
-                    res.valid  = true;
-                    res.obj_id = bv.ptr_obj;
-                    res.index  = idx;
-                    res.slot   = &arr.elems[static_cast<std::size_t>(idx)];
+                ce_val_t* root = &m_store[static_cast<std::size_t>(bv.ptr_obj)];
+                ce_val_t* arr  = root;
+                if (root->ty != nullptr && !root->ty->is_array()) {
+                    if (ce_val_t* f = resolve_field_slot(*root, static_cast<u64>(bv.ptr_off)))
+                        arr = f;
+                }
+                i64 idx = bv.ptr_index + iv.ival;
+                if (arr != nullptr && arr->kind == ce_val_t::kind_t::agg_v && idx >= 0
+                    && static_cast<std::size_t>(idx) < arr->elems.size()) {
+                    res.valid    = true;
+                    res.obj_id   = bv.ptr_obj;
+                    res.byte_off = bv.ptr_off;
+                    res.index    = idx;
+                    res.slot     = &arr->elems[static_cast<std::size_t>(idx)];
                 }
             }
             return res;
@@ -357,7 +399,7 @@ private:
                     res.index     = pv.ptr_index;
                     if (obj.kind == ce_val_t::kind_t::agg_v && pv.ptr_off == 0 && pv.ptr_index >= 0
                         && static_cast<std::size_t>(pv.ptr_index) < obj.elems.size()
-                        && obj.ty != nullptr && obj.ty->is_array()) {
+                        && (obj.ty == nullptr || obj.ty->is_array())) {
                         res.slot = &obj.elems[static_cast<std::size_t>(pv.ptr_index)];
                     } else {
                         res.slot = &obj;
@@ -371,6 +413,21 @@ private:
             if (sub.valid) {
                 sub.byte_off += e->base_conv.offset;
                 return sub;
+            }
+            return res;
+        }
+
+        case expr_kind_t::call:
+        case expr_kind_t::member_call: {
+            if (call_returns_ref(e)) {
+                ce_val_t pv = eval_call_raw(e);
+                if (pv.kind == ce_val_t::kind_t::ptr_v && pv.ptr_obj >= 0) {
+                    res.valid    = true;
+                    res.obj_id   = pv.ptr_obj;
+                    res.byte_off = pv.ptr_off;
+                    res.index    = pv.ptr_index;
+                    res.slot     = resolve_ptr_slot(pv.ptr_obj, pv.ptr_off, pv.ptr_index);
+                }
             }
             return res;
         }
@@ -433,8 +490,28 @@ private:
                             }
                         }
                     } else if (idx < rec->field_count) {
-                        if (ce_val_t* slot = resolve_field_slot(agg, rec->fields[idx].byte_offset))
-                            *slot = eval_init(rec->fields[idx].type, item);
+                        const field_t& f = rec->fields[idx];
+                        if (f.type != nullptr && f.type->is_array() && f.type->arr.elem != nullptr
+                            && !rec->is_union
+                            && ((item->kind != expr_kind_t::init_list && item->kind != expr_kind_t::compound_lit
+                                 && !(item->kind == expr_kind_t::str_lit && f.type->arr.elem->is_integer()
+                                      && f.type->arr.elem->size == 1u))
+                                || (rec->field_count == 1u && init->aux > 1u))) {
+                            if (ce_val_t* slot = resolve_field_slot(agg, f.byte_offset)) {
+                                u32 k = 0u;
+                                while (k < slot->elems.size() && i + k < init->aux) {
+                                    const expr_t* sub = init->init_list.items[i + k];
+                                    if (k > 0u && sub->kind == expr_kind_t::designated_init)
+                                        break;
+                                    slot->elems[k] = eval_init(f.type->arr.elem, sub);
+                                    ++k;
+                                }
+                                if (k > 0u)
+                                    i += (k - 1u);
+                            }
+                        } else if (ce_val_t* slot = resolve_field_slot(agg, f.byte_offset)) {
+                            *slot = eval_init(f.type, item);
+                        }
                         ++idx;
                     }
                 }
@@ -608,8 +685,10 @@ private:
         }
 
         frame_t fr;
-        fr.this_obj = this_obj;
-        fr.this_off = this_off;
+        fr.this_obj   = this_obj;
+        fr.this_off   = this_off;
+        fr.ret_is_ref = (fn->type != nullptr && fn->type->is_func()
+                         && fn->type->fn.ret != nullptr && fn->type->fn.ret->is_reference());
         for (u32 i = 0; i < fn->fn.param_count && i < args.size(); ++i) {
             const decl_t* pd = fn->fn.params != nullptr ? fn->fn.params[i] : nullptr;
             if (pd != nullptr) {
@@ -820,7 +899,21 @@ private:
 
         case stmt_kind_t::return_st:
             if (s->expr != nullptr) {
-                m_frames.back().ret_val = eval_rval(s->expr);
+                if (m_frames.back().ret_is_ref) {
+                    ce_lval_t lv = eval_lval(s->expr);
+                    if (lv.valid && lv.obj_id >= 0) {
+                        ce_val_t rv;
+                        rv.kind      = ce_val_t::kind_t::ptr_v;
+                        rv.ptr_obj   = lv.obj_id;
+                        rv.ptr_off   = lv.byte_off;
+                        rv.ptr_index = lv.index;
+                        m_frames.back().ret_val = std::move(rv);
+                    } else {
+                        m_frames.back().ret_val = eval_rval(s->expr);
+                    }
+                } else {
+                    m_frames.back().ret_val = eval_rval(s->expr);
+                }
                 if (!m_err.empty())
                     return flow_t::err;
             }
@@ -887,6 +980,169 @@ private:
             return r;
         }
 
+        case expr_kind_t::str_lit: {
+            std::string_view lit = m_in.view(e->str_lit.sym);
+            u32 unit_bytes = 1u;
+            if (lit.starts_with("U\"") || lit.starts_with("UR\"")
+                || lit.starts_with("L\"") || lit.starts_with("LR\""))
+                unit_bytes = 4u;
+            else if (lit.starts_with("u\"") || lit.starts_with("uR\""))
+                unit_bytes = 2u;
+
+            std::vector<u32> units;
+            auto decode_utf8 = [&](std::size_t& idx, std::size_t end) -> u32 {
+                u8 b0 = static_cast<u8>(lit[idx]);
+                if (unit_bytes == 1u || b0 < 0x80u)
+                    return b0;
+                if ((b0 & 0xe0u) == 0xc0u && idx + 1u < end) {
+                    u32 cp = (static_cast<u32>(b0 & 0x1fu) << 6) | static_cast<u32>(static_cast<u8>(lit[idx + 1u]) & 0x3fu);
+                    idx += 1u;
+                    return cp;
+                }
+                if ((b0 & 0xf0u) == 0xe0u && idx + 2u < end) {
+                    u32 cp = (static_cast<u32>(b0 & 0x0fu) << 12)
+                           | (static_cast<u32>(static_cast<u8>(lit[idx + 1u]) & 0x3fu) << 6)
+                           | static_cast<u32>(static_cast<u8>(lit[idx + 2u]) & 0x3fu);
+                    idx += 2u;
+                    return cp;
+                }
+                if ((b0 & 0xf8u) == 0xf0u && idx + 3u < end) {
+                    u32 cp = (static_cast<u32>(b0 & 0x07u) << 18)
+                           | (static_cast<u32>(static_cast<u8>(lit[idx + 1u]) & 0x3fu) << 12)
+                           | (static_cast<u32>(static_cast<u8>(lit[idx + 2u]) & 0x3fu) << 6)
+                           | static_cast<u32>(static_cast<u8>(lit[idx + 3u]) & 0x3fu);
+                    idx += 3u;
+                    return cp;
+                }
+                return b0;
+            };
+            auto push_cp = [&](u32 cp) {
+                if (unit_bytes == 4u) {
+                    units.push_back(cp);
+                } else if (unit_bytes == 2u) {
+                    if (cp <= 0xffffu) {
+                        units.push_back(cp);
+                    } else {
+                        u32 v = cp - 0x10000u;
+                        units.push_back(0xd800u | (v >> 10));
+                        units.push_back(0xdc00u | (v & 0x3ffu));
+                    }
+                } else {
+                    if (cp < 0x80u) {
+                        units.push_back(cp);
+                    } else if (cp < 0x800u) {
+                        units.push_back(0xc0u | (cp >> 6));
+                        units.push_back(0x80u | (cp & 0x3fu));
+                    } else if (cp < 0x10000u) {
+                        units.push_back(0xe0u | (cp >> 12));
+                        units.push_back(0x80u | ((cp >> 6) & 0x3fu));
+                        units.push_back(0x80u | (cp & 0x3fu));
+                    } else {
+                        units.push_back(0xf0u | (cp >> 18));
+                        units.push_back(0x80u | ((cp >> 12) & 0x3fu));
+                        units.push_back(0x80u | ((cp >> 6) & 0x3fu));
+                        units.push_back(0x80u | (cp & 0x3fu));
+                    }
+                }
+            };
+
+            std::size_t q0 = lit.find('"');
+            std::size_t q1 = lit.rfind('"');
+            if (q0 != std::string_view::npos && q1 > q0) {
+                if (q0 > 0u && lit[q0 - 1u] == 'R') {
+                    std::size_t lp = lit.find('(', q0 + 1u);
+                    if (lp != std::string_view::npos && lp < q1) {
+                        std::size_t dlen = lp - (q0 + 1u);
+                        if (q1 >= lp + 1u + dlen + 1u && lit[q1 - dlen - 1u] == ')') {
+                            std::size_t end = q1 - dlen - 1u;
+                            for (std::size_t i = lp + 1u; i < end; ++i) {
+                                if (unit_bytes == 1u)
+                                    units.push_back(static_cast<u8>(lit[i]));
+                                else
+                                    push_cp(decode_utf8(i, end));
+                            }
+                        }
+                    }
+                } else {
+                    for (std::size_t i = q0 + 1u; i < q1; ++i) {
+                        if (lit[i] == '\\' && i + 1u < q1) {
+                            char ch = lit[++i];
+                            switch (ch) {
+                            case 'n':  units.push_back('\n'); break;
+                            case 'r':  units.push_back('\r'); break;
+                            case 't':  units.push_back('\t'); break;
+                            case 'v':  units.push_back('\v'); break;
+                            case 'f':  units.push_back('\f'); break;
+                            case 'a':  units.push_back('\a'); break;
+                            case 'b':  units.push_back('\b'); break;
+                            case '\\': units.push_back('\\'); break;
+                            case '\'': units.push_back('\''); break;
+                            case '"':  units.push_back('"'); break;
+                            case '?':  units.push_back('?'); break;
+                            case 'x': {
+                                u32 v = 0u;
+                                while (i + 1u < q1 && std::isxdigit(static_cast<unsigned char>(lit[i + 1u]))) {
+                                    char c = lit[++i];
+                                    u32  d = (c >= '0' && c <= '9')
+                                                 ? static_cast<u32>(c - '0')
+                                                 : static_cast<u32>(10 + std::tolower(static_cast<unsigned char>(c)) - 'a');
+                                    v      = (v << 4) | d;
+                                }
+                                units.push_back(unit_bytes == 1u ? (v & 0xffu) : v);
+                                break;
+                            }
+                            case 'u':
+                            case 'U': {
+                                u32 nhex = (ch == 'u') ? 4u : 8u;
+                                u32 cp   = 0u;
+                                for (u32 k = 0; k < nhex && i + 1u < q1
+                                                && std::isxdigit(static_cast<unsigned char>(lit[i + 1u])); ++k) {
+                                    char c = lit[++i];
+                                    u32  d = (c >= '0' && c <= '9')
+                                                 ? static_cast<u32>(c - '0')
+                                                 : static_cast<u32>(10 + std::tolower(static_cast<unsigned char>(c)) - 'a');
+                                    cp     = (cp << 4) | d;
+                                }
+                                push_cp(cp);
+                                break;
+                            }
+                            default:
+                                if (ch >= '0' && ch <= '7') {
+                                    u32 v = static_cast<u32>(ch - '0');
+                                    for (int k = 0; k < 2 && i + 1u < q1 && lit[i + 1u] >= '0' && lit[i + 1u] <= '7'; ++k)
+                                        v = (v << 3) | static_cast<u32>(lit[++i] - '0');
+                                    units.push_back(v);
+                                } else {
+                                    units.push_back(static_cast<u8>(ch));
+                                }
+                                break;
+                            }
+                        } else if (unit_bytes == 1u) {
+                            units.push_back(static_cast<u8>(lit[i]));
+                        } else {
+                            push_cp(decode_utf8(i, q1));
+                        }
+                    }
+                }
+            }
+            units.push_back(0u);
+            type_t*  elem_ty = (e->type != nullptr && e->type->is_array()) ? e->type->arr.elem : nullptr;
+            ce_val_t arr;
+            arr.kind = ce_val_t::kind_t::agg_v;
+            arr.ty   = e->type;
+            arr.elems.reserve(units.size());
+            for (u32 u : units)
+                arr.elems.push_back(make_int(static_cast<i64>(u), elem_ty));
+            i32 oid = static_cast<i32>(m_store.size());
+            m_store.push_back(std::move(arr));
+            ce_val_t p;
+            p.kind      = ce_val_t::kind_t::ptr_v;
+            p.ty        = e->type;
+            p.ptr_obj   = oid;
+            p.ptr_index = 0;
+            return p;
+        }
+
         case expr_kind_t::this_ex: {
             if (m_frames.empty() || m_frames.back().this_obj < 0) {
                 fail("'this' is not available in constant expression");
@@ -939,8 +1195,17 @@ private:
                 return {};
             }
             ce_lval_t lv = eval_lval(e);
-            if (lv.valid && lv.slot != nullptr)
+            if (lv.valid && lv.slot != nullptr) {
+                if (e->type != nullptr && e->type->is_array()) {
+                    ce_val_t p;
+                    p.kind      = ce_val_t::kind_t::ptr_v;
+                    p.ptr_obj   = lv.obj_id;
+                    p.ptr_off   = lv.byte_off;
+                    p.ptr_index = 0;
+                    return p;
+                }
                 return *lv.slot;
+            }
             fail("cannot read member in constexpr");
             return {};
         }
@@ -1074,6 +1339,11 @@ private:
             ce_val_t rv = eval_rval(e->binary.rhs);
             if (!m_err.empty())
                 return {};
+            // Re-resolve slot in case eval_rval(rhs) grew m_store.
+            if (lv.obj_id >= 0) {
+                if (ce_val_t* fresh = resolve_ptr_slot(lv.obj_id, lv.byte_off, lv.index))
+                    lv.slot = fresh;
+            }
             auto op = static_cast<assign_op_t>(e->op);
             if (op == assign_op_t::simple) {
                 if (e->type != nullptr && e->type->is_integer() && rv.kind == ce_val_t::kind_t::int_v)
@@ -1135,6 +1405,26 @@ private:
             return eval_binary_vals(op, l, r, e->type);
         }
 
+        case expr_kind_t::call:
+        case expr_kind_t::member_call: {
+            ce_val_t v = eval_call_raw(e);
+            if (!m_err.empty())
+                return {};
+            if (call_returns_ref(e) && v.kind == ce_val_t::kind_t::ptr_v && v.ptr_obj >= 0) {
+                if (ce_val_t* s = resolve_ptr_slot(v.ptr_obj, v.ptr_off, v.ptr_index))
+                    return *s;
+            }
+            return v;
+        }
+
+        default:
+            fail("expression is not a constant expression");
+            return {};
+        }
+    }
+
+    ce_val_t eval_call_raw(const expr_t* e) {
+        switch (e->kind) {
         case expr_kind_t::call: {
             if (e->call.callee->kind != expr_kind_t::decl_ref || e->call.callee->ref.decl == nullptr) {
                 fail("indirect call not supported in constexpr");
@@ -1361,6 +1651,100 @@ private:
         }
     }
 
+public:
+    bool eval_root_bytes(const type_t* ty, const expr_t* init, std::vector<u8>& out_bytes) {
+        if (ty == nullptr || init == nullptr || ty->size == 0u || ty->size > (1u << 20))
+            return false;
+        ce_val_t v = eval_init(ty, init);
+        if (!m_err.empty() || v.kind == ce_val_t::kind_t::none)
+            return false;
+        out_bytes.assign(static_cast<std::size_t>(ty->size), 0u);
+        return serialize_val(v, ty, 0u, out_bytes);
+    }
+
+private:
+
+    bool serialize_val(const ce_val_t& v, const type_t* ty, u64 off, std::vector<u8>& buf) const {
+        if (ty == nullptr)
+            return false;
+        const type_t* u = ty->non_ref()->unq;
+        if (v.kind == ce_val_t::kind_t::int_v) {
+            u64 sz = u->size;
+            if (sz == 0u || sz > 8u || off + sz > buf.size())
+                return false;
+            u64 uv = static_cast<u64>(v.ival);
+            std::memcpy(buf.data() + off, &uv, static_cast<std::size_t>(sz));
+            return true;
+        }
+        if (v.kind == ce_val_t::kind_t::float_v) {
+            if (u->kind == type_kind_t::float_ty && off + 4u <= buf.size()) {
+                float fv = static_cast<float>(v.fval);
+                std::memcpy(buf.data() + off, &fv, 4u);
+                return true;
+            }
+            if (u->size == 8u && off + 8u <= buf.size()) {
+                double dv = v.fval;
+                std::memcpy(buf.data() + off, &dv, 8u);
+                return true;
+            }
+            return false;
+        }
+        if (v.kind == ce_val_t::kind_t::ptr_v) {
+            if (v.ptr_obj >= 0)
+                return false; // non-null pointer requires relocation
+            return off + 8u <= buf.size();
+        }
+        if (v.kind == ce_val_t::kind_t::agg_v) {
+            if (u->is_array()) {
+                u64 elem_sz = u->arr.elem ? u->arr.elem->size : 0u;
+                for (u64 i = 0u; i < u->arr.count && i < v.elems.size(); ++i) {
+                    if (!serialize_val(v.elems[static_cast<std::size_t>(i)], u->arr.elem, off + i * elem_sz, buf))
+                        return false;
+                }
+                return true;
+            }
+            if (u->is_record() && u->record != nullptr) {
+                auto ser_rec = [&](auto&& self, const record_decl_t* r, u64 rec_off) -> bool {
+                    if (r == nullptr)
+                        return true;
+                    if (r->vbase_count > 0u || r->is_polymorphic)
+                        return false;
+                    for (u32 bi = 0u; bi < r->base_count; ++bi) {
+                        if (r->bases[bi].is_virtual)
+                            return false;
+                        if (!self(self, r->bases[bi].base, rec_off + r->bases[bi].offset))
+                            return false;
+                    }
+                    for (u32 fi = 0u; fi < r->field_count; ++fi) {
+                        const field_t& f   = r->fields[fi];
+                        u64            fo  = rec_off + f.byte_offset;
+                        auto           fit = v.field_by_off.find(fo);
+                        if (fit == v.field_by_off.end())
+                            continue;
+                        const ce_val_t& fv = v.elems[fit->second];
+                        if (f.is_bitfield) {
+                            if (fv.kind != ce_val_t::kind_t::int_v || f.type == nullptr
+                                || f.type->size == 0u || f.type->size > 8u || off + fo + f.type->size > buf.size()) {
+                                return false;
+                            }
+                            u64 unit = 0u;
+                            std::memcpy(&unit, buf.data() + off + fo, static_cast<std::size_t>(f.type->size));
+                            u64 mask = f.bit_width >= 64u ? ~u64{0} : ((u64{1} << f.bit_width) - 1u);
+                            unit     = (unit & ~(mask << f.bit_offset))
+                                     | ((static_cast<u64>(fv.ival) & mask) << f.bit_offset);
+                            std::memcpy(buf.data() + off + fo, &unit, static_cast<std::size_t>(f.type->size));
+                        } else if (!serialize_val(fv, f.type, off + fo, buf)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                return ser_rec(ser_rec, u->record, 0u);
+            }
+        }
+        return false;
+    }
+
     const tu_t&                            m_tu;
     const interner_t&                      m_in;
     sema_t*                                m_sema = nullptr;
@@ -1377,6 +1761,13 @@ constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interne
     ce_interp_t interp(tu, interner, sema);
 
     return interp.eval_root(e);
+}
+
+bool eval_constexpr_bytes(const type_t* ty, const expr_t* init, const tu_t& tu,
+                          const interner_t& interner, std::vector<u8>& out_bytes) {
+    ce_interp_t interp(tu, interner, nullptr);
+
+    return interp.eval_root_bytes(ty, init, out_bytes);
 }
 
 } // namespace xf

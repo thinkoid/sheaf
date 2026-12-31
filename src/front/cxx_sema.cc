@@ -30,6 +30,7 @@ struct conv_seq_t {
     conv_rank_t rank          = conv_rank_t::none;
     u32         base_dist     = 0u;    // shorter inheritance distance wins
     u8          qual_diff     = 0u;    // fewer added cv-qualifiers wins (const vs const volatile)
+    bool        is_ref_bind   = false;
     bool        non_const_ref = false;
     bool        rref_bind     = false;
 
@@ -54,9 +55,9 @@ type_t* initializer_list_elem(const record_decl_t* rec, sema_t* sema) noexcept {
 }
 
 conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr_t* arg,
-                           bool allow_user_conv = true, sema_t* sema = nullptr) {
+                           bool allow_user_conv = true, sema_t* sema = nullptr, u32 depth = 0u) {
     conv_seq_t res;
-    if (param_ty == nullptr || arg == nullptr || arg->type == nullptr)
+    if (depth > 8u || param_ty == nullptr || arg == nullptr || arg->type == nullptr)
         return res;
     if (param_ty->is_error() || arg->type->is_error()) {
         res.rank = conv_rank_t::exact;
@@ -79,6 +80,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
             if (ts.same_type(ref_t, src_t, true)) {
                 res.rank          = (ref_t->quals == src_t->quals) ? conv_rank_t::exact : conv_rank_t::qual;
                 res.qual_diff     = added_qual_count(ref_t->quals, src_t->quals);
+                res.is_ref_bind   = true;
                 res.non_const_ref = !ref_t->is_const();
                 return res;
             }
@@ -88,6 +90,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                 && (src_t->arr.elem->quals & ~ref_t->arr.elem->quals) == 0u
                 && ts.same_type(ref_t->arr.elem, src_t->arr.elem, true)) {
                 res.rank          = (ref_t->arr.elem->quals == src_t->arr.elem->quals) ? conv_rank_t::exact : conv_rank_t::qual;
+                res.is_ref_bind   = true;
                 res.non_const_ref = !ref_t->arr.elem->is_const();
                 return res;
             }
@@ -101,6 +104,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                     res.rank          = conv_rank_t::std_conv;
                     res.base_dist     = static_cast<u16>(std::min<u32>(bp.depth, 199u));
                     res.qual_diff     = added_qual_count(ref_t->quals, src_t->quals);
+                    res.is_ref_bind   = true;
                     res.non_const_ref = !ref_t->is_const();
                     return res;
                 }
@@ -109,7 +113,8 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                 // const T& can bind to temporary converted from arg.
                 conv_seq_t sub = rank_conversion(ts, ref_t->unq, arg, allow_user_conv, sema);
                 if (sub.viable()) {
-                    res = sub;
+                    res             = sub;
+                    res.is_ref_bind = true;
                     if (res.rank == conv_rank_t::exact)
                         res.rank = conv_rank_t::qual;
                     return res;
@@ -150,8 +155,9 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                     worst = sub.rank;
             }
             if (ok) {
-                res.rank      = worst;
-                res.rref_bind = true;
+                res.rank        = worst;
+                res.is_ref_bind = true;
+                res.rref_bind   = true;
                 return res;
             }
             return res;
@@ -159,9 +165,10 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
         if (!ref_t->is_const() && src_t->is_const())
             return res;
         if (ts.same_type(ref_t, src_t, true)) {
-            res.rank      = (ref_t->quals == src_t->quals) ? conv_rank_t::exact : conv_rank_t::qual;
-            res.qual_diff = added_qual_count(ref_t->quals, src_t->quals);
-            res.rref_bind = true;
+            res.rank        = (ref_t->quals == src_t->quals) ? conv_rank_t::exact : conv_rank_t::qual;
+            res.qual_diff   = added_qual_count(ref_t->quals, src_t->quals);
+            res.is_ref_bind = true;
+            res.rref_bind   = true;
             return res;
         }
         if (ref_t->is_record() && src_t->is_record()) {
@@ -171,16 +178,18 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                                && (sema->current_class() == src_t->record
                                    || ts.is_derived_from(sema->current_class(), src_t->record)));
             if (bp.found && !bp.ambiguous && can_access) {
-                res.rank      = conv_rank_t::std_conv;
-                res.base_dist = static_cast<u16>(std::min<u32>(bp.depth, 199u));
-                res.qual_diff = added_qual_count(ref_t->quals, src_t->quals);
-                res.rref_bind = true;
+                res.rank        = conv_rank_t::std_conv;
+                res.base_dist   = static_cast<u16>(std::min<u32>(bp.depth, 199u));
+                res.qual_diff   = added_qual_count(ref_t->quals, src_t->quals);
+                res.is_ref_bind = true;
+                res.rref_bind   = true;
                 return res;
             }
         }
         conv_seq_t sub = rank_conversion(ts, ref_t->unq, arg, allow_user_conv, sema);
         if (sub.viable()) {
-            sub.rref_bind = true;
+            sub.is_ref_bind = true;
+            sub.rref_bind   = true;
             return sub;
         }
         return res;
@@ -204,7 +213,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
             conv_rank_t worst  = conv_rank_t::exact;
             bool        all_ok = true;
             for (u32 i = 0; i < arg->aux; ++i) {
-                conv_seq_t sub = rank_conversion(ts, elem_ty, arg->init_list.items[i], allow_user_conv, sema);
+                conv_seq_t sub = rank_conversion(ts, elem_ty, arg->init_list.items[i], true, sema, depth + 1u);
                 if (!sub.viable()) {
                     all_ok = false;
                     break;
@@ -213,18 +222,22 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                     worst = sub.rank;
             }
             if (all_ok) {
-                res.rank = worst;
-                return res;
+                // ISO C++ [over.ics.rank]/3.1: list-initialization of `std::initializer_list<E>` beats
+                // converting `{...}` to a class type via a user-defined `initializer_list` constructor!
+                res.rank = (worst == conv_rank_t::user_conv) ? conv_rank_t::std_conv : worst;
             }
+            return res;
         }
         // Aggregate braced-init-list `{e0, e1, ...}` -> `StructType` (e.g. `vec.push_back({a, b, c})`).
+        if (sema != nullptr && !pt->record->is_complete)
+            sema->ensure_record_complete(pt->record);
         if (!pt->record->has_user_ctor && arg->aux <= pt->record->field_count) {
             bool all_ok = true;
             for (u32 i = 0; i < arg->aux; ++i) {
                 const expr_t* item = arg->init_list.items[i];
                 if (item != nullptr && item->kind == expr_kind_t::designated_init)
                     continue;
-                conv_seq_t sub = rank_conversion(ts, pt->record->fields[i].type, item, allow_user_conv, sema);
+                conv_seq_t sub = rank_conversion(ts, pt->record->fields[i].type, item, allow_user_conv, sema, depth + 1u);
                 if (!sub.viable()) {
                     all_ok = false;
                     break;
@@ -260,7 +273,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                     type_t* p0 = m->type->fn.params[0]->non_ref();
                     if (has_defaults && p0->is_record() && p0->record != nullptr
                         && initializer_list_elem(p0->record, sema) != nullptr) {
-                        conv_seq_t sub = rank_conversion(ts, p0, arg, false, sema);
+                        conv_seq_t sub = rank_conversion(ts, p0, arg, false, sema, depth + 1u);
                         if (sub.viable()) {
                             res.rank = conv_rank_t::user_conv;
                             return res;
@@ -276,7 +289,7 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                         continue;
                     std::vector<decl_t*> insts;
                     sema->active_parser()->resolve_func_template_call(
-                        mt, {}, items, pt->record, pt->record->self_type, false, arg->span, &insts);
+                        mt, {}, items, pt->record, pt->record->self_type, false, arg->span, &insts, {}, true);
                     for (decl_t* m : insts) {
                         if (m != nullptr && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0)
                             ctors.push_back(m);
@@ -312,6 +325,52 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                 }
                 return res;
             }
+            // ISO C++ [conv.qual]: multi-level qualification conversion across pointer/array levels
+            // (e.g. `int** -> const int* const*`, `T* (*)[] -> const T* const (*)[]` for `std::span`!).
+            {
+                const type_t* s_cur         = st->pointee;
+                const type_t* d_cur         = pt->pointee;
+                bool          all_prev_const = true;
+                bool          qual_ok       = true;
+                u16           qdiff         = 0u;
+                while (s_cur != nullptr && d_cur != nullptr) {
+                    u8 sq = s_cur->quals;
+                    u8 dq = d_cur->quals;
+                    if ((sq & ~dq) != 0u) {
+                        qual_ok = false;
+                        break;
+                    }
+                    if (dq != sq) {
+                        if (!all_prev_const) {
+                            qual_ok = false;
+                            break;
+                        }
+                        qdiff = static_cast<u16>(qdiff + added_qual_count(dq, sq));
+                    }
+                    if (ts.same_type(s_cur, d_cur, true))
+                        break;
+                    if (s_cur->is_pointer() && d_cur->is_pointer()) {
+                        if ((dq & qual_const) == 0u)
+                            all_prev_const = false;
+                        s_cur = s_cur->pointee;
+                        d_cur = d_cur->pointee;
+                    } else if (s_cur->is_array() && d_cur->is_array()
+                               && ((d_cur->flags & tyf_incomplete_array) != 0
+                                   || ((s_cur->flags & tyf_incomplete_array) == 0
+                                       && s_cur->arr.count == d_cur->arr.count))) {
+                        s_cur = s_cur->arr.elem;
+                        d_cur = d_cur->arr.elem;
+                    } else {
+                        qual_ok = false;
+                        break;
+                    }
+                }
+                if (qual_ok && s_cur != nullptr && d_cur != nullptr && ts.same_type(s_cur, d_cur, true)) {
+                    res.rank      = conv_rank_t::qual;
+                    res.qual_diff = qdiff > 0u ? qdiff : 1u;
+                    return res;
+                }
+            }
             if (pt->is_void_ptr() && (st->pointee->quals & ~pt->pointee->quals) == 0u) {
                 res.rank      = conv_rank_t::std_conv;
                 res.base_dist = 100u;
@@ -321,7 +380,11 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
             if (pt->pointee->is_record() && st->pointee->is_record()
                 && (st->pointee->quals & ~pt->pointee->quals) == 0u) {
                 base_path_t bp = ts.find_base_path(st->pointee->record, pt->pointee->record);
-                if (bp.found && !bp.ambiguous && bp.accessible) {
+                bool can_access = bp.accessible
+                               || (sema != nullptr && sema->current_class() != nullptr
+                                   && (sema->current_class() == st->pointee->record
+                                       || ts.is_derived_from(sema->current_class(), st->pointee->record)));
+                if (bp.found && !bp.ambiguous && can_access) {
                     res.rank      = conv_rank_t::std_conv;
                     res.base_dist = static_cast<u16>(std::min<u32>(bp.depth, 199u));
                     res.qual_diff = added_qual_count(pt->pointee->quals, st->pointee->quals);
@@ -329,7 +392,8 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                 }
             }
         }
-        return res;
+        if (!(allow_user_conv && st->is_record()))
+            return res;
     }
 
     if (pt->is_member_ptr()) {
@@ -347,7 +411,8 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
                 return res;
             }
         }
-        return res;
+        if (!(allow_user_conv && st->is_record()))
+            return res;
     }
 
     // Integral / floating promotion vs standard arithmetic conversion.
@@ -374,7 +439,11 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
     // Derived value to Base value (via slicing / copy).
     if (pt->is_record() && st->is_record()) {
         base_path_t bp = ts.find_base_path(st->record, pt->record);
-        if (bp.found && !bp.ambiguous && bp.accessible) {
+        bool can_access = bp.accessible
+                       || (sema != nullptr && sema->current_class() != nullptr
+                           && (sema->current_class() == st->record
+                               || ts.is_derived_from(sema->current_class(), st->record)));
+        if (bp.found && !bp.ambiguous && can_access) {
             res.rank      = conv_rank_t::std_conv;
             res.base_dist = static_cast<u16>(std::min<u32>(bp.depth, 199u));
             return res;
@@ -411,14 +480,21 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
             }
         }
         // Check converting constructor templates (`template <class T> Foo(T)` or `basic_string(const char*, Alloc = Alloc())`).
-        if (sema != nullptr && sema->active_parser() != nullptr && pt->record->member_template_count > 0u) {
+        static thread_local u32 s_ctor_tmpl_conv_depth = 0u;
+        if (sema != nullptr && sema->active_parser() != nullptr && pt->record->member_template_count > 0u
+            && s_ctor_tmpl_conv_depth < 8u && sema->inst_depth() < 64u) {
+            struct depth_guard_t {
+                u32& d;
+                explicit depth_guard_t(u32& x) : d(x) { ++d; }
+                ~depth_guard_t() { --d; }
+            } dg{s_ctor_tmpl_conv_depth};
             expr_t* a1[1] = {const_cast<expr_t*>(arg)};
             for (u32 mi = 0; mi < pt->record->member_template_count; ++mi) {
                 template_decl_t* mt = pt->record->member_templates[mi];
                 if (mt == nullptr || !mt->is_ctor)
                     continue;
                 std::vector<decl_t*> insts;
-                sema->active_parser()->resolve_func_template_call(mt, {}, a1, pt->record, pt, false, arg->span, &insts);
+                sema->active_parser()->resolve_func_template_call(mt, {}, a1, pt->record, pt, false, arg->span, &insts, {}, true);
                 for (decl_t* m : insts) {
                     if (m == nullptr || m->is_deleted() || (m->cxx_flags & df_explicit) != 0)
                         continue;
@@ -437,14 +513,48 @@ conv_seq_t rank_conversion(const type_system_t& ts, type_t* param_ty, const expr
     if (allow_user_conv && st->is_record() && st->record != nullptr) {
         if (sema != nullptr)
             sema->ensure_record_complete(st->record);
-        for (u32 i = 0; i < st->record->method_count; ++i) {
-            decl_t* m = st->record->methods[i];
-            if ((m->cxx_flags & df_conv_op) != 0 && !m->is_deleted() && m->type != nullptr) {
-                if (ts.same_type(m->type->fn.ret, pt, true)) {
-                    res.rank = conv_rank_t::user_conv;
-                    return res;
+        u16 best_scs = 1000u;
+        auto check_conv_rec = [&](auto&& self, record_decl_t* r) -> void {
+            if (r == nullptr || best_scs == 0u)
+                return;
+            for (u32 i = 0; i < r->method_count; ++i) {
+                decl_t* m = r->methods[i];
+                if ((m->cxx_flags & df_conv_op) != 0 && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0
+                    && m->type != nullptr && m->type->is_func() && m->type->fn.ret != nullptr) {
+                    type_t* mr = m->type->fn.ret->non_ref()->unq;
+                    if (ts.same_type(mr, pt, true)) {
+                        best_scs = 0u;
+                        return;
+                    }
+                    if (pt->is_pointer() && mr->is_pointer()
+                        && (mr->pointee->quals & ~pt->pointee->quals) == 0u
+                        && (ts.same_type(mr->pointee, pt->pointee, true) || pt->is_void_ptr()
+                            || (pt->pointee->is_record() && mr->pointee->is_record()
+                                && ts.find_base_path(mr->pointee->record, pt->pointee->record).found))) {
+                        u16 sc = ts.same_type(mr->pointee, pt->pointee, true) ? 1u : 2u;
+                        if (sc < best_scs)
+                            best_scs = sc;
+                    }
+                    if (pt->is_arithmetic() && (mr->is_arithmetic() || mr->is_enum())) {
+                        u16 sc = (pt->kind == type_kind_t::int_ty && mr->is_integer()
+                                  && mr->integer_rank() < pt->integer_rank())
+                                     ? 1u
+                                     : 2u;
+                        if (sc < best_scs)
+                            best_scs = sc;
+                    }
                 }
             }
+            for (u32 bi = 0; bi < r->base_count && best_scs > 0u; ++bi) {
+                if (r->bases[bi].base != nullptr)
+                    self(self, r->bases[bi].base);
+            }
+        };
+        check_conv_rec(check_conv_rec, st->record);
+        if (best_scs < 1000u) {
+            res.rank      = conv_rank_t::user_conv;
+            res.base_dist = best_scs;
+            return res;
         }
     }
 
@@ -459,10 +569,14 @@ int compare_conv(const conv_seq_t& a, const conv_seq_t& b) noexcept {
         return a.base_dist < b.base_dist ? -1 : 1;
     if (a.qual_diff != b.qual_diff)
         return a.qual_diff < b.qual_diff ? -1 : 1;
-    if (a.non_const_ref != b.non_const_ref)
-        return a.non_const_ref ? -1 : 1;
-    if (a.rref_bind != b.rref_bind)
-        return a.rref_bind ? -1 : 1;
+    // ISO C++ [over.ics.rank]/3.2.3: reference-binding tie-breakers apply ONLY when BOTH
+    // sequences are reference bindings (a by-value `T` and a reference `T&&` / `const T&` tie!).
+    if (a.is_ref_bind && b.is_ref_bind) {
+        if (a.non_const_ref != b.non_const_ref)
+            return a.non_const_ref ? -1 : 1;
+        if (a.rref_bind != b.rref_bind)
+            return a.rref_bind ? -1 : 1;
+    }
 
     return 0;
 }
@@ -497,6 +611,7 @@ conv_seq_t rank_object_param(const decl_t* m, type_t* obj_ty, bool obj_is_lval) 
     res.rank          = exact_cv ? conv_rank_t::exact : conv_rank_t::qual;
     res.qual_diff     = static_cast<u8>((m_const && !obj->is_const() ? 1u : 0u)
                                         + (m_volatile && !obj->is_volatile() ? 1u : 0u));
+    res.is_ref_bind   = true;
     res.non_const_ref = !m_const;
     res.rref_bind     = m_rref;
 
@@ -586,9 +701,11 @@ ns_decl_t* sema_t::enter_namespace(sym_id_t name, bool is_inline, bool is_anonym
             }
         }
     } else if (name != sym_invalid) {
-        if (ns_decl_t* existing = lookup_sub_namespace(parent, name)) {
-            m_current_ns = existing;
-            return existing;
+        // ISO C++ [namespace.def]/2: reopening a namespace only matches a direct member of `parent`,
+        // never a namespace made visible via a `using-directive` (e.g. `using namespace ast;` + `namespace detail`).
+        if (const ns_hash_slot_t* sl = ns_hash_find(parent, name); sl != nullptr && sl->sub_ns != nullptr) {
+            m_current_ns = sl->sub_ns;
+            return sl->sub_ns;
         }
     }
 
@@ -857,6 +974,45 @@ void sema_t::collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
         collect_templates_in_namespace(ns->using_ns[i], name, out);
 }
 
+void sema_t::collect_in_namespace(ns_decl_t* ns, sym_id_t name, std::vector<decl_t*>& out) const {
+    if (ns == nullptr || name == sym_invalid)
+        return;
+
+    if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->decl != nullptr) {
+        for (decl_t* c = sl->decl; c != nullptr; c = c->next_overload) {
+            if (visible_in_phase1(c) && std::find(out.begin(), out.end(), c) == out.end())
+                out.push_back(c);
+        }
+    }
+
+    for (u32 i = 0; i < ns->using_ns_count; ++i)
+        collect_in_namespace(ns->using_ns[i], name, out);
+}
+
+void sema_t::collect_unqualified_decls(sym_id_t name, std::vector<decl_t*>& out) const {
+    if (name == sym_invalid)
+        return;
+
+    auto add_unique = [&](decl_t* d) {
+        for (decl_t* c = d; c != nullptr; c = c->next_overload) {
+            if (visible_in_phase1(c) && std::find(out.begin(), out.end(), c) == out.end())
+                out.push_back(c);
+        }
+    };
+
+    if (decl_t* d = lookup_ordinary(name))
+        add_unique(d);
+
+    if (cpp_mode()) {
+        for (u32 depth = m_depth + 1u; depth > 0u; --depth) {
+            for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u])
+                collect_in_namespace(uns, name, out);
+        }
+        for (ns_decl_t* ns = m_current_ns; ns != nullptr; ns = ns->parent)
+            collect_in_namespace(ns, name, out);
+    }
+}
+
 template_decl_t* sema_t::lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept {
     if (rec == nullptr || name == sym_invalid)
         return nullptr;
@@ -920,6 +1076,10 @@ template_decl_t* sema_t::lookup_template(sym_id_t name) const noexcept {
     }
 
     for (auto it = m_class_stack.rbegin(); it != m_class_stack.rend(); ++it) {
+        // ISO C++ [temp.local]/1: the injected-class-name of a class template specialization
+        // shadows any base-class member template with the same name (e.g. `toml::value<T>` vs `toml::node::value<T>()`).
+        if ((*it)->name == name && (*it)->tmpl_info != nullptr && (*it)->tmpl_info->primary != nullptr)
+            return (*it)->tmpl_info->primary;
         if (template_decl_t* mt = lookup_template_in_record(*it, name))
             return mt;
     }
@@ -948,6 +1108,28 @@ bool sema_t::has_local_template(sym_id_t name) const noexcept {
                 break;
             for (decl_t* c = b->decl; c != nullptr; c = c->next_overload) {
                 if (c->kind == decl_kind_t::template_decl && c->tmpl != nullptr)
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool sema_t::is_local_value_name(sym_id_t name) const noexcept {
+    if (!cpp_mode() || name == sym_invalid || m_current_func == nullptr)
+        return false;
+    if (name < m_ord_head.size()) {
+        for (binding_t* b = m_ord_head[name]; b != nullptr; b = b->prev_sym) {
+            if (b->depth == 0u)
+                break;
+            for (decl_t* c = b->decl; c != nullptr; c = c->next_overload) {
+                if (c->kind == decl_kind_t::typedef_decl || c->kind == decl_kind_t::template_decl)
+                    return false;
+                if (b->depth >= m_func_scope_depth
+                    && (c->kind == decl_kind_t::var_decl || c->kind == decl_kind_t::param_decl)) {
+                    return true;
+                }
+                if (c->kind == decl_kind_t::enum_const_decl)
                     return true;
             }
         }
@@ -1084,8 +1266,10 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
             for (decl_t* c = d; c != nullptr; c = c->next_overload)
                 add_fn_unique(c);
         }
-        if (template_decl_t* t = lookup_template_in_namespace(ns, name, true))
-            add_tmpl_unique(t);
+        std::vector<template_decl_t*> ns_tmpls;
+        collect_templates_in_namespace(ns, name, ns_tmpls);
+        for (template_decl_t* th : ns_tmpls)
+            add_tmpl_unique(th);
     }
 
     // Hidden friends declared inside associated classes!
@@ -1176,6 +1360,36 @@ void sema_t::store_concept_cache(const template_decl_t*          concept_d,
     if (concept_d == nullptr || m_concept_cache.empty())
         return;
 
+    // Never cache a concept result while any record/enum reachable from `args` is incomplete
+    // (its members/destructibility/traits can change once the class or enum is completed!).
+    auto has_incomplete = [](auto&& self, const type_t* ty, u32 depth) -> bool {
+        if (ty == nullptr || depth >= 8u)
+            return false;
+        ty = ty->non_ref()->unq;
+        if (ty->is_pointer())
+            return self(self, ty->pointee, depth + 1u);
+        if (ty->is_array())
+            return self(self, ty->arr.elem, depth + 1u);
+        if (ty->is_enum() && ty->enm != nullptr)
+            return !ty->enm->is_complete;
+        if (ty->is_record() && ty->record != nullptr) {
+            if (!ty->record->is_complete)
+                return true;
+            if (ty->record->tmpl_info != nullptr) {
+                for (u32 i = 0u; i < ty->record->tmpl_info->arg_count; ++i) {
+                    const template_arg_t& ta = ty->record->tmpl_info->args[i];
+                    if (ta.kind == tmpl_arg_kind_t::type_arg && self(self, ta.type, depth + 1u))
+                        return true;
+                }
+            }
+        }
+        return false;
+    };
+    for (const template_arg_t& a : args) {
+        if (a.kind == tmpl_arg_kind_t::type_arg && has_incomplete(has_incomplete, a.type, 0u))
+            return;
+    }
+
     u64                    key   = hash_template_args(concept_d, args);
     std::size_t            slot  = static_cast<std::size_t>(key) & (concept_cache_size - 1u);
     concept_cache_entry_t& entry = m_concept_cache[slot];
@@ -1193,16 +1407,19 @@ void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
     if (rec == nullptr || !rec->is_complete)
         return;
 
-    for (u32 mi = 0; mi < rec->method_count; ++mi) {
-        decl_t* m = rec->methods[mi];
+    auto synth_one = [&](decl_t* m, bool is_friend_fn) -> bool {
         if (m == nullptr || !m->is_defaulted() || m->fn.body != nullptr)
-            continue;
+            return false;
         if (m->op_kind != cxx_op_t::eq && m->op_kind != cxx_op_t::spaceship)
-            continue;
-        if (m->fn.param_count < 1u || m->fn.params == nullptr || m->fn.params[0] == nullptr)
-            continue;
+            return false;
+        u32 need_params = is_friend_fn ? 2u : 1u;
+        if (m->fn.param_count < need_params || m->fn.params == nullptr || m->fn.params[0] == nullptr
+            || (is_friend_fn && m->fn.params[1] == nullptr)) {
+            return false;
+        }
 
-        decl_t* rhs_param = m->fn.params[0];
+        decl_t* lhs_param = is_friend_fn ? m->fn.params[0] : nullptr;
+        decl_t* rhs_param = is_friend_fn ? m->fn.params[1] : m->fn.params[0];
         span_t  sp        = m->span;
 
         std::vector<stmt_t*> stmts;
@@ -1211,13 +1428,19 @@ void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
         u32     prev_fn_depth = m_func_scope_depth;
         set_current_func(m);
 
+        auto make_lhs_field = [&](sym_id_t fname) -> expr_t* {
+            if (is_friend_fn)
+                return check_member(make_decl_ref_direct(lhs_param, sp), fname, false, sp);
+            return check_member(make_this_expr(sp), fname, true, sp);
+        };
+
         if (m->op_kind == cxx_op_t::eq) {
-            // Memberwise equality: `if (!(this->f == other.f)) return false; ... return true;`
+            // Memberwise equality: `if (!(lhs.f == rhs.f)) return false; ... return true;`
             for (u32 fi = 0; fi < rec->field_count; ++fi) {
                 const field_t& f = rec->fields[fi];
                 if (f.name == sym_invalid)
                     continue;
-                expr_t* lf  = check_member(make_this_expr(sp), f.name, true, sp);
+                expr_t* lf  = make_lhs_field(f.name);
                 expr_t* rf  = check_member(make_decl_ref_direct(rhs_param, sp), f.name, false, sp);
                 expr_t* eq  = check_binary(binary_op_t::eq, lf, rf, sp);
                 expr_t* neq = check_unary(unary_op_t::log_not, eq, sp);
@@ -1243,7 +1466,7 @@ void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
                 const field_t& f = rec->fields[fi];
                 if (f.name == sym_invalid)
                     continue;
-                expr_t* lf  = check_member(make_this_expr(sp), f.name, true, sp);
+                expr_t* lf  = make_lhs_field(f.name);
                 expr_t* rf  = check_member(make_decl_ref_direct(rhs_param, sp), f.name, false, sp);
                 expr_t* cmp = check_binary(binary_op_t::spaceship, lf, rf, sp);
                 type_t* cty = (cmp != nullptr && cmp->type != nullptr && !cmp->type->is_error())
@@ -1319,7 +1542,40 @@ void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
                     break;
                 }
             }
+            for (u32 k = 0; !has_eq && k < rec->friend_func_count; ++k) {
+                if (rec->friend_funcs[k] != nullptr && rec->friend_funcs[k]->op_kind == cxx_op_t::eq) {
+                    has_eq = true;
+                    break;
+                }
+            }
             if (!has_eq) {
+                if (is_friend_fn) {
+                    type_t* ps[2] = {m->type->fn.params[0], m->type->fn.params[1]};
+                    type_t* fty   = m_tu.types.func_of(m_tu.types.bool_ty(), std::span<type_t* const>(ps, 2u),
+                                                       false, false, m->type->flags);
+                    decl_t* eqd   = make_decl(decl_kind_t::func_decl, eq_sym, sp, fty);
+                    eqd->parent_ns = rec->parent_ns;
+                    eqd->storage   = sc_inline;
+                    eqd->op_kind   = cxx_op_t::eq;
+                    eqd->cxx_flags = df_operator | df_defaulted | df_in_class_defined
+                                   | (m->is_constexpr() ? df_constexpr : df_none);
+                    eqd->fn.params      = m_tu.sema_arena.alloc_array<decl_t*>(2u);
+                    eqd->fn.param_count = 2u;
+                    eqd->fn.params[0]   = make_decl(decl_kind_t::param_decl, m_interner.intern("__lhs"), sp, ps[0]);
+                    eqd->fn.params[1]   = make_decl(decl_kind_t::param_decl, m_interner.intern("__rhs"), sp, ps[1]);
+
+                    decl_t** nf = m_tu.sema_arena.alloc_array<decl_t*>(rec->friend_func_count + 1u);
+                    if (rec->friend_func_count > 0u)
+                        std::memcpy(nf, rec->friend_funcs, rec->friend_func_count * sizeof(decl_t*));
+                    nf[rec->friend_func_count] = eqd;
+                    rec->friend_funcs          = nf;
+                    rec->friend_func_count    += 1u;
+                    if (rec->parent_ns != nullptr)
+                        add_ns_member(rec->parent_ns, eq_sym, eqd);
+                    m_tu.decls.push_back(eqd);
+                    synthesize_defaulted_comparisons(rec);
+                    return true;
+                }
                 type_t*  p0  = m->type->fn.params[0];
                 type_t*  fty = m_tu.types.func_of(m_tu.types.bool_ty(), std::span<type_t* const>(&p0, 1u),
                                                   false, false, m->type->flags);
@@ -1344,9 +1600,19 @@ void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
                 m_tu.types.build_method_index(rec);
                 m_tu.types.rebuild_bloom_filters(rec);
                 synthesize_defaulted_comparisons(rec);
-                return;
+                return true;
             }
         }
+        return false;
+    };
+
+    for (u32 mi = 0; mi < rec->method_count; ++mi) {
+        if (synth_one(rec->methods[mi], false))
+            return;
+    }
+    for (u32 fi = 0; fi < rec->friend_func_count; ++fi) {
+        if (synth_one(rec->friend_funcs[fi], true))
+            return;
     }
 }
 
@@ -1406,7 +1672,7 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
     m_undo.save(scope_head(m_depth));
     scope_head(m_depth) = b;
 
-    if (m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr)
+    if (m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr && !m_in_tmpl_bind_scope)
         add_ns_member(m_current_ns, name, target);
 }
 
@@ -1503,7 +1769,7 @@ decl_t* sema_t::lookup_type(sym_id_t name) const noexcept {
     }
 
     // 1. Typedef declared in the current function scope (shadows class members).
-    if (name < m_ord_head.size() && m_ord_head[name] != nullptr
+    if (m_current_func != nullptr && name < m_ord_head.size() && m_ord_head[name] != nullptr
         && m_ord_head[name]->depth >= m_func_scope_depth
         && m_ord_head[name]->decl != nullptr
         && m_ord_head[name]->decl->kind == decl_kind_t::typedef_decl) {
@@ -1516,7 +1782,7 @@ decl_t* sema_t::lookup_type(sym_id_t name) const noexcept {
         return nullptr;
     }
 
-    // 2. Class-scope nested types (shadow global/caller-scope typedefs during lazy instantiation).
+    // 2. Class-scope nested types and injected-class-names (shadow outer-namespace typedefs).
     for (auto it = m_class_stack.rbegin(); it != m_class_stack.rend(); ++it) {
         if (decl_t* nm = lookup_in_record(*it, name); nm != nullptr
             && (nm->kind == decl_kind_t::typedef_decl
@@ -1524,6 +1790,8 @@ decl_t* sema_t::lookup_type(sym_id_t name) const noexcept {
                 || nm->kind == decl_kind_t::enum_decl)) {
             return nm;
         }
+        if ((*it)->name == name && (*it)->self_decl != nullptr)
+            return (*it)->self_decl;
     }
 
     if (decl_t* td = lookup_ordinary(name); td != nullptr && td->kind == decl_kind_t::typedef_decl)
@@ -1571,22 +1839,46 @@ bool sema_t::is_namespace_name(sym_id_t name) const noexcept {
     return false;
 }
 
-bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what) {
+bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what,
+                          record_decl_t* naming_cls) {
     if (acc == access_t::pub || owner == nullptr)
         return true;
 
+    auto matches_friend_of = [&](const record_decl_t* target, const record_decl_t* p) -> bool {
+        if (target == nullptr || p == nullptr)
+            return false;
+        if (p == target)
+            return true;
+        for (u32 i = 0; i < target->friend_class_count; ++i) {
+            const record_decl_t* fc = target->friend_classes[i];
+            if (fc == p || (fc != nullptr && fc->name != sym_invalid && fc->name == p->name
+                            && fc->parent_ns == p->parent_ns)) {
+                return true;
+            }
+        }
+        for (u32 i = 0; i < target->friend_class_tmpl_count; ++i) {
+            if (target->friend_class_tmpls[i] == p->name)
+                return true;
+        }
+        return false;
+    };
+    auto matches_friend_class = [&](const record_decl_t* p) -> bool {
+        if (matches_friend_of(owner, p))
+            return true;
+        // ISO C++ [class.protected]/1 + [class.friend]/2: a friend of a derived naming class
+        // may access protected members of its base class through that derived class.
+        if (acc == access_t::prot && naming_cls != nullptr && naming_cls != owner
+            && m_tu.types.is_derived_from(naming_cls, owner)) {
+            if (matches_friend_of(naming_cls, p))
+                return true;
+        }
+        return false;
+    };
+
     record_decl_t* cur = current_class();
     for (record_decl_t* p = cur; p != nullptr; p = p->parent_rec) {
-        if (p == owner)
+        if (matches_friend_class(p))
             return true;
-        for (u32 i = 0; i < owner->friend_class_count; ++i) {
-            if (owner->friend_classes[i] == p)
-                return true;
-        }
-        for (u32 i = 0; i < owner->friend_class_tmpl_count; ++i) {
-            if (owner->friend_class_tmpls[i] == p->name)
-                return true;
-        }
     }
     if (owner->name == sym_invalid && cur != nullptr) {
         for (record_decl_t* o = owner->parent_rec; o != nullptr; o = o->parent_rec) {
@@ -1598,22 +1890,24 @@ bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::st
         if (fn == nullptr)
             return false;
         for (record_decl_t* p = fn->parent_rec; p != nullptr; p = p->parent_rec) {
-            if (p == owner)
+            if (matches_friend_class(p))
                 return true;
-            for (u32 i = 0; i < owner->friend_class_count; ++i) {
-                if (owner->friend_classes[i] == p)
-                    return true;
-            }
-            for (u32 i = 0; i < owner->friend_class_tmpl_count; ++i) {
-                if (owner->friend_class_tmpls[i] == p->name)
-                    return true;
-            }
         }
         for (u32 i = 0; i < owner->friend_func_count; ++i) {
             if (owner->friend_funcs[i] == fn
                 || (owner->friend_funcs[i] != nullptr && owner->friend_funcs[i]->name == fn->name
                     && owner->friend_funcs[i]->parent_ns == fn->parent_ns)) {
                 return true;
+            }
+        }
+        if (fn->tmpl_info != nullptr && fn->tmpl_info->primary != nullptr
+            && fn->tmpl_info->primary->friend_of_rec == owner) {
+            return true;
+        }
+        if (auto it = m_friend_tmpl_funcs.find(owner); it != m_friend_tmpl_funcs.end()) {
+            for (const auto& [fnm, fns] : it->second) {
+                if (fnm == fn->name && fns == fn->parent_ns)
+                    return true;
             }
         }
         return false;
@@ -1650,6 +1944,7 @@ void sema_t::finalize_class(record_decl_t*               rec,
     clear_live_nested(rec);
     clear_live_member_tmpls(rec);
     clear_live_ctors(rec);
+    clear_live_fields(rec);
     for (decl_t* nd : nested_decls) {
         if (nd != nullptr && (nd->kind == decl_kind_t::typedef_decl
                               || nd->kind == decl_kind_t::record_decl
@@ -1677,6 +1972,37 @@ void sema_t::finalize_class(record_decl_t*               rec,
             slot = cand;
     };
 
+    auto is_inherited_ctor = [](const decl_t* m) -> bool {
+        return m != nullptr && m->is_ctor() && m->fn.ctor_init_count == 1u
+            && m->fn.ctor_inits != nullptr && m->fn.ctor_inits[0].is_inherited;
+    };
+    // ISO C++17 [namespace.udecl]/15: a constructor declared directly in `rec` suppresses any
+    // inherited constructor (`using Base::Base;`) with the same parameter-type-list.
+    methods.erase(
+        std::remove_if(methods.begin(), methods.end(), [&](const decl_t* m) {
+            if (!is_inherited_ctor(m) || m->type == nullptr || !m->type->is_func())
+                return false;
+            for (const decl_t* other : methods) {
+                if (other == m || other == nullptr || !other->is_ctor() || is_inherited_ctor(other)
+                    || other->type == nullptr || !other->type->is_func()) {
+                    continue;
+                }
+                if (other->type->fn.param_count != m->type->fn.param_count)
+                    continue;
+                bool same = true;
+                for (u32 pi = 0u; pi < m->type->fn.param_count; ++pi) {
+                    if (!m_tu.types.same_type(other->type->fn.params[pi], m->type->fn.params[pi], true)) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same)
+                    return true;
+            }
+            return false;
+        }),
+        methods.end());
+
     for (decl_t* m : methods) {
         if (m->is_ctor()) {
             rec->has_user_ctor = true;
@@ -1685,7 +2011,13 @@ void sema_t::finalize_class(record_decl_t*               rec,
                 if (rec->default_ctor == nullptr || (m->cxx_flags & df_constrained) != 0u)
                     rec->default_ctor = m;
             }
-            if (pc == 1u) {
+            // ISO C++ [class.copy.ctor]/1: a copy/move constructor may have additional defaulted parameters
+            // (e.g. `sub_match(const sub_match& that, bool = true)`).
+            bool is_copy_move_arity = (pc == 1u)
+                                   || (pc > 1u
+                                       && ((m->cxx_flags & df_has_def_p1) != 0u
+                                           || (m->fn.default_args != nullptr && m->fn.default_args[1] != nullptr)));
+            if (is_copy_move_arity) {
                 type_t* p0 = m->type->fn.params[0];
                 if (p0->is_lvalue_ref() && p0->pointee->unq == rec->self_type) {
                     rec->has_user_copy_ctor = true;
@@ -1975,6 +2307,112 @@ void sema_t::finalize_class(record_decl_t*               rec,
         }
     }
 
+    // ISO C++ [dcl.fct.def.default]/2 & [except.spec]/8: apply deletedness and implicit `noexcept`
+    // propagation to explicitly defaulted special members (e.g. `std::pair`'s `pair(const pair&) = default;`
+    // and `pair(pair&&) = default;`) as well as implicitly declared ones!
+    auto subobj_is_nothrow_copyable = [](const record_decl_t* sr) noexcept -> bool {
+        if (sr == nullptr || sr->is_trivially_copyable)
+            return true;
+        if (sr->copy_ctor != nullptr && !sr->copy_ctor->is_deleted() && sr->copy_ctor->type != nullptr)
+            return (sr->copy_ctor->type->flags & tyf_noexcept) != 0;
+        return false;
+    };
+    auto subobj_is_nothrow_movable = [](const record_decl_t* sr) noexcept -> bool {
+        if (sr == nullptr || sr->is_trivially_copyable)
+            return true;
+        if (sr->move_ctor != nullptr && !sr->move_ctor->is_deleted() && sr->move_ctor->type != nullptr)
+            return (sr->move_ctor->type->flags & tyf_noexcept) != 0;
+        if (sr->copy_ctor != nullptr && !sr->copy_ctor->is_deleted() && sr->copy_ctor->type != nullptr)
+            return (sr->copy_ctor->type->flags & tyf_noexcept) != 0;
+        return false;
+    };
+    auto mark_noexcept = [&](decl_t* m) {
+        if (m == nullptr || m->type == nullptr || !m->type->is_func()
+            || (m->type->flags & tyf_noexcept) != 0) {
+            return;
+        }
+        std::span<type_t* const> ps(m->type->fn.params, m->type->fn.param_count);
+        m->type = m_tu.types.func_of(m->type->fn.ret, ps,
+                                     (m->type->flags & tyf_variadic) != 0, false,
+                                     static_cast<u16>(m->type->flags | tyf_noexcept));
+    };
+    if (rec->copy_ctor != nullptr && rec->copy_ctor->is_defaulted() && !rec->copy_ctor->is_deleted()) {
+        bool cdel = false;
+        bool cnth = true;
+        for (const base_spec_t& bs : bases) {
+            if (!subobj_is_copyable(bs.base)) cdel = true;
+            if (!subobj_is_nothrow_copyable(bs.base)) cnth = false;
+        }
+        for (const field_t& f : fields) {
+            type_t* ft = f.type;
+            while (ft != nullptr && ft->is_array())
+                ft = ft->arr.elem;
+            if (ft != nullptr && ft->is_rvalue_ref()) {
+                cdel = true;
+            } else if (ft != nullptr && ft->is_record()) {
+                if (!subobj_is_copyable(ft->record)) cdel = true;
+                if (!subobj_is_nothrow_copyable(ft->record)) cnth = false;
+            }
+        }
+        if (cdel) rec->copy_ctor->cxx_flags |= df_deleted;
+        else if (cnth) mark_noexcept(rec->copy_ctor);
+    }
+    if (rec->move_ctor != nullptr && rec->move_ctor->is_defaulted() && !rec->move_ctor->is_deleted()) {
+        bool mdel = false;
+        bool mnth = true;
+        for (const base_spec_t& bs : bases) {
+            if (!subobj_is_movable(bs.base)) mdel = true;
+            if (!subobj_is_nothrow_movable(bs.base)) mnth = false;
+        }
+        for (const field_t& f : fields) {
+            type_t* ft = f.type;
+            while (ft != nullptr && ft->is_array())
+                ft = ft->arr.elem;
+            if (ft != nullptr && ft->is_record()) {
+                if (!subobj_is_movable(ft->record)) mdel = true;
+                if (!subobj_is_nothrow_movable(ft->record)) mnth = false;
+            }
+        }
+        if (mdel) rec->move_ctor->cxx_flags |= df_deleted;
+        else if (mnth) mark_noexcept(rec->move_ctor);
+    }
+    if (rec->copy_assign != nullptr && rec->copy_assign->is_defaulted() && !rec->copy_assign->is_deleted()) {
+        bool cadel = false;
+        for (const base_spec_t& bs : bases) {
+            if (!subobj_is_copy_assignable(bs.base)) cadel = true;
+        }
+        for (const field_t& f : fields) {
+            type_t* ft = f.type;
+            if (ft != nullptr && (ft->is_reference() || ft->is_const())) {
+                cadel = true;
+                continue;
+            }
+            while (ft != nullptr && ft->is_array())
+                ft = ft->arr.elem;
+            if (ft != nullptr && ft->is_record() && !subobj_is_copy_assignable(ft->record))
+                cadel = true;
+        }
+        if (cadel) rec->copy_assign->cxx_flags |= df_deleted;
+    }
+    if (rec->move_assign != nullptr && rec->move_assign->is_defaulted() && !rec->move_assign->is_deleted()) {
+        bool madel = false;
+        for (const base_spec_t& bs : bases) {
+            if (!subobj_is_move_assignable(bs.base)) madel = true;
+        }
+        for (const field_t& f : fields) {
+            type_t* ft = f.type;
+            if (ft != nullptr && (ft->is_reference() || ft->is_const())) {
+                madel = true;
+                continue;
+            }
+            while (ft != nullptr && ft->is_array())
+                ft = ft->arr.elem;
+            if (ft != nullptr && ft->is_record() && !subobj_is_move_assignable(ft->record))
+                madel = true;
+        }
+        if (madel) rec->move_assign->cxx_flags |= df_deleted;
+    }
+
     // Store methods, static_members, nested_decls on rec BEFORE layout_cxx_class (so vtable & bloom filters see them!).
     rec->method_count = static_cast<u32>(methods.size());
     if (!methods.empty()) {
@@ -2093,7 +2531,7 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
         if (viable.size() == 1u)
             return overload_res_t{viable[0].fn, false, false};
 
-        auto is_better = [](const viable_t& a, const viable_t& b) -> bool {
+        auto is_better = [&](const viable_t& a, const viable_t& b) -> bool {
             bool any_better = false;
             int  oc         = compare_conv(a.obj_conv, b.obj_conv);
             if (oc > 0)
@@ -2120,11 +2558,43 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
             if (a_tmpl && !b_tmpl)
                 return false;
 
-            // C++20 [over.match.best]/2.6: constrained beats unconstrained.
+            // C++20 [over.match.best]/2.6: constrained beats unconstrained; more-constrained subsumes less-constrained.
             bool a_con = (a.fn->cxx_flags & df_constrained) != 0u;
             bool b_con = (b.fn->cxx_flags & df_constrained) != 0u;
             if (a_con && !b_con)
                 return true;
+            if (!a_con && b_con)
+                return false;
+            if (a_con && b_con) {
+                auto ra = decl_requires(a.fn);
+                auto rb = decl_requires(b.fn);
+                if (!ra.empty() && !rb.empty()) {
+                    ns_decl_t* a_ns = a.fn->parent_ns != nullptr
+                                          ? a.fn->parent_ns
+                                          : (a.fn->parent_rec != nullptr ? a.fn->parent_rec->parent_ns : nullptr);
+                    ns_decl_t* b_ns = b.fn->parent_ns != nullptr
+                                          ? b.fn->parent_ns
+                                          : (b.fn->parent_rec != nullptr ? b.fn->parent_rec->parent_ns : nullptr);
+                    constraint_dnf_t da = normalize_constraint(ra, *this, 0u, a_ns);
+                    constraint_dnf_t db = normalize_constraint(rb, *this, 0u, b_ns);
+                    bool a_sub_b = constraint_subsumes(da, db);
+                    bool b_sub_a = constraint_subsumes(db, da);
+                    if (a_sub_b && !b_sub_a)
+                        return true;
+                    if (b_sub_a && !a_sub_b)
+                        return false;
+                }
+            }
+
+            // ISO C++ [namespace.udecl]/15: derived-class member hides base-class member introduced
+            // by a using-declaration when conversion sequences are otherwise tied.
+            if (a.fn->parent_rec != nullptr && b.fn->parent_rec != nullptr
+                && a.fn->parent_rec != b.fn->parent_rec) {
+                if (m_tu.types.find_base_path(a.fn->parent_rec, b.fn->parent_rec).found)
+                    return true;
+                if (m_tu.types.find_base_path(b.fn->parent_rec, a.fn->parent_rec).found)
+                    return false;
+            }
 
             return false;
         };
@@ -2147,6 +2617,10 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
 
     if (m_speculating)
         return compute();
+    for (expr_t* a : args) {
+        if (a != nullptr && a->kind == expr_kind_t::init_list)
+            return compute();
+    }
     for (decl_t* c : candidates) {
         if (c != nullptr && (c->cxx_flags & df_transient_tparam) != 0)
             return compute();
@@ -2238,18 +2712,24 @@ decl_t* sema_t::resolve_constructor(record_decl_t*           rec,
             }
         }
     }
-    std::vector<decl_t*> cands = nt_cands;
+    std::vector<decl_t*>          cands = nt_cands;
+    std::vector<std::pair<decl_t*, template_decl_t*>> tmpl_sig_map;
     if (m_active_parser != nullptr && rec->member_template_count > 0u) {
         for (u32 mi = 0; mi < rec->member_template_count; ++mi) {
             template_decl_t* mt = rec->member_templates[mi];
             if (mt == nullptr || !mt->is_ctor)
                 continue;
             std::vector<decl_t*> insts;
-            m_active_parser->resolve_func_template_call(mt, {}, args, rec, rec->self_type, false, sp, &insts);
+            // Instantiate signatures ONLY during overload resolution so losing constructor templates
+            // (e.g. `fmt::detail::value(const T&)` with `static_assert` when `value(const char*)` wins!)
+            // never instantiate their bodies.
+            m_active_parser->resolve_func_template_call(mt, {}, args, rec, rec->self_type, false, sp,
+                                                        &insts, nt_cands, /*sig_only=*/true);
             for (decl_t* m : insts) {
                 if (m != nullptr && (allow_explicit || (m->cxx_flags & df_explicit) == 0)
                     && !(skip_self_copy_move && is_self_copy_or_move(m))) {
                     cands.push_back(m);
+                    tmpl_sig_map.push_back({m, mt});
                 }
             }
         }
@@ -2263,6 +2743,27 @@ decl_t* sema_t::resolve_constructor(record_decl_t*           rec,
         if (rnt.best != nullptr)
             r = rnt;
     }
+    // If a template constructor signature won, now instantiate ONLY the winning constructor body!
+    if (r.best != nullptr && !r.ambiguous) {
+        template_decl_t* win_mt = nullptr;
+        for (const auto& [sf, mt] : tmpl_sig_map) {
+            if (sf == r.best) {
+                win_mt = mt;
+                break;
+            }
+        }
+        if (win_mt != nullptr) {
+            decl_t* real_ctor = m_active_parser->resolve_func_template_call(
+                win_mt, {}, args, rec, rec->self_type, false, sp);
+            if (real_ctor != nullptr) {
+                if (real_ctor->parent_rec != nullptr && real_ctor->parent_rec != rec)
+                    real_ctor = synthesize_inherited_ctor(rec, real_ctor, sp);
+                r.best = real_ctor;
+            }
+        }
+    }
+    for (const auto& [sf, _] : tmpl_sig_map)
+        recycle_transient_decl(sf);
     if (r.ambiguous) {
         error(sp, "ambiguous constructor call for '" + rname + "'");
         return nullptr;
@@ -2280,6 +2781,103 @@ decl_t* sema_t::resolve_constructor(record_decl_t*           rec,
     ensure_lazy_defined(r.best);
 
     return r.best;
+}
+
+decl_t* sema_t::synthesize_inherited_ctor(record_decl_t* rec, decl_t* base_ctor, span_t sp) {
+    if (rec == nullptr || base_ctor == nullptr || base_ctor->parent_rec == rec)
+        return base_ctor;
+
+    auto& bucket = m_inherited_ctor_cache[rec];
+    for (const auto& [bc, ic] : bucket) {
+        if (bc == base_ctor)
+            return ic;
+    }
+
+    record_decl_t* base_cls = base_ctor->parent_rec;
+    // If `base_ctor` belongs to an indirect base (e.g. multi-level `using Base::Base;` in
+    // `std::optional` / `std::variant`), chain forwarding constructors through the direct base
+    // so `lower_ctor_variant` matches the direct base and runs every intermediate class's NSDMIs.
+    bool is_direct_base = false;
+    for (u32 bi = 0; bi < rec->base_count; ++bi) {
+        if (rec->bases[bi].base == base_cls) {
+            is_direct_base = true;
+            break;
+        }
+    }
+    if (!is_direct_base && base_cls != nullptr) {
+        for (u32 bi = 0; bi < rec->base_count; ++bi) {
+            record_decl_t* db = rec->bases[bi].base;
+            if (db != nullptr && m_tu.types.find_base_path(db, base_cls).found) {
+                base_ctor = synthesize_inherited_ctor(db, base_ctor, sp);
+                base_cls  = db;
+                break;
+            }
+        }
+    }
+
+    ensure_lazy_defined(base_ctor);
+
+    decl_t*        ic       = make_decl(decl_kind_t::func_decl, rec->name, base_ctor->span, base_ctor->type);
+    ic->parent_rec          = rec;
+    ic->parent_ns           = rec->parent_ns;
+    ic->access              = base_ctor->access;
+    ic->storage             = sc_inline;
+    ic->cxx_flags           = df_ctor | df_is_method | df_in_class_defined | df_is_defined | df_is_template_inst
+                            | (base_ctor->cxx_flags & (df_explicit | df_constexpr | df_consteval | df_deleted | df_constrained));
+    if (base_ctor->tmpl_info != nullptr) {
+        auto* ti                  = m_tu.sema_arena.make<template_inst_info_t>(*base_ctor->tmpl_info);
+        ti->is_ool_nested_nontmpl = false;
+        ic->tmpl_info             = ti;
+    }
+
+    u32 pc             = (base_ctor->type != nullptr && base_ctor->type->is_func()) ? base_ctor->type->fn.param_count : 0u;
+    ic->fn.param_count = pc;
+    std::vector<expr_t*> fwd_args;
+    fwd_args.reserve(pc);
+    if (pc > 0u) {
+        ic->fn.params = m_tu.sema_arena.alloc_array<decl_t*>(pc);
+        for (u32 pi = 0u; pi < pc; ++pi) {
+            type_t*  pty = base_ctor->type->fn.params[pi];
+            sym_id_t pnm = (base_ctor->fn.params != nullptr && pi < base_ctor->fn.param_count
+                            && base_ctor->fn.params[pi] != nullptr)
+                               ? base_ctor->fn.params[pi]->name
+                               : sym_invalid;
+            decl_t*  pd  = make_decl(decl_kind_t::param_decl, pnm, sp, pty);
+            ic->fn.params[pi] = pd;
+            expr_t*  ref      = make_decl_ref_direct(pd, sp);
+            if (pty != nullptr && !pty->is_lvalue_ref()
+                && (pty->is_rvalue_ref() || pty->is_record())) {
+                ref->flags &= ~ef_lvalue;
+                ref->flags |= ef_xvalue;
+            }
+            fwd_args.push_back(ref);
+        }
+        if (base_ctor->fn.default_args != nullptr) {
+            ic->fn.default_args = m_tu.sema_arena.alloc_array<expr_t*>(pc);
+            std::memcpy(ic->fn.default_args, base_ctor->fn.default_args, pc * sizeof(expr_t*));
+        }
+    }
+
+    expr_t* base_ce         = make_expr(expr_kind_t::construct_ex, sp, base_cls->self_type);
+    base_ce->ctor.ctor      = base_ctor;
+    base_ce->ctor.arg_count = static_cast<u32>(fwd_args.size());
+    if (!fwd_args.empty()) {
+        base_ce->ctor.args = m_tu.ast_arena.alloc_array<expr_t*>(fwd_args.size());
+        std::memcpy(base_ce->ctor.args, fwd_args.data(), fwd_args.size() * sizeof(expr_t*));
+    }
+
+    ctor_init_t* ci        = m_tu.sema_arena.make<ctor_init_t>();
+    ci->is_base            = true;
+    ci->is_inherited       = true;
+    ci->base_cls           = base_cls;
+    ci->span               = sp;
+    ci->init_expr          = base_ce;
+    ic->fn.ctor_inits      = ci;
+    ic->fn.ctor_init_count = 1u;
+    ic->fn.body            = make_stmt(stmt_kind_t::compound_st, sp);
+
+    bucket.push_back({base_ctor, ic});
+    return ic;
 }
 
 expr_t* sema_t::resolve_member_call(expr_t*                  base,
@@ -2309,9 +2907,13 @@ expr_t* sema_t::resolve_member_call(expr_t*                  base,
     }
 
     if (!rec_ty->is_record()) {
-        // ISO C++ [expr.prim.id.dtor]: pseudo-destructor call (`p->~T()` where `T` is scalar) is a no-op!
-        if (name != sym_invalid && !m_interner.view(name).empty() && m_interner.view(name)[0] == '~')
-            return make_expr(expr_kind_t::cast, sp, m_tu.types.void_ty());
+        // ISO C++ [expr.prim.id.dtor]: pseudo-destructor call (`p->~T()` where `T` is scalar) evaluates `p` and yields void.
+        if (name != sym_invalid && !m_interner.view(name).empty() && m_interner.view(name)[0] == '~') {
+            expr_t* noop       = make_expr(expr_kind_t::cast, sp, m_tu.types.void_ty());
+            noop->cast.operand = base;
+            noop->cast.target  = m_tu.types.void_ty();
+            return noop;
+        }
         error(sp, "member function call on non-class type");
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
     }
@@ -2442,7 +3044,7 @@ expr_t* sema_t::resolve_member_call(expr_t*                  base,
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
     }
 
-    check_access(r.best->parent_rec, r.best->access, sp, m_interner.view(name));
+    check_access(r.best->parent_rec, r.best->access, sp, m_interner.view(name), lookup_rec);
     ensure_lazy_defined(r.best);
 
     // C++23 explicit object member function (`deducing this`): lower as a direct call passing `obj` as param 0!
@@ -2567,7 +3169,7 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
     if ((d->storage & sc_static) != 0 && !d->is_method())
         return false;
     if (d->type == nullptr || !d->type->is_func()
-        || (d->type->fn.ret != nullptr && d->type->fn.ret->non_ref()->unq->is_auto())) {
+        || (d->type->fn.ret != nullptr && d->type->fn.ret->contains_auto())) {
         return false;
     }
 
@@ -2657,20 +3259,24 @@ void sema_t::materialize_odr_cached(decl_t* d) {
 
 void sema_t::ensure_lazy_defined(decl_t* d) {
     if (d != nullptr && d->kind == decl_kind_t::func_decl && d->is_defaulted() && !d->is_deleted()
-        && d->op_kind == cxx_op_t::assign && d->parent_rec != nullptr && !m_speculating && !m_in_unevaluated) {
-        bool           is_mv = (d->type != nullptr && d->type->is_func() && d->type->fn.param_count >= 1u
-                                && d->type->fn.params[0]->is_rvalue_ref());
-        record_decl_t* rec   = d->parent_rec;
-        for (u32 bi = 0; bi < rec->base_count; ++bi) {
-            if (record_decl_t* br = rec->bases[bi].base)
-                ensure_lazy_defined(is_mv ? (br->move_assign ? br->move_assign : br->copy_assign) : br->copy_assign);
-        }
-        for (u32 fi = 0; fi < rec->field_count; ++fi) {
-            type_t* ft = rec->fields[fi].type;
-            if (ft != nullptr && ft->is_record() && ft->record != nullptr) {
-                record_decl_t* fr = ft->record;
-                ensure_lazy_defined(is_mv ? (fr->move_assign ? fr->move_assign : fr->copy_assign) : fr->copy_assign);
+        && d->parent_rec != nullptr && !m_speculating && !m_in_unevaluated) {
+        d->cxx_flags |= df_is_defined;
+        if (d->op_kind == cxx_op_t::assign) {
+            bool           is_mv = (d->type != nullptr && d->type->is_func() && d->type->fn.param_count >= 1u
+                                    && d->type->fn.params[0]->is_rvalue_ref());
+            record_decl_t* rec   = d->parent_rec;
+            for (u32 bi = 0; bi < rec->base_count; ++bi) {
+                if (record_decl_t* br = rec->bases[bi].base)
+                    ensure_lazy_defined(is_mv ? (br->move_assign ? br->move_assign : br->copy_assign) : br->copy_assign);
             }
+            for (u32 fi = 0; fi < rec->field_count; ++fi) {
+                type_t* ft = rec->fields[fi].type;
+                if (ft != nullptr && ft->is_record() && ft->record != nullptr) {
+                    record_decl_t* fr = ft->record;
+                    ensure_lazy_defined(is_mv ? (fr->move_assign ? fr->move_assign : fr->copy_assign) : fr->copy_assign);
+                }
+            }
+            return;
         }
         return;
     }
@@ -2678,8 +3284,13 @@ void sema_t::ensure_lazy_defined(decl_t* d) {
         && !d->is_deleted() && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0
         && m_active_parser != nullptr) {
         bool need_ret_deduce = (d->type != nullptr && d->type->is_func()
-                                && d->type->fn.ret->non_ref()->unq->is_auto());
+                                && d->type->fn.ret->contains_auto());
         bool is_ce           = (d->cxx_flags & (df_constexpr | df_consteval)) != 0;
+        if (!m_in_tu_finalize && !is_ce && !need_ret_deduce && d->fn.lazy_env != nullptr
+            && m_current_func != nullptr && !m_speculating && !m_in_unevaluated) {
+            add_pending_lazy_method(d);
+            return;
+        }
         if ((!m_in_unevaluated || is_ce || need_ret_deduce) && (!m_speculating || is_ce || need_ret_deduce)) {
             if (try_odr_skip_func(d))
                 return;
@@ -2763,11 +3374,62 @@ expr_t* sema_t::make_derived_to_base(expr_t*        operand,
 expr_t* sema_t::make_construct_expr(record_decl_t*           rec,
                                     std::span<expr_t* const> args,
                                     span_t                   sp,
-                                    bool                     allow_explicit) {
+                                    bool                     allow_explicit,
+                                    bool                     is_braced) {
     if (rec == nullptr)
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
 
     ensure_record_complete(rec, sp);
+    // ISO C++17 [dcl.init.general]/16.6.1: guaranteed copy elision — initializing a class object from
+    // a prvalue of the same (cv-unqualified) class type directly initializes the target without calling
+    // a copy or move constructor (even if both are deleted, e.g. `std::expected`'s `__union_t`).
+    if (args.size() == 1u && args[0] != nullptr && !args[0]->is_glvalue()
+        && args[0]->type != nullptr && args[0]->type->non_ref()->unq->is_record()
+        && args[0]->type->non_ref()->unq->record == rec) {
+        if (rec->dtor != nullptr)
+            ensure_lazy_defined(rec->dtor);
+        return args[0];
+    }
+    // ISO C++ [over.match.list]/1: list-initialization `T{a, b, ...}` prefers `std::initializer_list<E>`
+    // constructors over ordinary constructors when viable (e.g. `std::vector<const Type*>{&a, &b, &c}`).
+    if (is_braced && rec->has_user_ctor && !args.empty()) {
+        std::vector<decl_t*> il_ctors;
+        for (u32 i = 0; i < rec->method_count; ++i) {
+            decl_t* m = rec->methods[i];
+            if (!m->is_ctor() || m->is_deleted() || m->type == nullptr || !m->type->is_func())
+                continue;
+            if (!allow_explicit && (m->cxx_flags & df_explicit) != 0)
+                continue;
+            if (m->type->fn.param_count >= 1u && m->type->fn.params[0] != nullptr) {
+                bool rest_defaulted = true;
+                for (u32 pi = 1u; pi < m->type->fn.param_count; ++pi) {
+                    if (m->fn.default_args == nullptr || m->fn.default_args[pi] == nullptr) {
+                        rest_defaulted = false;
+                        break;
+                    }
+                }
+                type_t* p0 = m->type->fn.params[0]->non_ref();
+                if (rest_defaulted && p0->is_record() && p0->record != nullptr
+                    && initializer_list_elem(p0->record, this) != nullptr) {
+                    il_ctors.push_back(m);
+                }
+            }
+        }
+        if (!il_ctors.empty()) {
+            expr_t* il           = make_expr(expr_kind_t::init_list, sp, m_tu.types.void_ty());
+            il->aux              = static_cast<u32>(args.size());
+            il->init_list.items  = m_tu.ast_arena.alloc_array<expr_t*>(args.size());
+            std::memcpy(il->init_list.items, args.data(), args.size() * sizeof(expr_t*));
+            expr_t*        single[1] = {il};
+            overload_res_t ri        = resolve_overload(il_ctors, single);
+            if (ri.best != nullptr) {
+                type_t* il_ty          = ri.best->type->fn.params[0]->non_ref();
+                expr_t* il_arg         = implicit_convert(il, il_ty, sp);
+                expr_t* conv_single[1] = {il_arg};
+                return make_construct_expr(rec, conv_single, sp, allow_explicit, false);
+            }
+        }
+    }
     // C++20 [dcl.init.aggr] (P0960): parenthesized initialization of aggregates (`S s(a, b)`).
     if (!rec->has_user_ctor && !args.empty() && args.size() <= rec->field_count
         && !(args.size() == 1u && args[0] != nullptr && args[0]->type != nullptr
@@ -2792,6 +3454,64 @@ expr_t* sema_t::make_construct_expr(record_decl_t*           rec,
             return il;
         }
     }
+    // Direct-initialization (`T{x}` / `T(x)`) may invoke an `explicit` conversion operator on `x`
+    // returning `rec` (e.g. `local_days{year() / month() / day()}` -> `year_month_day::explicit operator local_days()`).
+    if (allow_explicit && args.size() == 1u && args[0] != nullptr && args[0]->type != nullptr) {
+        type_t* a0 = args[0]->type->non_ref();
+        if (a0->is_record() && a0->record != nullptr && a0->record != rec
+            && !m_tu.types.is_derived_from(a0->record, rec)) {
+            ensure_record_complete(a0->record, sp);
+            decl_t* exp_conv = nullptr;
+            auto find_exp = [&](auto&& self, record_decl_t* r) -> void {
+                if (r == nullptr || exp_conv != nullptr)
+                    return;
+                for (u32 mi = 0; mi < r->method_count; ++mi) {
+                    decl_t* cm = r->methods[mi];
+                    if ((cm->cxx_flags & df_conv_op) != 0 && (cm->cxx_flags & df_explicit) != 0
+                        && !cm->is_deleted() && cm->type != nullptr && cm->type->is_func()
+                        && cm->type->fn.ret != nullptr && cm->type->fn.ret->non_ref()->is_record()
+                        && cm->type->fn.ret->non_ref()->record == rec) {
+                        exp_conv = cm;
+                        return;
+                    }
+                }
+                // Also check conversion operator templates (e.g. `template <bool C = IsConst, ...> explicit operator const T()`).
+                if (m_active_parser != nullptr && r->member_template_count > 0u) {
+                    for (u32 mi = 0; mi < r->member_template_count && exp_conv == nullptr; ++mi) {
+                        template_decl_t* mt = r->member_templates[mi];
+                        if (mt == nullptr || mt->op_kind != cxx_op_t::conv)
+                            continue;
+                        std::vector<decl_t*> insts;
+                        m_active_parser->resolve_func_template_call(
+                            mt, {}, {}, r, r->self_type, false, sp, &insts, {}, true);
+                        for (decl_t* cm : insts) {
+                            if (cm != nullptr && (cm->cxx_flags & df_conv_op) != 0 && !cm->is_deleted()
+                                && cm->type != nullptr && cm->type->is_func()
+                                && cm->type->fn.ret != nullptr && cm->type->fn.ret->non_ref()->is_record()
+                                && cm->type->fn.ret->non_ref()->record == rec) {
+                                exp_conv = cm;
+                                return;
+                            }
+                        }
+                    }
+                }
+                for (u32 bi = 0; bi < r->base_count && exp_conv == nullptr; ++bi)
+                    self(self, r->bases[bi].base);
+            };
+            find_exp(find_exp, a0->record);
+            if (exp_conv != nullptr) {
+                ensure_lazy_defined(exp_conv);
+                type_t* mr          = exp_conv->type->fn.ret;
+                expr_t* mc          = make_expr(expr_kind_t::member_call, sp,
+                                                mr->is_reference() ? mr->pointee : mr->unq);
+                mc->mcall.base      = args[0];
+                mc->mcall.method    = exp_conv;
+                mc->mcall.arg_count = 0u;
+                return mc;
+            }
+        }
+    }
+
     decl_t* ctor = resolve_constructor(rec, args, sp, allow_explicit);
     if (ctor == nullptr)
         return make_expr(expr_kind_t::error_ex, sp, rec->self_type);
@@ -2865,8 +3585,11 @@ expr_t* sema_t::make_bind_temp(expr_t* operand) {
         return operand;
 
     type_t* ty = operand->type->unq;
-    if (!ty->is_record() || ty->record == nullptr || ty->record->is_trivially_destructible
-        || ty->record->dtor == nullptr) {
+    if (!ty->is_record() || ty->record == nullptr)
+        return operand;
+    if (!m_in_unevaluated && !ty->record->is_complete)
+        ensure_record_complete(ty->record, operand->span);
+    if (ty->record->is_trivially_destructible || ty->record->dtor == nullptr) {
         return operand;
     }
 
@@ -2883,6 +3606,10 @@ expr_t* sema_t::implicit_convert(expr_t* src, type_t* dst, span_t sp) {
 
     type_t* d_nonref = dst->non_ref();
     type_t* s_nonref = src->type->non_ref();
+    if (d_nonref->is_record() && d_nonref->record != nullptr && !d_nonref->record->is_complete)
+        ensure_record_complete(d_nonref->record, sp);
+    if (s_nonref->is_record() && s_nonref->record != nullptr && !s_nonref->record->is_complete)
+        ensure_record_complete(s_nonref->record, sp);
 
     // Ensure non-trivial copy/move constructors are instantiated when copying/moving a record by value.
     if (!dst->is_reference() && d_nonref->is_record() && d_nonref->record != nullptr
@@ -2900,8 +3627,23 @@ expr_t* sema_t::implicit_convert(expr_t* src, type_t* dst, span_t sp) {
             ensure_lazy_defined(chosen);
     }
 
+    // Braced-init-list `{}` / `{v}` -> scalar/enum/pointer (`state = {};` or `return {v};`).
+    if (src->kind == expr_kind_t::init_list && (d_nonref->is_scalar() || d_nonref->is_enum())) {
+        if (src->aux == 0u) {
+            if (d_nonref->is_floating()) {
+                expr_t* z = make_expr(expr_kind_t::float_lit, sp, d_nonref->unq);
+                z->fval   = 0.0;
+                return z;
+            }
+            return make_int_lit(0u, !d_nonref->is_signed(), sp, d_nonref->unq);
+        }
+        if (src->aux == 1u && src->init_list.items != nullptr && src->init_list.items[0] != nullptr)
+            return implicit_convert(src->init_list.items[0], dst, sp);
+    }
+
     // Braced-init-list `{...}` -> `std::initializer_list<E>` or aggregate/record type `T`!
     if (src->kind == expr_kind_t::init_list && d_nonref->is_record() && d_nonref->record != nullptr) {
+        ensure_record_complete(d_nonref->record, sp);
         if (type_t* elem_ty = initializer_list_elem(d_nonref->record, this)) {
             for (u32 i = 0; i < src->aux; ++i)
                 src->init_list.items[i] = implicit_convert(src->init_list.items[i], elem_ty, src->init_list.items[i]->span);
@@ -2963,29 +3705,40 @@ expr_t* sema_t::implicit_convert(expr_t* src, type_t* dst, span_t sp) {
             return make_derived_to_base(src, s_nonref->record, d_nonref->record, sp);
     }
 
-    // User-defined conversion operator on source class -> target type.
+    // User-defined conversion operator on source class (or any base class) -> target type.
     if (s_nonref->is_record() && s_nonref->record != nullptr && !m_tu.types.same_type(d_nonref, s_nonref, true)) {
         ensure_record_complete(s_nonref->record, sp);
         decl_t* exact_conv = nullptr;
         decl_t* std_conv   = nullptr;
-        for (u32 i = 0; i < s_nonref->record->method_count; ++i) {
-            decl_t* m = s_nonref->record->methods[i];
-            if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || (m->cxx_flags & df_explicit) != 0
-                || m->type == nullptr || !m->type->is_func() || m->type->fn.ret == nullptr) {
-                continue;
+        auto scan_conv = [&](auto&& self, record_decl_t* r) -> void {
+            if (r == nullptr || exact_conv != nullptr)
+                return;
+            for (u32 i = 0; i < r->method_count; ++i) {
+                decl_t* m = r->methods[i];
+                if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || (m->cxx_flags & df_explicit) != 0
+                    || m->type == nullptr || !m->type->is_func() || m->type->fn.ret == nullptr) {
+                    continue;
+                }
+                type_t* mr = m->type->fn.ret->non_ref()->unq;
+                if (m_tu.types.same_type(mr, d_nonref, true)) {
+                    exact_conv = m;
+                    return;
+                }
+                if (std_conv == nullptr
+                    && ((mr->is_arithmetic() && d_nonref->is_arithmetic())
+                        || (mr->is_pointer() && d_nonref->is_pointer()
+                            && m_tu.types.is_compatible_ptr(d_nonref, mr)))) {
+                    std_conv = m;
+                }
             }
-            type_t* mr = m->type->fn.ret->non_ref()->unq;
-            if (m_tu.types.same_type(mr, d_nonref, true)) {
-                exact_conv = m;
-                break;
+            for (u32 bi = 0; bi < r->base_count && exact_conv == nullptr; ++bi) {
+                if (r->bases[bi].base != nullptr)
+                    self(self, r->bases[bi].base);
             }
-            if (std_conv == nullptr
-                && ((mr->is_arithmetic() && d_nonref->is_arithmetic())
-                    || (mr->is_pointer() && d_nonref->is_pointer()
-                        && m_tu.types.is_compatible_ptr(d_nonref, mr)))) {
-                std_conv = m;
-            }
-        }
+        };
+        scan_conv(scan_conv, s_nonref->record);
+        if (exact_conv == nullptr && std_conv == nullptr && m_active_parser != nullptr)
+            exact_conv = m_active_parser->resolve_conv_op_template(s_nonref->record, d_nonref, sp);
         if (decl_t* chosen = exact_conv != nullptr ? exact_conv : std_conv) {
             ensure_lazy_defined(chosen);
             type_t* mr         = chosen->type->fn.ret;
@@ -3009,28 +3762,45 @@ expr_t* sema_t::implicit_convert(expr_t* src, type_t* dst, span_t sp) {
         && (!s_nonref->is_record() || (s_nonref->record != d_nonref->record
                                        && !m_tu.types.find_base_path(s_nonref->record, d_nonref->record).found))) {
         expr_t* arr[1] = {src};
-        std::vector<decl_t*> ctors;
+        std::vector<decl_t*> nt_ctors;
         for (u32 i = 0; i < d_nonref->record->method_count; ++i) {
             decl_t* m = d_nonref->record->methods[i];
             if (m->is_ctor() && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0)
-                ctors.push_back(m);
+                nt_ctors.push_back(m);
         }
+        std::vector<decl_t*> ctors = nt_ctors;
+        std::vector<decl_t*> sig_tmpls;
         if (m_active_parser != nullptr && d_nonref->record->member_template_count > 0u) {
             for (u32 mi = 0; mi < d_nonref->record->member_template_count; ++mi) {
                 template_decl_t* mt = d_nonref->record->member_templates[mi];
                 if (mt == nullptr || !mt->is_ctor)
                     continue;
                 std::vector<decl_t*> insts;
-                m_active_parser->resolve_func_template_call(mt, {}, arr, d_nonref->record, d_nonref, false, sp, &insts);
+                // Instantiate signatures ONLY so losing converting ctor templates (e.g. `fmt::detail::value(const T&)`)
+                // never instantiate bodies before `make_construct_expr` picks the actual winning constructor!
+                m_active_parser->resolve_func_template_call(mt, {}, arr, d_nonref->record, d_nonref, false, sp,
+                                                            &insts, nt_ctors, /*sig_only=*/true);
                 for (decl_t* m : insts) {
-                    if (m != nullptr && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0)
+                    if (m != nullptr && !m->is_deleted() && (m->cxx_flags & df_explicit) == 0) {
                         ctors.push_back(m);
+                        sig_tmpls.push_back(m);
+                    } else if (m != nullptr) {
+                        recycle_transient_decl(m);
+                    }
                 }
             }
         }
         if (!ctors.empty()) {
             overload_res_t r = resolve_overload(ctors, arr);
-            if (r.best != nullptr)
+            if (r.ambiguous && !nt_ctors.empty() && nt_ctors.size() < ctors.size()) {
+                overload_res_t rnt = resolve_overload(nt_ctors, arr);
+                if (rnt.best != nullptr)
+                    r = rnt;
+            }
+            bool matched = (r.best != nullptr);
+            for (decl_t* sf : sig_tmpls)
+                recycle_transient_decl(sf);
+            if (matched)
                 return make_bind_temp(make_construct_expr(d_nonref->record, arr, sp, false));
         }
     }
@@ -3174,6 +3944,7 @@ expr_t* sema_t::check_member_addr(record_decl_t* cls, sym_id_t name, span_t sp) 
         if ((m->cxx_flags & df_static_member) != 0)
             return check_unary(unary_op_t::addr_of, make_decl_ref_direct(m, sp), sp);
 
+        ensure_lazy_defined(m);
         type_t* mpty = m_tu.types.member_ptr_of(cls, m->type);
         expr_t* e    = make_expr(expr_kind_t::member_addr, sp, mpty);
         e->maddr.cls  = cls;
@@ -3214,22 +3985,33 @@ expr_t* sema_t::check_cxx_cast(cxx_cast_kind_t kind, type_t* target, expr_t* ope
 
         if (!dst->is_record() && !dst->is_void() && src->is_record() && src->record != nullptr) {
             ensure_record_complete(src->record, sp);
-            decl_t* best_conv = nullptr;
-            for (u32 i = 0u; i < src->record->method_count; ++i) {
-                decl_t* m = src->record->methods[i];
-                if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || m->type == nullptr)
-                    continue;
-                type_t* r = m->type->fn.ret->non_ref()->unq;
-                if (m_tu.types.same_type(r, dst->unq, true)) {
-                    best_conv = m;
-                    break;
+            decl_t* best_conv  = nullptr;
+            bool    exact_conv = false;
+            auto scan_cast_conv = [&](auto&& self, record_decl_t* r) -> void {
+                if (r == nullptr || exact_conv)
+                    return;
+                for (u32 i = 0u; i < r->method_count; ++i) {
+                    decl_t* m = r->methods[i];
+                    if ((m->cxx_flags & df_conv_op) == 0 || m->is_deleted() || m->type == nullptr)
+                        continue;
+                    type_t* rty = m->type->fn.ret->non_ref()->unq;
+                    if (m_tu.types.same_type(rty, dst->unq, true)) {
+                        best_conv  = m;
+                        exact_conv = true;
+                        return;
+                    }
+                    if (best_conv == nullptr
+                        && ((dst->is_arithmetic() && (rty->is_arithmetic() || rty->is_enum()))
+                            || (dst->is_bool() && rty->is_scalar()))) {
+                        best_conv = m;
+                    }
                 }
-                if (best_conv == nullptr
-                    && ((dst->is_arithmetic() && (r->is_arithmetic() || r->is_enum()))
-                        || (dst->is_bool() && r->is_scalar()))) {
-                    best_conv = m;
+                for (u32 bi = 0u; bi < r->base_count && !exact_conv; ++bi) {
+                    if (r->bases[bi].base != nullptr)
+                        self(self, r->bases[bi].base);
                 }
-            }
+            };
+            scan_cast_conv(scan_cast_conv, src->record);
             if (best_conv != nullptr) {
                 ensure_lazy_defined(best_conv);
                 type_t* ret_ty = best_conv->type->fn.ret;
@@ -3341,18 +4123,47 @@ expr_t* sema_t::check_new(type_t*                  alloc_ty,
         if (alloc_ty->record->is_abstract) {
             error(sp, "cannot allocate object of abstract class type");
         } else if (!is_array || args.empty()) {
-            nd->ctor = resolve_constructor(alloc_ty->record, args, sp, true);
-            if (nd->ctor != nullptr) {
-                type_t* fn_ty = nd->ctor->type;
-                while (full_args.size() < fn_ty->fn.param_count && nd->ctor->fn.default_args != nullptr) {
-                    expr_t* def = nd->ctor->fn.default_args[full_args.size()];
-                    if (def == nullptr)
+            record_decl_t* rec = alloc_ty->record;
+            // C++20 [dcl.init.aggr] (P0960): parenthesized aggregate initialization in `new`/`::new (p) Agg(a, b, ...)`.
+            bool aggr_ok = false;
+            if (!rec->has_user_ctor && !args.empty() && args.size() <= rec->field_count
+                && !(args.size() == 1u && args[0] != nullptr && args[0]->type != nullptr
+                     && args[0]->type->non_ref()->is_record()
+                     && (args[0]->type->non_ref()->record == rec
+                         || m_tu.types.is_derived_from(args[0]->type->non_ref()->record, rec)))) {
+                aggr_ok = true;
+                for (std::size_t i = 0u; i < args.size(); ++i) {
+                    conv_seq_t cs = rank_conversion(m_tu.types, rec->fields[i].type, args[i], true, this);
+                    if (!cs.viable()) {
+                        aggr_ok = false;
                         break;
-                    full_args.push_back(def);
+                    }
                 }
-                u32 conv_n = std::min<u32>(static_cast<u32>(full_args.size()), fn_ty->fn.param_count);
-                for (u32 i = 0; i < conv_n; ++i)
-                    full_args[i] = implicit_convert(full_args[i], fn_ty->fn.params[i], full_args[i]->span);
+                if (aggr_ok) {
+                    expr_t* il           = make_expr(expr_kind_t::compound_lit, sp, rec->self_type);
+                    il->aux              = static_cast<u32>(args.size());
+                    il->init_list.target = rec->self_type;
+                    il->init_list.items  = m_tu.ast_arena.alloc_array<expr_t*>(args.size());
+                    for (std::size_t i = 0u; i < args.size(); ++i)
+                        il->init_list.items[i] = implicit_convert(args[i], rec->fields[i].type, args[i]->span);
+                    nd->init_expr = il;
+                    full_args.clear();
+                }
+            }
+            if (!aggr_ok) {
+                nd->ctor = resolve_constructor(rec, args, sp, true);
+                if (nd->ctor != nullptr) {
+                    type_t* fn_ty = nd->ctor->type;
+                    while (full_args.size() < fn_ty->fn.param_count && nd->ctor->fn.default_args != nullptr) {
+                        expr_t* def = nd->ctor->fn.default_args[full_args.size()];
+                        if (def == nullptr)
+                            break;
+                        full_args.push_back(def);
+                    }
+                    u32 conv_n = std::min<u32>(static_cast<u32>(full_args.size()), fn_ty->fn.param_count);
+                    for (u32 i = 0; i < conv_n; ++i)
+                        full_args[i] = implicit_convert(full_args[i], fn_ty->fn.params[i], full_args[i]->span);
+                }
             }
         }
     }
@@ -3405,7 +4216,48 @@ type_t* sema_t::deduce_auto_type(type_t* pattern, const expr_t* init, span_t sp)
     if (pattern == nullptr || init == nullptr || init->type == nullptr || init->type->is_error())
         return m_tu.types.error_ty();
 
+    if (pattern->is_auto() && init->kind == expr_kind_t::init_list && init->aux > 0u
+        && init->init_list.items != nullptr && init->init_list.items[0] != nullptr
+        && init->init_list.items[0]->type != nullptr && !init->init_list.items[0]->type->is_error()
+        && m_active_parser != nullptr) {
+        type_t* elem_ty = m_tu.types.decay(init->init_list.items[0]->type->non_ref());
+        if (ns_decl_t* std_ns = lookup_sub_namespace(m_tu.global_ns, m_interner.intern("std"))) {
+            if (template_decl_t* il_t = lookup_template_in_namespace(
+                    std_ns, m_interner.intern("initializer_list"), true)) {
+                template_arg_t arg{};
+                arg.kind = tmpl_arg_kind_t::type_arg;
+                arg.type = elem_ty;
+                type_t* il_ty = m_active_parser->instantiate_class_or_alias(il_t, {&arg, 1u}, sp);
+                if (il_ty != nullptr && !il_ty->is_error()) {
+                    auto* mut_init             = const_cast<expr_t*>(init);
+                    mut_init->type             = il_ty;
+                    mut_init->init_list.target = il_ty;
+                    return m_tu.types.qual_of(il_ty, pattern->quals);
+                }
+            }
+        }
+    }
+
     type_t* init_ty = init->type->non_ref();
+    if (init_ty->is_void())
+        return init_ty;
+
+    if (pattern->is_decltype_auto()) {
+        // ISO C++14 [dcl.type.decltype]/1.3 + [dcl.spec.auto]/7:
+        // Unparenthesized id-expression or class member access yields the entity's declared type.
+        if ((init->flags & ef_paren) == 0) {
+            if (init->kind == expr_kind_t::decl_ref && init->ref.decl != nullptr && init->ref.decl->type != nullptr)
+                return init->ref.decl->type;
+            if (init->kind == expr_kind_t::member && init->member.field != nullptr && init->member.field->type != nullptr)
+                return init->member.field->type;
+        }
+        // Otherwise: lvalue -> T&, xvalue -> T&&, prvalue -> T (exact cv/value category).
+        if (init->is_lvalue())
+            return m_tu.types.lref_of(init_ty);
+        if (init->is_xvalue())
+            return m_tu.types.rref_of(init_ty);
+        return init_ty;
+    }
 
     if (pattern->is_auto()) {
         // Plain `auto` decays arrays/functions and strips top-level cv; applies pattern's own cv.

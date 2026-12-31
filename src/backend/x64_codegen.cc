@@ -1755,6 +1755,7 @@ private:
 
         case op_t::fcmp_oeq:
         case op_t::fcmp_one:
+        case op_t::fcmp_une:
         case op_t::fcmp_olt:
         case op_t::fcmp_ole:
         case op_t::fcmp_ogt:
@@ -1780,6 +1781,12 @@ private:
                 e_setcc(xcc_e, k_r10);
                 e_setcc(xcc_np, k_r11);
                 e_alu_rr(0x21u, k_r10, k_r11, false);
+            } else if (ins.op == op_t::fcmp_une) {
+                // Unordered or not-equal: ZF==0 || PF==1, true on NaN.
+                e_ucomis(lhs, rhs, is_d);
+                e_setcc(xcc_ne, k_r10);
+                e_setcc(xcc_p, k_r11);
+                e_alu_rr(0x09u, k_r10, k_r11, false);
             } else { // fcmp_one
                 e_ucomis(lhs, rhs, is_d);
                 e_setcc(xcc_ne, k_r10);

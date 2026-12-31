@@ -647,6 +647,12 @@ void preprocessor_t::undef(std::string_view name) {
 }
 
 bool preprocessor_t::is_defined(sym_id_t sym) const noexcept {
+    if (sym == sym_pp_has_include || sym == sym_pp_has_include_next || sym == sym_pp_has_embed
+        || sym == sym_pp_has_builtin || sym == sym_pp_has_attribute
+        || sym == sym_pp_has_cpp_attribute || sym == sym_pp_has_feature
+        || sym == sym_pp_has_extension) {
+        return true;
+    }
     return lookup_macro(sym) != nullptr;
 }
 
@@ -734,6 +740,12 @@ void preprocessor_t::seed_predefined_macros() {
 
 #if defined(__aarch64__)
     define_object("__aarch64__", "1");
+    define_object("__AARCH64EL__", "1");
+    define_object("__ARM_64BIT_STATE", "1");
+    define_object("__ARM_ARCH", "8");
+    define_object("__ARM_ARCH_ISA_A64", "1");
+    define_object("__ARM_PCS_AAPCS64", "1");
+    define_object("__ARM_ALIGN_MAX_STACK_PWR", "4");
 #elif defined(__x86_64__)
     define_object("__x86_64__", "1");
 #endif
@@ -781,6 +793,10 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__FLT_MAX__", "3.40282346638528859811704183484516925e+38F");
     define_object("__FLT_MIN__", "1.17549435082228750796873653722224568e-38F");
     define_object("__FLT_EPSILON__", "1.19209289550781250000000000000000000e-7F");
+    define_object("__FLT_DENORM_MIN__", "1.40129846432481707092372958328991613e-45F");
+    define_object("__FLT_HAS_DENORM__", "1");
+    define_object("__FLT_HAS_INFINITY__", "1");
+    define_object("__FLT_HAS_QUIET_NAN__", "1");
     define_object("__DBL_MANT_DIG__", "53");
     define_object("__DBL_DIG__", "15");
     define_object("__DBL_MIN_EXP__", "(-1021)");
@@ -790,6 +806,10 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__DBL_MAX__", "1.79769313486231570814527423731704357e+308");
     define_object("__DBL_MIN__", "2.22507385850720138309023271733240406e-308");
     define_object("__DBL_EPSILON__", "2.22044604925031308084726333618164062e-16");
+    define_object("__DBL_DENORM_MIN__", "4.94065645841246544176568792868221372e-324");
+    define_object("__DBL_HAS_DENORM__", "1");
+    define_object("__DBL_HAS_INFINITY__", "1");
+    define_object("__DBL_HAS_QUIET_NAN__", "1");
     define_object("__LDBL_MANT_DIG__", "113");
     define_object("__LDBL_DIG__", "33");
     define_object("__LDBL_MIN_EXP__", "(-16381)");
@@ -799,6 +819,10 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__LDBL_MAX__", "1.18973149535723176508575932662800702e+4932L");
     define_object("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L");
     define_object("__LDBL_EPSILON__", "1.92592994438723585305597794258492732e-34L");
+    define_object("__LDBL_DENORM_MIN__", "6.47517511943802511092443895822764655e-4966L");
+    define_object("__LDBL_HAS_DENORM__", "1");
+    define_object("__LDBL_HAS_INFINITY__", "1");
+    define_object("__LDBL_HAS_QUIET_NAN__", "1");
     define_object("__GCC_DESTRUCTIVE_SIZE", "64");
     define_object("__GCC_CONSTRUCTIVE_SIZE", "64");
     define_object("__SHEAF__", "1");
@@ -1170,14 +1194,15 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
                 if (!pexp.empty() && pexp[0].kind == tok_kind_t::str_lit) {
                     std::string_view raw_lit = m_interner.view(pexp[0].sym);
                     // Only `#pragma once` has semantic effect; skip lexing diagnostic/warning pragmas.
-                    if (raw_lit.find("once") != std::string_view::npos) {
+                    if (raw_lit.find("once") != std::string_view::npos
+                        || raw_lit.find("pack") != std::string_view::npos) {
                         std::string   raw = unescape_string_lit(raw_lit);
                         lex_options_t lopts;
                         lopts.link_brackets = false;
                         lopts.emit_eof      = false;
                         lopts.cpp_mode      = m_cfg.cpp_mode;
                         lex_result_t  plex  = lex_buffer(raw, tok.offset, m_interner, &m_diag, lopts);
-                        handle_pragma_tokens(plex.tokens, ctx);
+                        handle_pragma_tokens(plex.tokens, ctx, &out);
                     }
                 }
                 continue;
@@ -2365,7 +2390,9 @@ void preprocessor_t::handle_embed(std::span<const token_t> args,
     out.insert(out.end(), suffix_toks.begin(), suffix_toks.end());
 }
 
-void preprocessor_t::handle_pragma_tokens(std::span<const token_t> toks, const active_file_t& ctx) {
+void preprocessor_t::handle_pragma_tokens(std::span<const token_t> toks,
+                                          const active_file_t&     ctx,
+                                          std::vector<token_t>*    out) {
     if (toks.empty())
         return;
 
@@ -2386,6 +2413,48 @@ void preprocessor_t::handle_pragma_tokens(std::span<const token_t> toks, const a
         auto it = m_file_cache.find(ctx.canonical_path);
         if (it != m_file_cache.end())
             it->second.pragma_once = true;
+        return;
+    }
+
+    if (out != nullptr && toks[0].kind == tok_kind_t::ident && m_interner.view(toks[0].sym) == "pack") {
+        std::vector<token_t> exp;
+        expand_stream(toks.subspan(1u), ctx, exp, false);
+        if (exp.size() < 2u || exp[0].kind != tok_kind_t::l_paren)
+            return;
+        std::size_t end = 1u;
+        while (end < exp.size() && exp[end].kind != tok_kind_t::r_paren)
+            ++end;
+        std::string action;
+        if (end == 1u) {
+            action = "__xf_pack_reset";
+        } else if (exp[1].kind == tok_kind_t::pp_number) {
+            u64  n   = 0u;
+            bool uns = false;
+            if (parse_int_literal(m_interner.view(exp[1].sym), n, uns) && n > 0u && n <= 16u)
+                action = "__xf_pack_set_" + std::to_string(n);
+        } else if (exp[1].kind == tok_kind_t::ident) {
+            std::string_view kw = m_interner.view(exp[1].sym);
+            if (kw == "push") {
+                u64 n = 0u;
+                for (std::size_t k = 2u; k < end; ++k) {
+                    if (exp[k].kind == tok_kind_t::pp_number) {
+                        bool uns = false;
+                        if (parse_int_literal(m_interner.view(exp[k].sym), n, uns))
+                            break;
+                    }
+                }
+                action = (n > 0u && n <= 16u) ? ("__xf_pack_push_" + std::to_string(n)) : "__xf_pack_push";
+            } else if (kw == "pop") {
+                action = "__xf_pack_pop";
+            }
+        }
+        if (!action.empty()) {
+            token_t pt{};
+            pt.kind   = tok_kind_t::pragma;
+            pt.offset = toks[0].offset;
+            pt.sym    = m_interner.intern(action);
+            out->push_back(pt);
+        }
     }
 }
 
@@ -2540,7 +2609,7 @@ void preprocessor_t::handle_directive(std::span<const token_t>       line,
     }
 
     if (dir == sym_pp_pragma) {
-        handle_pragma_tokens(args, ctx);
+        handle_pragma_tokens(args, ctx, &out);
         return;
     }
 
