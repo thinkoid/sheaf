@@ -551,8 +551,9 @@ preprocessor_t::preprocessor_t(source_map_t&  sm,
 
     if (m_cfg.shared_cache != nullptr && m_cfg.header_image != nullptr
         && m_cfg.shared_state_seed != 0u && m_interner.base_size() > 0u) {
-        m_clean_prefix_ok  = true;
-        m_clean_state_hash = m_cfg.shared_state_seed;
+        m_clean_prefix_ok   = true;
+        m_clean_state_hash  = m_cfg.shared_state_seed;
+        m_prefix_chain_hash = m_cfg.shared_state_seed;
     }
 }
 
@@ -1959,6 +1960,23 @@ preprocessor_t::resolved_header_t preprocessor_t::resolve_header(std::string_vie
     return res;
 }
 
+void preprocessor_t::record_prefix_step(u64 step_hash, std::size_t out_size) {
+    if (!m_clean_prefix_ok || m_stdlib_state_dirty || m_include_depth >= 63u)
+        return;
+    u64 enclosing_mask = (u64{1} << (m_include_depth + 1u)) - 1u;
+    if ((m_emitted_depth_mask & enclosing_mask) != 0u)
+        return;
+    m_prefix_chain_hash = hash_u64(m_prefix_chain_hash ^ step_hash);
+    if (out_size >= 20000u && (m_prefix_cands.empty() || out_size >= m_prefix_cands.back().end_tok + 4000u)) {
+        u64 kh = hash_u64(m_prefix_chain_hash ^ (static_cast<u64>(out_size) * 0x9e3779b97f4a7c15ULL));
+        m_prefix_cands.push_back(shared_pp_cache_t::prefix_cand_t{out_size, kh, m_prefix_chain_hash});
+        if (m_recording_replay && m_rec_replay != nullptr && out_size >= m_rec_out_before) {
+            m_rec_replay->rel_prefix_cands.push_back(
+                shared_pp_cache_t::prefix_cand_t{out_size - m_rec_out_before, kh, m_prefix_chain_hash});
+        }
+    }
+}
+
 void preprocessor_t::handle_include(std::span<const token_t> args,
                                     bool                     is_next,
                                     const active_file_t&     ctx,
@@ -1997,6 +2015,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             ++m_guard_skips;
             return;
         }
+        const u64 img_step_hash = hash_str(hname) ^ 0x517cc1b727220a95ULL;
 
         // Stage E1: clean-prefix .xfi stdlib header replay cache (outermost system include boundary).
         if (!m_in_system_header && !m_recording_replay && m_clean_prefix_ok && !m_stdlib_state_dirty
@@ -2034,6 +2053,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 ++m_include_depth;
                 process_token_stream(rh.image_tokens, child, out);
                 --m_include_depth;
+                clear_child_emitted_depth();
                 m_in_system_header = false;
                 assert(out.size() - out_before == cached->tokens.size()
                        && "XF_VERIFY_MEMO: .xfi replay token count mismatch");
@@ -2046,6 +2066,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 }
                 m_clean_state_hash = hash_u64(
                     m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+                record_prefix_step(img_step_hash, out.size());
                 if (m_include_depth == 0u && !m_root_emitted_tok && m_clean_prefix_ok && !m_stdlib_state_dirty && !out.empty()) {
                     if (m_first_include_end_tok == 0u) {
                         m_first_include_end_tok = out.size();
@@ -2092,6 +2113,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 m_guard_skips += cached->guard_skips;
                 m_clean_state_hash = hash_u64(
                     m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+                record_prefix_step(img_step_hash, out.size());
                 if (m_include_depth == 0u && !m_root_emitted_tok && m_clean_prefix_ok && !m_stdlib_state_dirty && !out.empty()) {
                     if (m_first_include_end_tok == 0u) {
                         m_first_include_end_tok = out.size();
@@ -2128,6 +2150,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             ++m_include_depth;
             process_token_stream(rh.image_tokens, child, out);
             --m_include_depth;
+            clear_child_emitted_depth();
             m_in_system_header = false;
             m_recording_replay = false;
 
@@ -2181,6 +2204,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             if (m_clean_prefix_ok) {
                 m_clean_state_hash = hash_u64(
                     state_before ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
+                record_prefix_step(img_step_hash, out.size());
                 if (m_include_depth == 0u && !m_root_emitted_tok && !m_stdlib_state_dirty && !out.empty()) {
                     if (m_first_include_end_tok == 0u) {
                         m_first_include_end_tok = out.size();
@@ -2204,7 +2228,10 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         ++m_include_depth;
         process_token_stream(rh.image_tokens, child, out);
         --m_include_depth;
+        clear_child_emitted_depth();
         m_in_system_header = prev_sys;
+        if (!prev_sys)
+            record_prefix_step(img_step_hash, out.size());
         return;
     }
 
@@ -2272,6 +2299,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             ++m_include_depth;
             process_token_stream(vlex.tokens.span(), vchild, out);
             --m_include_depth;
+            clear_child_emitted_depth();
             m_in_system_header = v_prev_sys;
             assert(out.size() - out_before == cached->tokens.size()
                    && "XF_VERIFY_MEMO: disk header replay token count mismatch");
@@ -2283,6 +2311,10 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                        && "XF_VERIFY_MEMO: disk header replay token content mismatch");
             }
             m_clean_state_hash = cached->end_state_hash;
+            if (!v_sys)
+                record_prefix_step(hash_str(rh.path) ^ 0xbb67ae8584caa73bULL, out.size());
+            else if (!v_prev_sys)
+                record_prefix_step(hash_str(hname) ^ 0x517cc1b727220a95ULL, out.size());
             if (m_include_depth == 0u && !m_root_emitted_tok && m_clean_prefix_ok && !m_stdlib_state_dirty && !out.empty()) {
                 if (m_first_include_end_tok == 0u) {
                     m_first_include_end_tok = out.size();
@@ -2333,6 +2365,17 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 m_stdlib_prefix_hash    = cached->stdlib_state_hash;
             }
             m_clean_state_hash = cached->end_state_hash;
+            if (m_clean_prefix_ok && !m_stdlib_state_dirty && m_include_depth < 63u
+                && (m_emitted_depth_mask & ((u64{1} << (m_include_depth + 1u)) - 1u)) == 0u) {
+                for (const auto& rc : cached->rel_prefix_cands) {
+                    std::size_t abs_end = old_sz + rc.end_tok;
+                    if (abs_end >= 20000u && (m_prefix_cands.empty() || abs_end >= m_prefix_cands.back().end_tok + 4000u)) {
+                        u64 kh = hash_u64(rc.chain_hash ^ (static_cast<u64>(abs_end) * 0x9e3779b97f4a7c15ULL));
+                        m_prefix_cands.push_back(shared_pp_cache_t::prefix_cand_t{abs_end, kh, rc.chain_hash});
+                    }
+                }
+                m_prefix_chain_hash = cached->end_prefix_chain_hash;
+            }
             if (m_include_depth == 0u && !m_root_emitted_tok && m_clean_prefix_ok && !m_stdlib_state_dirty && !out.empty()) {
                 if (m_first_include_end_tok == 0u) {
                     m_first_include_end_tok = out.size();
@@ -2409,8 +2452,8 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         ++m_include_depth;
         process_token_stream(rins_it->second.tokens, rchild, out);
         --m_include_depth;
+        clear_child_emitted_depth();
         m_in_system_header = prev_sys;
-        m_recording_replay = false;
 
         if (m_diag.has_errors() || m_stdlib_state_dirty || m_replay_fatal || !m_clean_prefix_ok) {
             m_replay_tainted  = true;
@@ -2419,6 +2462,10 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         if (m_clean_prefix_ok) {
             m_clean_state_hash = hash_u64(
                 m_clean_state_hash ^ hash_str(rh.path) ^ 0xbb67ae8584caa73bULL);
+            if (!is_sys_disk)
+                record_prefix_step(hash_str(rh.path) ^ 0xbb67ae8584caa73bULL, out.size());
+            else if (!prev_sys)
+                record_prefix_step(hash_str(hname) ^ 0x517cc1b727220a95ULL, out.size());
             if (m_include_depth == 0u && !m_root_emitted_tok && !m_stdlib_state_dirty && !out.empty()) {
                 if (m_first_include_end_tok == 0u) {
                     m_first_include_end_tok = out.size();
@@ -2428,6 +2475,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 m_all_includes_hash    = hash_u64(m_clean_state_hash ^ (static_cast<u64>(out.size()) * 0x517cc1b727220a95ULL));
             }
         }
+        m_recording_replay = false;
         if (!m_replay_tainted) {
             u32                                    base_lim = m_rec_replay->base_lim;
             std::unordered_map<sym_id_t, sym_id_t> local_to_canon;
@@ -2465,9 +2513,10 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             }
             for (sym_id_t& ps : m_rec_replay->pragma_once)
                 ps = canon_sym(ps);
-            m_rec_replay->image_hits     = m_image_hits - hits_before;
-            m_rec_replay->guard_skips    = m_guard_skips - skips_before;
-            m_rec_replay->end_state_hash = m_clean_state_hash;
+            m_rec_replay->image_hits            = m_image_hits - hits_before;
+            m_rec_replay->guard_skips           = m_guard_skips - skips_before;
+            m_rec_replay->end_state_hash        = m_clean_state_hash;
+            m_rec_replay->end_prefix_chain_hash = m_prefix_chain_hash;
             std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
             m_cfg.shared_cache->disk_replays.emplace(rkey, m_rec_replay);
         }
@@ -2493,6 +2542,11 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
         ++m_include_depth;
         process_token_stream(cf.tokens, child, out);
         --m_include_depth;
+        clear_child_emitted_depth();
+        if (rh.search_idx < static_cast<int>(m_cfg.include_dirs.size()))
+            record_prefix_step(hash_str(rh.path) ^ 0xbb67ae8584caa73bULL, out.size());
+        else if (!m_in_system_header)
+            record_prefix_step(hash_str(hname) ^ 0x517cc1b727220a95ULL, out.size());
         return;
     }
 
@@ -2553,9 +2607,14 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
     ++m_include_depth;
     process_token_stream(ins_it->second.tokens, child, out);
     --m_include_depth;
+    clear_child_emitted_depth();
     m_in_system_header = prev_sys;
     if (is_sys_disk && !prev_sys && m_clean_prefix_ok)
         m_clean_state_hash = hash_u64(m_clean_state_hash ^ hash_str(rh.path));
+    if (!is_sys_disk)
+        record_prefix_step(hash_str(rh.path) ^ 0xbb67ae8584caa73bULL, out.size());
+    else if (!prev_sys)
+        record_prefix_step(hash_str(hname) ^ 0x517cc1b727220a95ULL, out.size());
 }
 
 void preprocessor_t::handle_embed(std::span<const token_t> args,
@@ -2974,6 +3033,8 @@ void preprocessor_t::process_token_stream(std::span<const token_t> toks,
         }
 
         std::span<const token_t> chunk = toks.subspan(start, i - start);
+        if (m_include_depth < 64u)
+            m_emitted_depth_mask |= (u64{1} << m_include_depth);
         if (m_include_depth == 0u && !m_root_emitted_tok)
             m_root_emitted_tok = true;
         if (!ctx.from_image && !m_in_system_header) {

@@ -2199,10 +2199,10 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
             parse_template_decl(out);
             return;
         }
-        // `extern template ...;` explicit instantiation suppression.
+        // `extern template ...;` explicit instantiation declaration (suppression).
         if (at_sym(sym_kw_extern) && peek_sym(sym_kw_template)) {
             advance();
-            parse_template_decl(out);
+            parse_template_decl(out, nullptr, access_t::pub, nullptr, true);
             return;
         }
         // C++20 abbreviated function template (free or out-of-line member):

@@ -46,6 +46,10 @@ u32 lowerer_t::ensure_rt_func(const std::string& name, abi_sig_t sig) {
     fn.name           = name;
     fn.linkage        = linkage_t::external;
     fn.is_declaration = true;
+    fn.is_nounwind    = (name == "_ZdlPv" || name == "_ZdaPv" || name == "_ZdlPvm" || name == "_ZdaPvm"
+                         || name == "_ZdlPvSt11align_val_t" || name == "_ZdaPvSt11align_val_t"
+                         || name == "free" || name == "memcpy" || name == "memmove" || name == "memset"
+                         || name == "memcmp" || name == "strlen" || name == "abort");
     fn.sig            = std::move(sig);
 
     u32 fid              = m_mod.add_func(std::move(fn));
@@ -92,6 +96,9 @@ bool lowerer_t::should_emit_record_metadata(const record_decl_t* rec) const noex
     if (rec == nullptr || !rec->is_complete)
         return false;
 
+    if (m_tu.is_extern_tmpl_record(rec))
+        return false;
+
     if (rec->tmpl_info != nullptr)
         return true; // class template instantiations have vague (linkonce_odr) linkage
 
@@ -124,14 +131,44 @@ linkage_t lowerer_t::record_metadata_linkage(const record_decl_t* rec,
 }
 
 u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
+    bool ext_t = m_tu.is_extern_tmpl_func(d);
+    bool cdef  = !ext_t && (m_tu.fn_body(d) != nullptr || d->is_defaulted()
+                            || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
+
+    bool in_anon = false;
+    if (d->parent_rec != nullptr) {
+        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
+            if (ns->is_anonymous) {
+                in_anon = true;
+                break;
+            }
+        }
+    }
+    bool is_tmpl_mem      = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
+    bool is_inline        = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
+                         || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
+                         || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
+    bool is_explicit_inst = (m_tu.fn_cxx_flags(d) & df_explicit_inst) != 0;
+    bool is_discardable   = !ext_t
+                         && (((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon)
+                             || (is_inline && !is_explicit_inst));
+
+    // For discardable/internal ctors of classes without virtual bases, C1 and C2 are ABI-identical:
+    // direct C1 calls straight to C2 so we never lower, optimize, or emit duplicate C1 bodies.
+    if (k == ctor_kind_t::complete && cdef && is_discardable
+        && d->parent_rec != nullptr && !d->parent_rec->has_virtual_bases) {
+        return ensure_ctor(d, ctor_kind_t::base);
+    }
+
     std::string name  = mangle_ctor(d, k, m_interner);
     auto        pkind = (k == ctor_kind_t::complete)
                             ? pending_func_t::kind_t::ctor_c1
                             : pending_func_t::kind_t::ctor_c2;
     auto        it    = m_func_by_name.find(name);
-    bool        cdef  = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
+        if (d->type != nullptr && (d->type->flags & tyf_noexcept) != 0)
+            m_mod.funcs[fid].is_nounwind = true;
         if (cdef && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
@@ -147,24 +184,14 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
     fn.name           = name;
     fn.sig            = std::move(sig);
     fn.is_declaration = !cdef;
+    fn.is_nounwind    = (d->type != nullptr && (d->type->flags & tyf_noexcept) != 0);
 
-    bool in_anon = false;
-    if (d->parent_rec != nullptr) {
-        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
-            if (ns->is_anonymous) {
-                in_anon = true;
-                break;
-            }
-        }
-    }
-    bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
-    bool is_inline   = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
-                    || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
-                    || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
-    if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
+    if (ext_t) {
+        fn.linkage = linkage_t::external;
+    } else if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
         fn.linkage = linkage_t::internal;
     } else if (is_inline) {
-        fn.linkage = linkage_t::linkonce_odr;
+        fn.linkage = is_explicit_inst ? linkage_t::weak_odr : linkage_t::linkonce_odr;
         if (!fn.is_declaration)
             fn.comdat = name;
     } else {
@@ -181,15 +208,44 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
 }
 
 u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
+    bool ext_t = m_tu.is_extern_tmpl_func(d);
+    bool ddef  = !ext_t && (m_tu.fn_body(d) != nullptr || d->is_defaulted()
+                            || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
+
+    bool in_anon = false;
+    if (d->parent_rec != nullptr) {
+        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
+            if (ns->is_anonymous) {
+                in_anon = true;
+                break;
+            }
+        }
+    }
+    bool is_tmpl_mem      = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
+    bool is_inline        = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
+                         || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
+                         || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
+    bool is_explicit_inst = (m_tu.fn_cxx_flags(d) & df_explicit_inst) != 0;
+    bool is_discardable   = !ext_t
+                         && (((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon)
+                             || (is_inline && !is_explicit_inst));
+
+    // For non-virtual discardable/internal dtors of classes without virtual bases, D1 and D2 are
+    // ABI-identical: direct D1 calls straight to D2 so we never emit duplicate D1 wrappers.
+    if (k == dtor_kind_t::complete && ddef && is_discardable && !d->is_virtual()
+        && d->parent_rec != nullptr && !d->parent_rec->has_virtual_bases) {
+        return ensure_dtor(d, dtor_kind_t::base);
+    }
+
     std::string name  = mangle_dtor(d, k, m_interner);
     auto        pkind = (k == dtor_kind_t::complete)
                             ? pending_func_t::kind_t::dtor_d1
                             : (k == dtor_kind_t::base ? pending_func_t::kind_t::dtor_d2
                                                       : pending_func_t::kind_t::dtor_d0);
     auto        it    = m_func_by_name.find(name);
-    bool        ddef  = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
+        m_mod.funcs[fid].is_nounwind = true;
         if (ddef && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
@@ -205,24 +261,14 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
     fn.name           = name;
     fn.sig            = std::move(sig);
     fn.is_declaration = !ddef;
+    fn.is_nounwind    = true;
 
-    bool in_anon = false;
-    if (d->parent_rec != nullptr) {
-        for (ns_decl_t* ns = d->parent_rec->parent_ns; ns != nullptr; ns = ns->parent) {
-            if (ns->is_anonymous) {
-                in_anon = true;
-                break;
-            }
-        }
-    }
-    bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
-    bool is_inline   = (d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
-                    || (d->cxx_flags & df_implicit) != 0 || d->is_constexpr()
-                    || (d->cxx_flags & df_is_template_inst) != 0 || is_tmpl_mem;
-    if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
+    if (ext_t) {
+        fn.linkage = linkage_t::external;
+    } else if ((d->parent_rec != nullptr && d->parent_rec->is_lambda) || in_anon) {
         fn.linkage = linkage_t::internal;
     } else if (is_inline) {
-        fn.linkage = linkage_t::linkonce_odr;
+        fn.linkage = is_explicit_inst ? linkage_t::weak_odr : linkage_t::linkonce_odr;
         if (!fn.is_declaration)
             fn.comdat = name;
     } else {
@@ -1075,9 +1121,62 @@ u32 lowerer_t::create_landingpad_bb() {
     ensure_eh_slots();
     cur_fn().personality_fn = ensure_personality();
 
-    u32 saved_bb = m_cur_bb;
-    u32 lp_bb    = cur_fn().add_block("lpad");
-    m_cur_bb     = lp_bb;
+    u32         saved_bb    = m_cur_bb;
+    u32         stop_depth  = m_eh_frames.empty() ? 0u : m_eh_frames.back().scope_depth;
+    u32         frame_depth = static_cast<u32>(m_eh_frames.size());
+    std::size_t first_idx   = m_cleanups.size();
+    while (first_idx > 0u && m_cleanups[first_idx - 1u].scope_depth > stop_depth)
+        --first_idx;
+    bool has_top = (first_idx < m_cleanups.size());
+
+    // Build/reuse O(1)-per-item chained EH cleanup blocks ending in catch_dispatch or a shared resume block.
+    u32 next_bb = invalid_id;
+    if (!m_eh_frames.empty()) {
+        next_bb = m_eh_frames.back().catch_dispatch_bb;
+    } else {
+        if (m_eh_resume_bb == invalid_id) {
+            m_eh_resume_bb = cur_fn().add_block("eh_resume");
+            m_cur_bb       = m_eh_resume_bb;
+            u32    exn     = emit_load(val_ty_t::ptr, m_exn_slot, 8u);
+            u32    sel     = emit_load(val_ty_t::i32, m_sel_slot, 4u);
+            inst_t res;
+            res.op = op_t::resume;
+            res.ty = val_ty_t::void_ty;
+            add_op(res, exn);
+            add_op(res, sel);
+            emit(std::move(res));
+        }
+        next_bb = m_eh_resume_bb;
+    }
+
+    for (std::size_t i = first_idx; i < m_cleanups.size(); ++i) {
+        cleanup_item_t& item = m_cleanups[i];
+        if (item.eh_cleanup_bb == invalid_id || item.eh_next_bb != next_bb) {
+            u32 cb   = cur_fn().add_block("eh_clean");
+            m_cur_bb = cb;
+            run_cleanup_item(item);
+            if (!cur_bb_terminated())
+                emit_br(next_bb);
+            item.eh_cleanup_bb = cb;
+            item.eh_next_bb    = next_bb;
+        }
+        next_bb = item.eh_cleanup_bb;
+    }
+
+    // Deduplicate landingpad blocks when the active cleanup chain and try-frame stack are unchanged.
+    if (has_top) {
+        cleanup_item_t& top = m_cleanups.back();
+        if (top.eh_lpad_bb != invalid_id && top.eh_lpad_frame == frame_depth && top.eh_lpad_target == next_bb) {
+            m_cur_bb = saved_bb;
+            return top.eh_lpad_bb;
+        }
+    } else if (!m_eh_frames.empty() && m_eh_frames.back().eh_lpad_bb != invalid_id) {
+        m_cur_bb = saved_bb;
+        return m_eh_frames.back().eh_lpad_bb;
+    }
+
+    u32 lp_bb = cur_fn().add_block("lpad");
+    m_cur_bb  = lp_bb;
 
     inst_t lp;
     lp.op = op_t::landingpad;
@@ -1099,21 +1198,15 @@ u32 lowerer_t::create_landingpad_bb() {
     u32 sel_i32 = emit_unop(op_t::eh_selector, val_ty_t::i32, exn_ptr);
     emit_store(exn_ptr, m_exn_slot, 8u);
     emit_store(sel_i32, m_sel_slot, 4u);
+    emit_br(next_bb);
 
-    u32 stop_depth = m_eh_frames.empty() ? 0u : m_eh_frames.back().scope_depth;
-    emit_cleanups_to_depth(stop_depth, true);
-
-    if (!m_eh_frames.empty()) {
-        emit_br(m_eh_frames.back().catch_dispatch_bb);
-    } else {
-        u32    exn = emit_load(val_ty_t::ptr, m_exn_slot, 8u);
-        u32    sel = emit_load(val_ty_t::i32, m_sel_slot, 4u);
-        inst_t res;
-        res.op = op_t::resume;
-        res.ty = val_ty_t::void_ty;
-        add_op(res, exn);
-        add_op(res, sel);
-        emit(std::move(res));
+    if (has_top) {
+        cleanup_item_t& top = m_cleanups.back();
+        top.eh_lpad_bb      = lp_bb;
+        top.eh_lpad_frame   = frame_depth;
+        top.eh_lpad_target  = next_bb;
+    } else if (!m_eh_frames.empty()) {
+        m_eh_frames.back().eh_lpad_bb = lp_bb;
     }
 
     m_cur_bb = saved_bb;
@@ -1122,8 +1215,11 @@ u32 lowerer_t::create_landingpad_bb() {
 }
 
 u32 lowerer_t::emit_call_or_invoke(inst_t call_ins, bool can_throw) {
-    if (!can_throw || !need_eh_invoke())
+    if (!can_throw || !need_eh_invoke()
+        || (call_ins.target_id != invalid_id && call_ins.target_id < m_mod.funcs.size()
+            && m_mod.funcs[call_ins.target_id].is_nounwind)) {
         return emit(std::move(call_ins));
+    }
 
     u32 lpad_bb = create_landingpad_bb();
     u32 norm_bb = cur_fn().add_block("inv_ok");
@@ -1159,6 +1255,37 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
 
     func_t& fn      = cur_fn();
     bool    has_vtt = (kind == ctor_kind_t::base) && rec->has_virtual_bases;
+
+    // For classes without virtual bases, C1 (complete) and C2 (base) constructors are ABI-identical:
+    // emit C1 as a 1-call trampoline to C2 so inlining collapses C1 and dead-strip removes duplicate bodies.
+    if (kind == ctor_kind_t::complete && !rec->has_virtual_bases && !fn.sig.is_variadic) {
+        bool all_fwd = true;
+        for (const abi_arg_t& pa : fn.sig.params) {
+            if (pa.kind != abi_kind_t::direct && pa.kind != abi_kind_t::indirect) {
+                all_fwd = false;
+                break;
+            }
+        }
+        if (all_fwd) {
+            u32    c2 = ensure_ctor(ctor, ctor_kind_t::base);
+            inst_t call;
+            call.op        = op_t::call;
+            call.ty        = val_ty_t::void_ty;
+            call.target_id = c2;
+            u32 pidx       = 0u;
+            for (const abi_arg_t& pa : cur_fn().sig.params) {
+                inst_t p;
+                p.op        = op_t::param;
+                p.ty        = (pa.kind == abi_kind_t::direct) ? pa.direct_ty : val_ty_t::ptr;
+                p.target_id = pidx++;
+                add_op(call, emit(std::move(p)));
+            }
+            emit(std::move(call));
+            finish_fn_blocks();
+            return;
+        }
+    }
+
     u32     pidx    = 0u;
 
     {
@@ -1286,7 +1413,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 ci.target_id = cid;
                 add_op(ci, bptr);
                 add_op(ci, sb);
-                emit_call_or_invoke(std::move(ci));
+                emit_call_or_invoke(std::move(ci), vb->copy_ctor->type == nullptr
+                                                       || (vb->copy_ctor->type->flags & tyf_noexcept) == 0);
             } else if (decl_t* vdc = m_tu.record_default_ctor(vb); vdc != nullptr) {
                 lower_construct_at(bptr, vdc, {}, true);
             }
@@ -1343,7 +1471,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 if (sub_vtt != invalid_id)
                     add_op(ci, sub_vtt);
                 add_op(ci, sb);
-                emit_call_or_invoke(std::move(ci));
+                emit_call_or_invoke(std::move(ci), bctor->type == nullptr
+                                                       || (bctor->type->flags & tyf_noexcept) == 0);
             } else if (!b->is_empty && b->size > 0u) {
                 u64 copy_sz = (!b->is_union && b->dsize > 0u) ? b->dsize : b->size;
                 emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, copy_sz), b->align);
@@ -1450,7 +1579,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 cc.target_id = cid;
                 add_op(cc, fptr);
                 add_op(cc, sf);
-                emit_call_or_invoke(std::move(cc));
+                emit_call_or_invoke(std::move(cc), sub_ctor->type == nullptr
+                                                       || (sub_ctor->type->flags & tyf_noexcept) == 0);
             } else if (!(f.type->is_record() && f.type->record != nullptr && f.type->record->is_empty)) {
                 u64 copy_sz = (f.is_no_unique_address && f.type->is_record() && f.type->record != nullptr
                                && f.type->record->dsize > 0u)

@@ -629,10 +629,8 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->insts;
-        if (m_frozen_tmpl_ext.empty())
-            return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.insts : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->insts : nullptr;
     }
 
     template_inst_entry_t* tmpl_frozen_insts(const template_decl_t* t) const noexcept {
@@ -646,9 +644,9 @@ public:
             ent->next = t->insts;
             t->insts  = ent;
         } else {
-            auto& ext = m_frozen_tmpl_ext[t];
-            ent->next = ext.insts;
-            ext.insts = ent;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            ent->next              = ext.insts;
+            ext.insts              = ent;
         }
     }
 
@@ -658,9 +656,9 @@ public:
         if (!t->is_frozen) {
             if (t->insts == ent)
                 t->insts = ent->next;
-        } else if (auto it = m_frozen_tmpl_ext.find(t); it != m_frozen_tmpl_ext.end()) {
-            if (it->second.insts == ent)
-                it->second.insts = ent->next;
+        } else if (frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t); ext != nullptr) {
+            if (ext->insts == ent)
+                ext->insts = ent->next;
         }
     }
 
@@ -669,10 +667,10 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->specs;
-        if (m_frozen_tmpl_ext.empty())
+        if (m_frozen_spec_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.specs : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->specs : nullptr;
     }
 
     template_spec_t* tmpl_frozen_specs(const template_decl_t* t) const noexcept {
@@ -687,9 +685,10 @@ public:
             sp->next = t->specs;
             t->specs = sp;
         } else {
-            auto& ext = m_frozen_tmpl_ext[t];
-            sp->next  = ext.specs;
-            ext.specs = sp;
+            ++m_frozen_spec_count;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            sp->next               = ext.specs;
+            ext.specs              = sp;
         }
     }
 
@@ -698,10 +697,10 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->ool_nested;
-        if (m_frozen_tmpl_ext.empty())
+        if (m_frozen_ool_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.ool_nested : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->ool_nested : nullptr;
     }
 
     template_decl_t* tmpl_local_ool_methods(const template_decl_t* t) const noexcept {
@@ -709,10 +708,10 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->ool_methods;
-        if (m_frozen_tmpl_ext.empty())
+        if (m_frozen_ool_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.ool_methods : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->ool_methods : nullptr;
     }
 
     template_decl_t* tmpl_local_ool_statics(const template_decl_t* t) const noexcept {
@@ -720,10 +719,10 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->ool_statics;
-        if (m_frozen_tmpl_ext.empty())
+        if (m_frozen_ool_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.ool_statics : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->ool_statics : nullptr;
     }
 
     void prepend_tmpl_ool_nested(template_decl_t* t, template_decl_t* ool) {
@@ -733,9 +732,10 @@ public:
             ool->next_overload = t->ool_nested;
             t->ool_nested      = ool;
         } else {
-            auto& ext          = m_frozen_tmpl_ext[t];
-            ool->next_overload = ext.ool_nested;
-            ext.ool_nested     = ool;
+            ++m_frozen_ool_count;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            ool->next_overload     = ext.ool_nested;
+            ext.ool_nested         = ool;
         }
     }
 
@@ -746,9 +746,10 @@ public:
             ool->next_overload = t->ool_methods;
             t->ool_methods     = ool;
         } else {
-            auto& ext          = m_frozen_tmpl_ext[t];
-            ool->next_overload = ext.ool_methods;
-            ext.ool_methods    = ool;
+            ++m_frozen_ool_count;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            ool->next_overload     = ext.ool_methods;
+            ext.ool_methods        = ool;
         }
     }
 
@@ -757,10 +758,10 @@ public:
             return nullptr;
         if (!t->is_frozen)
             return t->guides;
-        if (m_frozen_tmpl_ext.empty())
+        if (m_frozen_guide_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return it != m_frozen_tmpl_ext.end() ? it->second.guides : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return ext != nullptr ? ext->guides : nullptr;
     }
 
     template_decl_t* tmpl_frozen_guides(const template_decl_t* t) const noexcept {
@@ -774,9 +775,10 @@ public:
             gd->next_overload = t->guides;
             t->guides         = gd;
         } else {
-            auto& ext         = m_frozen_tmpl_ext[t];
-            gd->next_overload = ext.guides;
-            ext.guides        = gd;
+            ++m_frozen_guide_count;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            gd->next_overload      = ext.guides;
+            ext.guides             = gd;
         }
     }
 
@@ -787,35 +789,50 @@ public:
             ool->next_overload = t->ool_statics;
             t->ool_statics     = ool;
         } else {
-            auto& ext          = m_frozen_tmpl_ext[t];
-            ool->next_overload = ext.ool_statics;
-            ext.ool_statics    = ool;
+            ++m_frozen_ool_count;
+            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+            ool->next_overload     = ext.ool_statics;
+            ext.ool_statics        = ool;
         }
     }
 
     const frozen_tmpl_ext_t* lookup_frozen_tmpl_def(const template_decl_t* t) const noexcept {
-        if (t == nullptr || !t->is_frozen || m_frozen_tmpl_ext.empty())
+        if (t == nullptr || !t->is_frozen || m_frozen_def_count == 0u)
             return nullptr;
-        auto it = m_frozen_tmpl_ext.find(t);
-        return (it != m_frozen_tmpl_ext.end() && it->second.has_def) ? &it->second : nullptr;
+        const frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t);
+        return (ext != nullptr && ext->has_def) ? ext : nullptr;
     }
 
     void set_frozen_tmpl_def(const template_decl_t* t, const template_decl_t& src) {
         if (t == nullptr)
             return;
         bump_tmpl_def_epoch();
-        auto& ext          = m_frozen_tmpl_ext[t];
-        ext.tok_base       = src.tok_base;
-        ext.tok_len        = src.tok_len;
-        ext.decl_tok_start = src.decl_tok_start;
-        ext.decl_tok_end   = src.decl_tok_end;
-        ext.requires_start = src.requires_start;
-        ext.requires_end   = src.requires_end;
-        ext.decl_seq       = src.decl_seq;
-        ext.params         = src.params;
-        ext.param_count    = src.param_count;
-        ext.has_def        = true;
+        ++m_frozen_def_count;
+        frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
+        ext.tok_base           = src.tok_base;
+        ext.tok_len            = src.tok_len;
+        ext.decl_tok_start     = src.decl_tok_start;
+        ext.decl_tok_end       = src.decl_tok_end;
+        ext.requires_start     = src.requires_start;
+        ext.requires_end       = src.requires_end;
+        ext.decl_seq           = src.decl_seq;
+        ext.params             = src.params;
+        ext.param_count        = src.param_count;
+        ext.has_def            = true;
     }
+
+    bool lookup_shared_concept_cache(const template_decl_t*          concept_d,
+                                     std::span<const template_arg_t> args,
+                                     bool&                           out_sat) const;
+    void store_shared_concept_cache(const template_decl_t*          concept_d,
+                                    std::span<const template_arg_t> args,
+                                    bool                            sat) const;
+    bool lookup_shared_alias_cache(const template_decl_t*          tmpl,
+                                   std::span<const template_arg_t> args,
+                                   type_t*&                        out_ty) const;
+    void store_shared_alias_cache(const template_decl_t*          tmpl,
+                                  std::span<const template_arg_t> args,
+                                  type_t*                         res_ty) const;
 
     // Direct-mapped InstCache & ConceptCache (guarded by XF_VERIFY_MEMO).
     bool lookup_inst_cache(const template_decl_t*          tmpl,
@@ -1102,8 +1119,8 @@ private:
     };
 
     static constexpr std::size_t overload_cache_size = 1024u;
-    static constexpr std::size_t inst_cache_size     = 65536u;
-    static constexpr std::size_t raw_inst_cache_size = 32768u;
+    static constexpr std::size_t inst_cache_size     = 16384u;
+    static constexpr std::size_t raw_inst_cache_size = 4096u;
     static constexpr std::size_t concept_cache_size  = 2048u;
 
     struct paged_binding_table_t {
@@ -1210,13 +1227,77 @@ private:
     mutable std::vector<inst_cache_entry_t>     m_inst_cache;
     mutable std::vector<raw_inst_cache_entry_t> m_raw_inst_cache;
     mutable std::vector<concept_cache_entry_t>  m_concept_cache;
-    bool                                        m_snapshot_mounted = false;
-    bool                                        m_snapshot_bailout = false;
-    std::unordered_map<const ns_decl_t*, ns_decl_t*>              m_frozen_ns_map;
-    std::unordered_map<const template_decl_t*, frozen_tmpl_ext_t> m_frozen_tmpl_ext;
-    std::unordered_set<const decl_t*>                             m_frozen_lazy_active;
-    u32                                                           m_tmpl_def_epoch = 1u;
-    mutable std::unordered_map<const record_decl_t*, u32>         m_frozen_no_def_epoch;
+    struct frozen_ext_slot_t {
+        const template_decl_t* key = nullptr;
+        frozen_tmpl_ext_t*     val = nullptr;
+    };
+
+    frozen_tmpl_ext_t* find_frozen_tmpl_ext(const template_decl_t* t) const noexcept {
+        if (m_frozen_ext_slots.empty())
+            return nullptr;
+        std::size_t mask = m_frozen_ext_slots.size() - 1u;
+        std::size_t idx  = static_cast<std::size_t>(
+                               (reinterpret_cast<uintptr_t>(t) >> 4u) * 0x9e3779b97f4a7c15ULL)
+                         & mask;
+        for (;;) {
+            const frozen_ext_slot_t& s = m_frozen_ext_slots[idx];
+            if (s.key == t)
+                return s.val;
+            if (s.key == nullptr)
+                return nullptr;
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    frozen_tmpl_ext_t& get_or_add_frozen_tmpl_ext(const template_decl_t* t) {
+        if (m_frozen_ext_slots.empty() || (m_frozen_ext_count + 1u) * 2u > m_frozen_ext_slots.size()) {
+            std::size_t                    ncap = m_frozen_ext_slots.empty() ? 128u : m_frozen_ext_slots.size() * 2u;
+            std::vector<frozen_ext_slot_t> nslots(ncap);
+            std::size_t                    nmask = ncap - 1u;
+            for (const frozen_ext_slot_t& old : m_frozen_ext_slots) {
+                if (old.key == nullptr)
+                    continue;
+                std::size_t ni = static_cast<std::size_t>(
+                                     (reinterpret_cast<uintptr_t>(old.key) >> 4u) * 0x9e3779b97f4a7c15ULL)
+                               & nmask;
+                while (nslots[ni].key != nullptr)
+                    ni = (ni + 1u) & nmask;
+                nslots[ni] = old;
+            }
+            m_frozen_ext_slots.swap(nslots);
+        }
+        std::size_t mask = m_frozen_ext_slots.size() - 1u;
+        std::size_t idx  = static_cast<std::size_t>(
+                               (reinterpret_cast<uintptr_t>(t) >> 4u) * 0x9e3779b97f4a7c15ULL)
+                         & mask;
+        for (;;) {
+            frozen_ext_slot_t& s = m_frozen_ext_slots[idx];
+            if (s.key == t)
+                return *s.val;
+            if (s.key == nullptr) {
+                bump_persist_epoch();
+                s.key = t;
+                s.val = m_tu.sema_arena.make<frozen_tmpl_ext_t>();
+                ++m_frozen_ext_count;
+                return *s.val;
+            }
+            idx = (idx + 1u) & mask;
+        }
+    }
+
+    const sema_snapshot_t*                                m_mounted_snap       = nullptr;
+    bool                                                  m_snapshot_mounted   = false;
+    bool                                                  m_snapshot_bailout   = false;
+    std::unordered_map<const ns_decl_t*, ns_decl_t*>      m_frozen_ns_map;
+    std::vector<frozen_ext_slot_t>                        m_frozen_ext_slots;
+    std::size_t                                           m_frozen_ext_count   = 0u;
+    u32                                                   m_frozen_spec_count  = 0u;
+    u32                                                   m_frozen_def_count   = 0u;
+    u32                                                   m_frozen_ool_count   = 0u;
+    u32                                                   m_frozen_guide_count = 0u;
+    std::unordered_set<const decl_t*>                     m_frozen_lazy_active;
+    u32                                                   m_tmpl_def_epoch     = 1u;
+    mutable std::unordered_map<const record_decl_t*, u32> m_frozen_no_def_epoch;
 };
 
 } // namespace xf

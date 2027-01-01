@@ -389,6 +389,7 @@ struct func_t {
     std::string                 comdat;
     std::string                 section;
     bool                        is_declaration = false;
+    bool                        is_nounwind    = false;
     bool                        dso_local      = true;
     u32                         personality_fn = invalid_id; // optional __gxx_personality_v0 func_id
     abi_sig_t                   sig;

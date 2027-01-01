@@ -57,14 +57,20 @@ private:
         kind_t  kind        = kind_t::dtor_obj;
         u32     obj_ptr     = invalid_id;
         decl_t* dtor_decl   = nullptr;
-        u32     scope_depth = 0u;
-        bool    eh_only     = false;
-        bool    is_temp     = false;
+        u32     scope_depth      = 0u;
+        bool    eh_only          = false;
+        bool    is_temp          = false;
+        u32     eh_cleanup_bb    = invalid_id;
+        u32     eh_next_bb       = invalid_id;
+        u32     eh_lpad_bb       = invalid_id;
+        u32     eh_lpad_frame    = ~u32{0};
+        u32     eh_lpad_target   = invalid_id;
     };
 
     struct eh_frame_t {
         u32              scope_depth       = 0u;
         u32              catch_dispatch_bb = invalid_id;
+        u32              eh_lpad_bb        = invalid_id;
         std::vector<u32> catch_globals;
     };
 
@@ -229,8 +235,9 @@ private:
     u32                               m_sret_param   = invalid_id;
     u32                               m_this_val     = invalid_id;
     u32                               m_vtt_val      = invalid_id;
-    u32                               m_exn_slot     = invalid_id;
-    u32                               m_sel_slot     = invalid_id;
+    u32                               m_exn_slot       = invalid_id;
+    u32                               m_sel_slot       = invalid_id;
+    u32                               m_eh_resume_bb   = invalid_id;
     u32                               m_scope_depth  = 0u;
     std::unordered_map<decl_t*, u32>  m_local_slots;
     std::unordered_map<sym_id_t, u32> m_label_bbs;

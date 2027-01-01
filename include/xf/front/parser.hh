@@ -267,7 +267,8 @@ private:
     void    parse_template_decl(std::vector<decl_t*>& out,
                                 record_decl_t*        member_of   = nullptr,
                                 access_t              member_acc  = access_t::pub,
-                                std::vector<template_decl_t*>* out_member_tmpls = nullptr);
+                                std::vector<template_decl_t*>* out_member_tmpls = nullptr,
+                                bool                  is_extern_tmpl = false);
     bool    parse_template_param_list(std::vector<template_param_t>& out_params);
     bool    parse_template_arg_list(std::vector<template_arg_t>& out_args);
     bool    check_param_constraints(const token_t*                    tok_base,

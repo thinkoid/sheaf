@@ -909,32 +909,101 @@ int run_compile(const std::vector<std::string>& args,
     std::vector<tu_outcome_t> outcomes(src_jobs.size());
     const int                 self_rusage_who = (effective_jobs > 1u) ? RUSAGE_THREAD : RUSAGE_SELF;
 
-    // In one-shot batch mode, pre-scan each TU's first `#include` directive so we only pay
-    // snapshot-build cost for headers shared by >= 2 TUs (daemon mode caches every TU).
-    std::vector<bool> job_build_snap(src_jobs.size(), daemon_ctx != nullptr);
+    // In one-shot batch mode, recursively pre-scan each TU's leading `#include` chain (before
+    // the first real token) so we build frozen Sema snapshots for every nested prefix shared by
+    // >= 2 TUs (e.g. `ir.hh`, `type.hh`, `native_common.hh`, `<string>`, `<vector>`, `<atomic>`).
+    std::unordered_map<xf::u64, std::size_t> shared_chain_counts;
     if (shared_sema_cache != nullptr && daemon_ctx == nullptr && src_jobs.size() > 1u) {
-        std::vector<std::string>                     first_incs(src_jobs.size());
-        std::unordered_map<std::string, std::size_t> inc_counts;
-        inc_counts.reserve(src_jobs.size() * 2u);
-        for (std::size_t ji = 0u; ji < src_jobs.size(); ++ji) {
-            std::ifstream ifs(src_jobs[ji].path);
-            std::string   line;
-            for (int ln = 0; ln < 24 && std::getline(ifs, line); ++ln) {
-                std::size_t pos = line.find_first_not_of(" \t");
-                if (pos == std::string::npos || line[pos] != '#')
-                    continue;
-                std::size_t p2 = line.find_first_not_of(" \t", pos + 1u);
-                if (p2 == std::string::npos || line.compare(p2, 7u, "include") != 0)
-                    continue;
-                std::string norm = line.substr(p2);
-                first_incs[ji]   = norm;
-                ++inc_counts[norm];
-                break;
+        const xf::u64 base_chain_seed = has_image
+                                            ? xf::hash_u64(base_cli_digest ^ base_dialect_flags ^ img_ptr->stdlib_hash())
+                                            : 0u;
+        shared_chain_counts.reserve(src_jobs.size() * 16u);
+        auto resolve_local_hdr = [&](const fs::path& cur_dir, const std::string& inc_name) -> std::string {
+            std::error_code ec;
+            fs::path        cand = cur_dir / inc_name;
+            if (fs::is_regular_file(cand, ec)) {
+                fs::path can = fs::weakly_canonical(cand, ec);
+                return ec ? cand.string() : can.string();
             }
-        }
+            for (const std::string& d : base_pp_cfg.include_dirs) {
+                cand = fs::path(d) / inc_name;
+                if (fs::is_regular_file(cand, ec)) {
+                    fs::path can = fs::weakly_canonical(cand, ec);
+                    return ec ? cand.string() : can.string();
+                }
+            }
+            return {};
+        };
+        auto scan_leading = [&](auto&& self, const fs::path& fpath, int depth,
+                                std::unordered_set<std::string>& seen, xf::u64& chain_h,
+                                std::unordered_set<xf::u64>& tu_chains) -> void {
+            if (depth > 8)
+                return;
+            std::ifstream ifs(fpath);
+            if (!ifs)
+                return;
+            fs::path    cur_dir = fpath.parent_path();
+            std::string line;
+            bool        in_block_comment = false;
+            while (std::getline(ifs, line)) {
+                std::size_t pos = line.find_first_not_of(" \t\r");
+                if (pos == std::string::npos)
+                    continue;
+                if (in_block_comment) {
+                    if (line.find("*/", pos) != std::string::npos)
+                        in_block_comment = false;
+                    continue;
+                }
+                if (line.compare(pos, 2u, "//") == 0)
+                    continue;
+                if (line.compare(pos, 2u, "/*") == 0) {
+                    if (line.find("*/", pos + 2u) == std::string::npos)
+                        in_block_comment = true;
+                    continue;
+                }
+                if (line[pos] != '#')
+                    break;
+                std::size_t p2 = line.find_first_not_of(" \t", pos + 1u);
+                if (p2 == std::string::npos)
+                    continue;
+                if (line.compare(p2, 6u, "pragma") == 0)
+                    continue;
+                if (line.compare(p2, 7u, "include") != 0)
+                    break;
+                std::size_t q0 = line.find_first_of("<\"", p2 + 7u);
+                if (q0 == std::string::npos)
+                    break;
+                char        open_ch  = line[q0];
+                char        close_ch = (open_ch == '<') ? '>' : '"';
+                std::size_t q1       = line.find(close_ch, q0 + 1u);
+                if (q1 == std::string::npos)
+                    break;
+                std::string name = line.substr(q0 + 1u, q1 - q0 - 1u);
+                if (open_ch == '<') {
+                    std::string tag = "<" + name + ">";
+                    if (!seen.insert(tag).second)
+                        continue;
+                    chain_h = xf::hash_u64(chain_h ^ (xf::hash_str(name) ^ 0x517cc1b727220a95ULL));
+                    tu_chains.insert(chain_h);
+                } else {
+                    std::string canon = resolve_local_hdr(cur_dir, name);
+                    if (canon.empty())
+                        break;
+                    if (!seen.insert(canon).second)
+                        continue;
+                    self(self, fs::path(canon), depth + 1, seen, chain_h, tu_chains);
+                    chain_h = xf::hash_u64(chain_h ^ (xf::hash_str(canon) ^ 0xbb67ae8584caa73bULL));
+                    tu_chains.insert(chain_h);
+                }
+            }
+        };
         for (std::size_t ji = 0u; ji < src_jobs.size(); ++ji) {
-            if (!first_incs[ji].empty() && inc_counts[first_incs[ji]] >= 2u)
-                job_build_snap[ji] = true;
+            std::unordered_set<std::string> seen;
+            std::unordered_set<xf::u64>     tu_chains;
+            xf::u64                         ch = base_chain_seed;
+            scan_leading(scan_leading, fs::path(src_jobs[ji].path), 0, seen, ch, tu_chains);
+            for (xf::u64 h : tu_chains)
+                ++shared_chain_counts[h];
         }
     }
 
@@ -1155,34 +1224,50 @@ int run_compile(const std::vector<std::string>& args,
 
         if (shared_sema_cache != nullptr && tu_is_cpp && pp.stdlib_state_clean() && toks.size() > 1u) {
             struct snap_cand_t {
-                std::size_t end_tok = 0u;
-                xf::u64     key     = 0u;
+                std::size_t end_tok    = 0u;
+                xf::u64     key        = 0u;
+                xf::u64     chain_hash = 0u;
+                bool        shared     = false;
             };
-            snap_cand_t cands[3]{};
-            std::size_t ncand = 0u;
-            auto add_cand = [&](std::size_t end_tok, xf::u64 h, xf::u64 tag) {
-                if (end_tok < 25000u || end_tok >= toks.size() || h == 0u)
+            std::vector<snap_cand_t> cands;
+            cands.reserve(20u);
+            auto add_cand = [&](std::size_t end_tok, xf::u64 h, xf::u64 tag, xf::u64 chain_h, bool is_shared) {
+                if (end_tok < 20000u || end_tok >= toks.size() || h == 0u)
                     return;
-                for (std::size_t ci = 0u; ci < ncand; ++ci) {
-                    if (cands[ci].end_tok == end_tok)
+                for (const auto& c : cands) {
+                    if (c.end_tok == end_tok)
                         return;
                 }
-                cands[ncand++] = snap_cand_t{
+                cands.push_back(snap_cand_t{
                     end_tok,
                     xf::hash_u64(base_dialect_flags ^ h ^ tag ^ (static_cast<xf::u64>(end_tok) * 0x9e3779b97f4a7c15ULL)),
-                };
+                    chain_h,
+                    is_shared,
+                });
             };
             if (daemon_ctx != nullptr)
-                add_cand(pp.all_includes_end_tok(), pp.all_includes_hash(), 0xA11u);
-            add_cand(pp.first_include_end_tok(), pp.first_include_hash(), 0xF15u);
-            add_cand(pp.stdlib_prefix_end_tok(), pp.stdlib_prefix_hash(), 0x57Du);
+                add_cand(pp.all_includes_end_tok(), pp.all_includes_hash(), 0xA11u, 0u, true);
+            // Add nested leading `#include` boundaries deepest-first so we always mount the longest shared prefix.
+            auto pcands = pp.prefix_candidates();
+            for (std::size_t ri = pcands.size(); ri > 0u; --ri) {
+                const auto& pc = pcands[ri - 1u];
+                bool        sh = (daemon_ctx != nullptr);
+                if (!sh) {
+                    auto cit = shared_chain_counts.find(pc.chain_hash);
+                    sh       = (cit != shared_chain_counts.end() && cit->second >= 2u);
+                }
+                add_cand(pc.end_tok, pc.key_hash, 0xC4Au, pc.chain_hash, sh);
+            }
+            add_cand(pp.first_include_end_tok(), pp.first_include_hash(), 0xF15u, 0u, daemon_ctx != nullptr);
+            add_cand(pp.stdlib_prefix_end_tok(), pp.stdlib_prefix_hash(), 0x57Du, 0u, daemon_ctx != nullptr);
 
-            // Probe cache (or wait if a peer thread is already building the matching prefix snapshot).
-            bool do_build = false;
+            // Probe cache (or wait if a peer thread is already building a matching prefix snapshot).
+            bool        do_build   = false;
+            std::size_t build_idx  = 0u;
             {
                 std::unique_lock<std::mutex> lk(shared_sema_cache->mu);
                 auto find_ready = [&]() -> bool {
-                    for (std::size_t ci = 0u; ci < ncand; ++ci) {
+                    for (std::size_t ci = 0u; ci < cands.size(); ++ci) {
                         auto sit = shared_sema_cache->snaps.find(cands[ci].key);
                         if (sit != shared_sema_cache->snaps.end() && sit->second != nullptr
                             && sit->second->valid && sit->second->prefix_tok_count == cands[ci].end_tok
@@ -1193,9 +1278,9 @@ int run_compile(const std::vector<std::string>& args,
                     }
                     return false;
                 };
-                if (!find_ready() && ncand > 0u) {
+                if (!find_ready() && !cands.empty()) {
                     xf::u64 wait_key = 0u;
-                    for (std::size_t ci = 0u; ci < ncand; ++ci) {
+                    for (std::size_t ci = 0u; ci < cands.size(); ++ci) {
                         if (shared_sema_cache->in_flight.contains(cands[ci].key)) {
                             wait_key = cands[ci].key;
                             break;
@@ -1210,16 +1295,23 @@ int run_compile(const std::vector<std::string>& args,
                 }
                 if (mounted_snap != nullptr) {
                     shared_sema_cache->hits.fetch_add(1u, std::memory_order_relaxed);
-                } else if (ncand > 0u && job_build_snap[job_i]
+                } else if (!cands.empty()
                            && (shared_sema_cache->snaps.size() + shared_sema_cache->in_flight.size())
                                   < shared_sema_cache_t::max_snaps) {
-                    shared_sema_cache->in_flight.insert(cands[0].key);
-                    do_build = true;
+                    // Build the deepest prefix candidate shared by >= 2 TUs (or deepest in daemon mode).
+                    for (std::size_t ci = 0u; ci < cands.size(); ++ci) {
+                        if (cands[ci].shared) {
+                            build_idx = ci;
+                            shared_sema_cache->in_flight.insert(cands[ci].key);
+                            do_build = true;
+                            break;
+                        }
+                    }
                 }
             }
             if (do_build) {
                 shared_sema_cache->misses.fetch_add(1u, std::memory_order_relaxed);
-                const snap_cand_t& bc = cands[0];
+                const snap_cand_t& bc = cands[build_idx];
                 xf::interner_base_view_t xfi_bv = has_image ? img_ptr->interner_base() : xf::interner_base_view_t{};
                 auto built = xf::build_sema_snapshot(
                     bc.key,
@@ -1241,6 +1333,21 @@ int run_compile(const std::vector<std::string>& args,
 
             if (mounted_snap != nullptr && mounted_snap->valid && mounted_snap->prefix_tok_count < toks.size()) {
                 post_interner.attach_base(mounted_snap->interner_img.view());
+#ifdef XF_VERIFY_MEMO
+                assert(mounted_snap->prefix_toks.size() == mounted_snap->prefix_tok_count + 1u
+                       && "XF_VERIFY_MEMO: snapshot prefix_toks size mismatch");
+                for (std::size_t pi = 0u; pi < mounted_snap->prefix_tok_count; ++pi) {
+                    const xf::token_t& a = toks[pi];
+                    const xf::token_t& b = mounted_snap->prefix_toks[pi];
+                    assert(a.kind == b.kind && a.flags == b.flags && a.len == b.len
+                           && "XF_VERIFY_MEMO: snapshot prefix token mismatch");
+                    if (a.sym != xf::sym_invalid || b.sym != xf::sym_invalid) {
+                        assert(a.sym != xf::sym_invalid && b.sym != xf::sym_invalid
+                               && interner.view(a.sym) == post_interner.view(b.sym)
+                               && "XF_VERIFY_MEMO: snapshot prefix symbol mismatch");
+                    }
+                }
+#endif
                 xf::u32 base_lim = interner.base_size();
                 sym_remap.assign(interner.size() + 1u, xf::sym_invalid);
                 std::size_t suff_len = toks.size() - mounted_snap->prefix_tok_count;

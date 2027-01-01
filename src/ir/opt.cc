@@ -1227,9 +1227,8 @@ u32 run_const_and_copy_prop(func_t& fn) {
                         case op_t::sdiv: {
                             i64 sa = sext_int(av, ity);
                             i64 sc = sext_int(cv, ity);
-                            i64 mn = -(i64{1} << (w - 1u));
-                            if (sc != 0 && !(w == 64u ? (sa == std::numeric_limits<i64>::min() && sc == -1)
-                                                      : (sa == mn && sc == -1))) {
+                            i64 mn = (w == 64u) ? std::numeric_limits<i64>::min() : -(i64{1} << (w - 1u));
+                            if (sc != 0 && !(sa == mn && sc == -1)) {
                                 make_const_int_inplace(fn.insts[iid], static_cast<u64>(sa / sc));
                                 continue;
                             }
@@ -1238,9 +1237,8 @@ u32 run_const_and_copy_prop(func_t& fn) {
                         case op_t::srem: {
                             i64 sa = sext_int(av, ity);
                             i64 sc = sext_int(cv, ity);
-                            i64 mn = -(i64{1} << (w - 1u));
-                            if (sc != 0 && !(w == 64u ? (sa == std::numeric_limits<i64>::min() && sc == -1)
-                                                      : (sa == mn && sc == -1))) {
+                            i64 mn = (w == 64u) ? std::numeric_limits<i64>::min() : -(i64{1} << (w - 1u));
+                            if (sc != 0 && !(sa == mn && sc == -1)) {
                                 make_const_int_inplace(fn.insts[iid], static_cast<u64>(sa % sc));
                                 continue;
                             }
@@ -3318,6 +3316,162 @@ bool inline_call_site(func_t&                        caller,
     return true;
 }
 
+bool inline_tiny_invoke_site(func_t&                       caller,
+                             const func_t&                 callee,
+                             u32                           call_bb,
+                             std::size_t                   call_pos,
+                             std::unordered_map<u32, u32>& round_rep) {
+    if (callee.blocks.size() != 1u || callee.blocks[0u].insts.empty()
+        || callee.insts[callee.blocks[0u].insts.back()].op != op_t::ret) {
+        return false;
+    }
+    if (callee.sig.ret.kind == abi_kind_t::coerce)
+        return false;
+
+    u32              inv_iid  = caller.blocks[call_bb].insts[call_pos];
+    inst_t           inv_copy = caller.insts[inv_iid];
+    if (inv_copy.op != op_t::invoke || call_pos + 1u != caller.blocks[call_bb].insts.size())
+        return false;
+    u32              norm_bb  = inv_copy.bb_true();
+    u32              lpad_bb  = inv_copy.bb_false();
+    auto             raw_cops = caller.inst_ops(inv_copy);
+    std::vector<u32> call_ops(raw_cops.begin(), raw_cops.end());
+    if (!round_rep.empty()) {
+        for (u32& v : call_ops) {
+            for (auto it = round_rep.find(v); it != round_rep.end() && it->second != v; it = round_rep.find(v))
+                v = it->second;
+        }
+    }
+
+    bool has_sret_ret = (callee.sig.ret.kind == abi_kind_t::sret);
+    std::vector<const abi_arg_t*> non_ignore_params;
+    non_ignore_params.reserve(callee.sig.params.size());
+    for (const abi_arg_t& p : callee.sig.params) {
+        if (p.kind == abi_kind_t::coerce || p.kind == abi_kind_t::byval)
+            return false;
+        if (p.kind != abi_kind_t::ignore)
+            non_ignore_params.push_back(&p);
+    }
+
+    std::size_t expected_ops = non_ignore_params.size() + (has_sret_ret ? 1u : 0u);
+    if (call_ops.size() < expected_ops)
+        return false;
+    if (has_sret_ret && caller.insts[call_ops[0]].ty != val_ty_t::ptr)
+        return false;
+
+    const auto& cinsts  = callee.blocks[0u].insts;
+    std::size_t call_k  = cinsts.size();
+    u32         ncalls  = 0u;
+    for (std::size_t i = 0u; i < cinsts.size(); ++i) {
+        const inst_t& cins = callee.insts[cinsts[i]];
+        if (cins.op == op_t::alloca_op)
+            return false;
+        if (cins.op == op_t::param) {
+            std::size_t cop = static_cast<std::size_t>(cins.target_id);
+            if (cop >= call_ops.size() || caller.insts[call_ops[cop]].ty != cins.ty)
+                return false;
+        } else if (cins.op == op_t::call) {
+            ++ncalls;
+            call_k = i;
+        }
+    }
+    if (ncalls != 1u || call_k >= cinsts.size())
+        return false;
+
+    std::vector<u32> val_map(callee.insts.size(), invalid_id);
+    std::vector<u32> pre_insts;
+    std::vector<u32> tmp_ops;
+    pre_insts.reserve(call_k + 1u);
+
+    auto clone_one = [&](u32 ciid, u32 dst_bb, bool make_invoke, u32 inv_norm_bb) -> u32 {
+        const inst_t& cins   = callee.insts[ciid];
+        inst_t        cloned = cins;
+        cloned.clear_ops();
+        if (cloned.op != op_t::call && cloned.op != op_t::invoke)
+            cloned.set_extra(invalid_id, 0u);
+        if (make_invoke) {
+            cloned.op = op_t::invoke;
+            cloned.set_bb_true(inv_norm_bb);
+            cloned.set_bb_false(lpad_bb);
+        }
+        u32 diid = alloc_detached_inst(caller, dst_bb, cloned);
+        val_map[ciid] = diid;
+        auto src_ops  = callee.inst_ops(cins);
+        if (!src_ops.empty()) {
+            tmp_ops.clear();
+            tmp_ops.reserve(src_ops.size());
+            for (u32 op : src_ops)
+                tmp_ops.push_back(val_map[op]);
+            caller.set_ops(caller.insts[diid], tmp_ops);
+        }
+        return diid;
+    };
+
+    for (u32 ciid : cinsts) {
+        const inst_t& cins = callee.insts[ciid];
+        if (cins.op == op_t::param)
+            val_map[ciid] = call_ops[cins.target_id];
+    }
+
+    for (std::size_t i = 0u; i < call_k; ++i) {
+        u32           ciid = cinsts[i];
+        const inst_t& cins = callee.insts[ciid];
+        if (cins.op == op_t::param)
+            continue;
+        pre_insts.push_back(clone_one(ciid, call_bb, false, invalid_id));
+    }
+
+    // Check whether any non-param, non-ret instruction appears after the single call.
+    bool has_post = false;
+    for (std::size_t i = call_k + 1u; i + 1u < cinsts.size(); ++i) {
+        if (callee.insts[cinsts[i]].op != op_t::param) {
+            has_post = true;
+            break;
+        }
+    }
+
+    u32 post_bb     = has_post ? caller.add_block(std::string{}) : norm_bb;
+    u32 new_inv_iid = clone_one(cinsts[call_k], call_bb, true, post_bb);
+    pre_insts.push_back(new_inv_iid);
+
+    auto& bi_vec = caller.blocks[call_bb].insts;
+    bi_vec.pop_back(); // remove old invoke
+    bi_vec.insert(bi_vec.end(), pre_insts.begin(), pre_insts.end());
+
+    if (has_post) {
+        for (std::size_t i = call_k + 1u; i + 1u < cinsts.size(); ++i) {
+            u32           ciid = cinsts[i];
+            const inst_t& cins = callee.insts[ciid];
+            if (cins.op == op_t::param) {
+                val_map[ciid] = call_ops[cins.target_id];
+                continue;
+            }
+            caller.blocks[post_bb].insts.push_back(clone_one(ciid, post_bb, false, invalid_id));
+        }
+        inst_t br;
+        br.op = op_t::br;
+        br.ty = val_ty_t::void_ty;
+        br.set_bb_true(norm_bb);
+        caller.append_inst(post_bb, br);
+
+        for (u32 iid : caller.blocks[norm_bb].insts) {
+            inst_t& ins = caller.insts[iid];
+            if (ins.op != op_t::phi)
+                break;
+            for (phi_incoming_t& inc : caller.phi_in(ins)) {
+                if (inc.block_id == call_bb)
+                    inc.block_id = post_bb;
+            }
+        }
+    }
+
+    const inst_t& ret_ins = callee.insts[cinsts.back()];
+    if (callee.sig.ret.kind == abi_kind_t::direct && ret_ins.op_count() > 0u)
+        round_rep[inv_iid] = val_map[callee.inst_op(ret_ins, 0u)];
+
+    return true;
+}
+
 void pre_inline_clean(func_t& fn) {
     u32 c = 0u;
     if (fn.blocks.size() > 1u)
@@ -3331,6 +3485,8 @@ void pre_inline_clean(func_t& fn) {
     if (c > 0u)
         compact_func(fn);
 }
+
+void strip_dead_funcs(module_t& mod);
 
 u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threads) {
     u32              nf = static_cast<u32>(mod.funcs.size());
@@ -3365,11 +3521,127 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
         pre_inline_clean(mod.funcs[clean_fids[idx]]);
     });
 
+    // Convert `invoke` to provably-nounwind callees into `call + br norm_bb` and simplify dead
+    // landingpads so leaf C++ helpers (`size()`, `data()`, `__annotate_shrink()`, destructors, etc.)
+    // inline cleanly inside EH-cleanup functions.
+    auto lower_nounwind_invokes = [&]() {
+        std::vector<u8> nounwind(nf, 0u);
+        for (u32 fid = 0u; fid < nf; ++fid) {
+            if (mod.funcs[fid].is_nounwind)
+                nounwind[fid] = 1u;
+        }
+        for (int iter = 0; iter < 3; ++iter) {
+            bool any_new = false;
+            for (u32 fid = 0u; fid < nf; ++fid) {
+                if (nounwind[fid])
+                    continue;
+                const func_t& fn = mod.funcs[fid];
+                if (fn.is_declaration || fn.blocks.empty() || fn.personality_fn != invalid_id)
+                    continue;
+                bool ok = true;
+                for (const block_t& b : fn.blocks) {
+                    for (u32 iid : b.insts) {
+                        const inst_t& ins = fn.insts[iid];
+                        if (ins.op == op_t::invoke || ins.op == op_t::resume || ins.op == op_t::landingpad) {
+                            ok = false;
+                            break;
+                        }
+                        if (ins.op == op_t::call) {
+                            if (ins.target_id == invalid_id || ins.target_id >= nf || !nounwind[ins.target_id]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!ok)
+                        break;
+                }
+                if (ok) {
+                    nounwind[fid] = 1u;
+                    any_new       = true;
+                }
+            }
+            if (!any_new)
+                break;
+        }
+
+        std::vector<u32> eh_fids;
+        eh_fids.reserve(nf);
+        for (u32 fid = 0u; fid < nf; ++fid) {
+            if (!mod.funcs[fid].is_declaration && !mod.funcs[fid].blocks.empty()
+                && mod.funcs[fid].personality_fn != invalid_id) {
+                eh_fids.push_back(fid);
+            }
+        }
+        if (!eh_fids.empty()) {
+            thread_pool_t::global().parallel_for(eh_fids.size(), n_threads, [&](std::size_t idx) {
+                func_t& fn       = mod.funcs[eh_fids[idx]];
+                bool    modified = false;
+                for (u32 bi = 0u; bi < fn.blocks.size(); ++bi) {
+                    block_t& bb = fn.blocks[bi];
+                    if (bb.insts.empty())
+                        continue;
+                    u32     term_id = bb.insts.back();
+                    inst_t& term    = fn.insts[term_id];
+                    if (term.op != op_t::invoke || term.target_id == invalid_id
+                        || term.target_id >= nf || !nounwind[term.target_id]) {
+                        continue;
+                    }
+                    u32 norm_bb = term.bb_true();
+                    u32 lpad_bb = term.bb_false();
+                    if (lpad_bb >= fn.blocks.size())
+                        continue;
+                    bool lpad_has_phi = false;
+                    for (u32 liid : fn.blocks[lpad_bb].insts) {
+                        if (fn.insts[liid].op == op_t::phi) {
+                            lpad_has_phi = true;
+                            break;
+                        }
+                    }
+                    if (lpad_has_phi)
+                        continue;
+                    term.op = op_t::call;
+                    term.set_bb_true(invalid_id);
+                    term.set_bb_false(invalid_id);
+                    inst_t br;
+                    br.op = op_t::br;
+                    br.ty = val_ty_t::void_ty;
+                    br.set_bb_true(norm_bb);
+                    u32 br_id = alloc_detached_inst(fn, bi, std::move(br));
+                    fn.blocks[bi].insts.push_back(br_id);
+                    modified = true;
+                }
+                if (modified) {
+                    run_simplify_cfg(fn);
+                    bool any_eh = false;
+                    for (const block_t& b : fn.blocks) {
+                        for (u32 iid : b.insts) {
+                            op_t op = fn.insts[iid].op;
+                            if (op == op_t::invoke || op == op_t::landingpad || op == op_t::resume) {
+                                any_eh = true;
+                                break;
+                            }
+                        }
+                        if (any_eh)
+                            break;
+                    }
+                    if (!any_eh)
+                        fn.personality_fn = invalid_id;
+                }
+            });
+        }
+    };
+    lower_nounwind_invokes();
+
     u32 total_inlined = 0u;
 
-    // Two snapshot waves so nested C++ wrappers (e.g. cur() -> vector::operator[] -> __begin_ptr())
-    // inline into callees first and then into hot callers.
-    for (int wave = 0; wave < 2; ++wave) {
+    // Three snapshot waves: waves 0-1 run budgeted inlining + free tiny leaves/wrappers; wave 2
+    // collapses remaining multi-layer libc++ tiny leaves & 1-call wrappers (destroy_at, allocator_traits).
+    for (int wave = 0; wave < 3; ++wave) {
+        if (wave > 0)
+            strip_dead_funcs(mod);
+        if (wave == 1)
+            lower_nounwind_invokes();
         if (wave > 0) {
             call_counts.assign(nf, 0u);
             for (const func_t& fn : mod.funcs) {
@@ -3386,9 +3658,29 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
         }
 
         std::vector<u8> eligible(nf, 0u);
+        std::vector<u8> tiny_free(nf, 0u);
         for (u32 fid = 0u; fid < nf; ++fid) {
-            if (call_counts[fid] > 0u && is_inline_eligible(mod.funcs[fid], call_counts[fid]))
-                eligible[fid] = 1u;
+            if (call_counts[fid] > 0u && is_inline_eligible(mod.funcs[fid], call_counts[fid])) {
+                const func_t& cf = mod.funcs[fid];
+                bool is_tiny_free = false;
+                if (cf.blocks.size() == 1u && cf.insts.size() <= 10u) {
+                    u32  ncalls    = 0u;
+                    bool has_alloc = false;
+                    for (u32 iid : cf.blocks[0u].insts) {
+                        op_t op = cf.insts[iid].op;
+                        if (op == op_t::call || op == op_t::invoke)
+                            ++ncalls;
+                        else if (op == op_t::alloca_op)
+                            has_alloc = true;
+                    }
+                    if (!has_alloc && ncalls <= 1u)
+                        is_tiny_free = true;
+                }
+                if (wave >= 2 && !is_tiny_free)
+                    continue;
+                eligible[fid]  = 1u;
+                tiny_free[fid] = is_tiny_free ? 1u : 0u;
+            }
         }
 
         std::vector<func_t> snapshots;
@@ -3474,25 +3766,37 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
 
             u32 local_inlined = 0u;
 
-            for (int round = 0; round < 2 && growth_budget > 0u; ++round) {
+            for (int round = 0; round < 2; ++round) {
                 std::vector<u8>              in_loop_bb = compute_loop_blocks(caller);
                 bool                         did_one    = false;
                 std::unordered_map<u32, u32> round_rep;
-                for (u32 bi = 0u; bi < caller.blocks.size() && growth_budget > 0u; ++bi) {
+                for (u32 bi = 0u; bi < caller.blocks.size(); ++bi) {
                     const bool bb_in_loop = (bi < in_loop_bb.size() && in_loop_bb[bi] != 0u);
                     const u32  site_limit = bb_in_loop ? max_callee_loop : max_callee_cold;
                     for (std::size_t pos = 0u; pos < caller.blocks[bi].insts.size(); ) {
                         u32           iid = caller.blocks[bi].insts[pos];
                         const inst_t& ins = caller.insts[iid];
-                        if (ins.op != op_t::call || ins.target_id == invalid_id
+                        if ((ins.op != op_t::call && ins.op != op_t::invoke) || ins.target_id == invalid_id
                             || ins.target_id == fid || !eligible[ins.target_id]) {
                             ++pos;
                             continue;
                         }
                         u32           callee_fid = ins.target_id;
                         const func_t& callee     = snapshots[snap_idx[callee_fid]];
-                        if (callee.insts.size() > growth_budget || callee.insts.size() > site_limit
-                            || (!bb_in_loop && cold_leaf_only && callee.blocks.size() > 1u)) {
+                        const bool    is_tiny    = (tiny_free[callee_fid] != 0u);
+                        if (ins.op == op_t::invoke) {
+                            if (is_tiny && inline_tiny_invoke_site(caller, callee, bi, pos, round_rep)) {
+                                per_caller_callees[idx].push_back(callee_fid);
+                                ++local_inlined;
+                                did_one = true;
+                                break; // invoke was terminator of block bi
+                            }
+                            ++pos;
+                            continue;
+                        }
+                        if (!is_tiny
+                            && (callee.insts.size() > growth_budget || callee.insts.size() > site_limit
+                                || (!bb_in_loop && cold_leaf_only && callee.blocks.size() > 1u))) {
                             ++pos;
                             continue;
                         }
@@ -3500,7 +3804,8 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
                         std::size_t next_pos = pos;
                         if (inline_call_site(caller, callee, bi, pos, round_rep, split_bb, next_pos)) {
                             per_caller_callees[idx].push_back(callee_fid);
-                            growth_budget -= static_cast<u32>(callee.insts.size());
+                            if (!is_tiny)
+                                growth_budget -= static_cast<u32>(callee.insts.size());
                             ++local_inlined;
                             did_one = true;
                             if (split_bb)
@@ -3546,59 +3851,85 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
     return total_inlined;
 }
 
-// Strip unreachable internal functions and inlined-away linkonce_odr functions.
-void strip_dead_funcs(module_t& mod, const std::vector<u8>& was_inlined) {
+// Strip unreachable internal and linkonce_odr functions and globals (ISO C++ / Itanium ABI:
+// linkonce_odr definitions are discardable whenever no external/weak_odr root references them).
+void strip_dead_funcs(module_t& mod) {
     u32              nf = static_cast<u32>(mod.funcs.size());
-    std::vector<u8>  live(nf, 0u);
-    std::vector<u32> work;
+    u32              ng = static_cast<u32>(mod.globals.size());
+    std::vector<u8>  live_fn(nf, 0u);
+    std::vector<u8>  live_gl(ng, 0u);
+    std::vector<u32> fn_work;
+    std::vector<u32> gl_work;
 
-    auto mark = [&](u32 fid) {
-        if (fid < nf && !live[fid]) {
-            live[fid] = 1u;
-            work.push_back(fid);
+    auto mark_fn = [&](u32 fid) {
+        if (fid < nf && !live_fn[fid]) {
+            live_fn[fid] = 1u;
+            fn_work.push_back(fid);
+        }
+    };
+    auto mark_gl = [&](u32 gid) {
+        if (gid < ng && !live_gl[gid]) {
+            live_gl[gid] = 1u;
+            gl_work.push_back(gid);
         }
     };
 
     for (u32 fid = 0u; fid < nf; ++fid) {
         const func_t& fn = mod.funcs[fid];
-        if (!fn.is_declaration && fn.linkage != linkage_t::internal
-            && !(fn.linkage == linkage_t::linkonce_odr && fid < was_inlined.size() && was_inlined[fid])) {
-            mark(fid);
-        }
+        if (!fn.is_declaration && fn.linkage != linkage_t::internal && fn.linkage != linkage_t::linkonce_odr)
+            mark_fn(fid);
     }
     for (u32 cid : mod.global_ctors)
-        mark(cid);
-    for (const global_t& g : mod.globals) {
-        if (g.is_declaration)
-            continue;
-        for (const reloc_t& r : g.relocs) {
-            if (r.is_func)
-                mark(r.target_id);
-        }
+        mark_fn(cid);
+    for (u32 gid = 0u; gid < ng; ++gid) {
+        const global_t& g = mod.globals[gid];
+        if (!g.is_declaration && g.linkage != linkage_t::internal && g.linkage != linkage_t::linkonce_odr)
+            mark_gl(gid);
     }
 
-    while (!work.empty()) {
-        u32           fid = work.back();
-        const func_t& fn  = mod.funcs[fid];
-        work.pop_back();
-        if (fn.is_declaration)
-            continue;
-        if (fn.personality_fn != invalid_id)
-            mark(fn.personality_fn);
-        for (const block_t& b : fn.blocks) {
-            for (u32 iid : b.insts) {
-                const inst_t& ins = fn.insts[iid];
-                if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
-                    && ins.target_id != invalid_id) {
-                    mark(ins.target_id);
+    while (!fn_work.empty() || !gl_work.empty()) {
+        while (!fn_work.empty()) {
+            u32           fid = fn_work.back();
+            const func_t& fn  = mod.funcs[fid];
+            fn_work.pop_back();
+            if (fn.is_declaration)
+                continue;
+            if (fn.personality_fn != invalid_id)
+                mark_fn(fn.personality_fn);
+            for (const block_t& b : fn.blocks) {
+                for (u32 iid : b.insts) {
+                    const inst_t& ins = fn.insts[iid];
+                    if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
+                        && ins.target_id != invalid_id) {
+                        mark_fn(ins.target_id);
+                    } else if ((ins.op == op_t::global_addr || ins.op == op_t::eh_typeid)
+                               && ins.target_id != invalid_id) {
+                        mark_gl(ins.target_id);
+                    } else if (ins.op == op_t::landingpad) {
+                        for (u32 cg : fn.catch_globals(ins))
+                            mark_gl(cg);
+                    }
                 }
+            }
+        }
+        while (!gl_work.empty()) {
+            u32             gid = gl_work.back();
+            const global_t& g   = mod.globals[gid];
+            gl_work.pop_back();
+            if (g.is_declaration)
+                continue;
+            for (const reloc_t& r : g.relocs) {
+                if (r.is_func)
+                    mark_fn(r.target_id);
+                else
+                    mark_gl(r.target_id);
             }
         }
     }
 
     for (u32 fid = 0u; fid < nf; ++fid) {
         func_t& fn = mod.funcs[fid];
-        if (!fn.is_declaration && !live[fid]
+        if (!fn.is_declaration && !live_fn[fid]
             && (fn.linkage == linkage_t::internal || fn.linkage == linkage_t::linkonce_odr)) {
             fn.is_declaration = true;
             fn.linkage        = linkage_t::external;
@@ -3610,6 +3941,17 @@ void strip_dead_funcs(module_t& mod, const std::vector<u8>& was_inlined) {
             fn.phi_pool.clear();
             fn.switch_pool.clear();
             fn.catch_pool.clear();
+        }
+    }
+    for (u32 gid = 0u; gid < ng; ++gid) {
+        global_t& g = mod.globals[gid];
+        if (!g.is_declaration && !live_gl[gid]
+            && (g.linkage == linkage_t::internal || g.linkage == linkage_t::linkonce_odr)) {
+            g.is_declaration = true;
+            g.linkage        = linkage_t::external;
+            g.comdat.clear();
+            g.init_bytes.clear();
+            g.relocs.clear();
         }
     }
 }
@@ -4183,7 +4525,7 @@ u32 run_module_inline_and_strip(module_t& mod, u32 threads) {
     }
     std::vector<u8> was_inlined;
     u32             inlined = run_targeted_inline(mod, was_inlined, threads);
-    strip_dead_funcs(mod, was_inlined);
+    strip_dead_funcs(mod);
 
     return inlined;
 }
@@ -4210,7 +4552,7 @@ opt_stats_t optimize_module(module_t& mod, const opt_options_t& opts) {
     if (opts.opt_level >= 2u) {
         std::vector<u8> was_inlined;
         total.inlined_calls = run_targeted_inline(mod, was_inlined, n_threads);
-        strip_dead_funcs(mod, was_inlined);
+        strip_dead_funcs(mod);
     }
 
     // 2. Collect defined functions and fan out per-function SSA optimization in parallel.
@@ -4226,6 +4568,9 @@ opt_stats_t optimize_module(module_t& mod, const opt_options_t& opts) {
     thread_pool_t::global().parallel_for(def_fids.size(), n_threads, [&](std::size_t idx) {
         per_fn[idx] = optimize_func_single(mod.funcs[def_fids[idx]], opts.opt_level);
     });
+
+    if (opts.opt_level >= 2u)
+        strip_dead_funcs(mod);
 
     for (const opt_stats_t& s : per_fn) {
         total.sroa_splits      += s.sroa_splits;

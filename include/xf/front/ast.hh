@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xf/front/type.hh"
@@ -15,6 +16,7 @@ namespace xf {
 struct expr_t;
 struct stmt_t;
 struct decl_t;
+struct token_t;
 
 enum class expr_kind_t : u8 {
     error_ex = 0,
@@ -503,6 +505,7 @@ struct ns_member_t {
 struct ns_hash_slot_t {
     sym_id_t         name   = sym_invalid;
     decl_t*          decl   = nullptr;
+    decl_t*          tag    = nullptr;
     ns_decl_t*       sub_ns = nullptr;
     template_decl_t* tmpl   = nullptr;
 };
@@ -608,6 +611,14 @@ struct tu_t {
         type_t*      deduced_type    = nullptr;
     };
 
+    struct extern_tmpl_decl_t {
+        const token_t* tok_base  = nullptr;
+        u32            tok_len   = 0;
+        u32            tok_start = 0;
+        u32            tok_end   = 0;
+        ns_decl_t*     ns        = nullptr;
+    };
+
     arena_t                     sema_arena;
     arena_t                     ast_arena;
     type_system_t               types;
@@ -620,6 +631,34 @@ struct tu_t {
     std::unordered_map<const decl_t*, expr_t*>         frozen_var_inits;
     std::unordered_map<const decl_t*, u16>             frozen_var_storage;
     std::unordered_map<const record_decl_t*, decl_t*>  frozen_default_ctors;
+    std::unordered_set<const record_decl_t*>           extern_tmpl_records;
+    std::unordered_set<const decl_t*>                  extern_tmpl_funcs;
+    std::vector<extern_tmpl_decl_t>                    extern_tmpl_decls;
+
+    void mark_extern_tmpl_record(const record_decl_t* r) {
+        if (r != nullptr) {
+            extern_tmpl_records.insert(r);
+            if (r->frozen_orig != nullptr)
+                extern_tmpl_records.insert(r->frozen_orig);
+        }
+    }
+
+    bool is_extern_tmpl_record(const record_decl_t* r) const noexcept {
+        if (r == nullptr || extern_tmpl_records.empty())
+            return false;
+        if (extern_tmpl_records.contains(r))
+            return true;
+        return r->frozen_orig != nullptr && extern_tmpl_records.contains(r->frozen_orig);
+    }
+
+    void mark_extern_tmpl_func(const decl_t* d) {
+        if (d != nullptr)
+            extern_tmpl_funcs.insert(d);
+    }
+
+    bool is_extern_tmpl_func(const decl_t* d) const noexcept {
+        return d != nullptr && !extern_tmpl_funcs.empty() && extern_tmpl_funcs.contains(d);
+    }
 
     explicit tu_t(bool char_is_signed = false, bool is_cpp = false)
         : types(sema_arena, char_is_signed),

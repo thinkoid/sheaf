@@ -239,6 +239,7 @@ std::shared_ptr<const sema_snapshot_t> build_sema_snapshot(
         if (ns->hash_slots != nullptr) {
             for (u32 i = 0u; i < ns->hash_cap; ++i) {
                 freeze_decl(ns->hash_slots[i].decl, snap->tu->types);
+                freeze_decl(ns->hash_slots[i].tag, snap->tu->types);
                 freeze_tmpl(ns->hash_slots[i].tmpl, snap->tu->types);
             }
         }

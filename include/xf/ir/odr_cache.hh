@@ -52,6 +52,7 @@ struct odr_func_t {
     std::string                 section;
     bool                        is_declaration = false;
     bool                        dso_local      = true;
+    bool                        is_nounwind    = false;
     u32                         personality_fn = invalid_id;
     odr_abi_sig_t               sig;
     std::vector<block_t>        blocks;
@@ -92,6 +93,7 @@ struct odr_func_ref_t {
     std::string   name;
     odr_abi_sig_t sig;
     bool          was_odr_def = false;
+    bool          is_nounwind = false;
 };
 
 struct odr_global_ref_t {

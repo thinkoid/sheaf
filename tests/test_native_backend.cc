@@ -123,7 +123,7 @@ module_t make_stress_module(arch_t arch) {
     // COMDAT global.
     global_t cg;
     cg.name       = "comdat_val";
-    cg.linkage    = linkage_t::linkonce_odr;
+    cg.linkage    = linkage_t::weak_odr;
     cg.comdat     = "comdat_val";
     cg.align      = 8u;
     cg.byte_size  = 8u;
@@ -133,7 +133,7 @@ module_t make_stress_module(arch_t arch) {
     // High-pressure + phi-swap function in a COMDAT group.
     func_t fn;
     fn.name    = "pressure_and_swap";
-    fn.linkage = linkage_t::linkonce_odr;
+    fn.linkage = linkage_t::weak_odr;
     fn.comdat  = "pressure_and_swap";
     fn.sig.ret.kind      = abi_kind_t::direct;
     fn.sig.ret.direct_ty = val_ty_t::i64;

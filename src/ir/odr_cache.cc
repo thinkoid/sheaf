@@ -88,6 +88,7 @@ odr_func_t to_odr_func(const func_t& f) {
     r.section        = f.section;
     r.is_declaration = f.is_declaration;
     r.dso_local      = f.dso_local;
+    r.is_nounwind    = f.is_nounwind;
     r.personality_fn = f.personality_fn;
     r.sig            = to_odr_abi_sig(f.sig);
     r.blocks         = f.blocks;
@@ -108,6 +109,7 @@ std::string dump_func_impl(const FuncT&    fn,
     os << fn.name << "|L" << static_cast<u32>(fn.linkage)
        << "|V" << static_cast<u32>(fn.visibility)
        << "|C" << fn.comdat
+       << "|N" << (fn.is_nounwind ? 1 : 0)
        << "|P" << (fn.personality_fn != invalid_id ? resolve_fn(fn.personality_fn) : std::string_view{})
        << "|S";
     dump_abi_sig(os, fn.sig);
@@ -366,7 +368,8 @@ void odr_cache_t::publish_from_module(const module_t&                           
                 return it->second;
             u32           nid = static_cast<u32>(ent->ref_funcs.size());
             const func_t& cf  = mod.funcs[old_fid];
-            ent->ref_funcs.push_back(odr_func_ref_t{cf.name, to_odr_abi_sig(cf.sig), !cf.is_declaration});
+            ent->ref_funcs.push_back(odr_func_ref_t{cf.name, to_odr_abi_sig(cf.sig),
+                                                    !cf.is_declaration, cf.is_nounwind});
             fn_remap[old_fid] = nid;
             return nid;
         };
@@ -507,6 +510,7 @@ func_t odr_to_func(const odr_func_t& f, u32 fid) {
     r.section        = f.section;
     r.is_declaration = f.is_declaration;
     r.dso_local      = f.dso_local;
+    r.is_nounwind    = f.is_nounwind;
     r.personality_fn = f.personality_fn;
     r.sig            = odr_to_abi_sig(f.sig);
     r.blocks         = f.blocks;
@@ -522,7 +526,7 @@ func_t odr_to_func(const odr_func_t& f, u32 fid) {
 namespace {
 
 constexpr char k_odr_magic[8] = {'X', 'F', 'O', 'D', 'R', 'C', '0', '2'};
-constexpr u32  k_odr_version  = 3u;
+constexpr u32  k_odr_version  = 4u;
 
 struct odr_writer_t {
     std::vector<u8> buf;
@@ -696,6 +700,7 @@ bool odr_cache_t::save_file(const std::string& path) const {
         w.w_str(f.section);
         w.w_u8(f.is_declaration ? 1u : 0u);
         w.w_u8(f.dso_local ? 1u : 0u);
+        w.w_u8(f.is_nounwind ? 1u : 0u);
         w.w_u32(f.personality_fn);
         w.w_abi_sig(f.sig);
 
@@ -739,6 +744,7 @@ bool odr_cache_t::save_file(const std::string& path) const {
             w.w_str(rf.name);
             w.w_abi_sig(rf.sig);
             w.w_u8(rf.was_odr_def ? 1u : 0u);
+            w.w_u8(rf.is_nounwind ? 1u : 0u);
         }
 
         w.w_u32(static_cast<u32>(e.ref_globals.size()));
@@ -818,6 +824,7 @@ std::size_t odr_cache_t::load_file(const std::string& path) {
         f.section         = r.r_str();
         f.is_declaration  = r.r_u8() != 0u;
         f.dso_local       = r.r_u8() != 0u;
+        f.is_nounwind     = r.r_u8() != 0u;
         f.personality_fn  = r.r_u32();
         f.sig             = r.r_abi_sig();
 
@@ -859,6 +866,7 @@ std::size_t odr_cache_t::load_file(const std::string& path) {
             rf.name        = r.r_str();
             rf.sig         = r.r_abi_sig();
             rf.was_odr_def = r.r_u8() != 0u;
+            rf.is_nounwind = r.r_u8() != 0u;
             ent->ref_funcs.push_back(std::move(rf));
         }
 

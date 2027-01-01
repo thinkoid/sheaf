@@ -543,6 +543,98 @@ void test_reg_pressure_licm_and_gvn() {
     assert(c1_count == 2u);
 }
 
+void test_linkonce_odr_dead_strip_and_invoke_inline() {
+    module_t mod;
+
+    // External callee that may throw.
+    func_t ext;
+    ext.name           = "ext_work";
+    ext.is_declaration = true;
+    ext.sig            = sig_i32_to_i32();
+    u32 ext_fid        = mod.add_func(std::move(ext));
+
+    func_t pers;
+    pers.name           = "__gxx_personality_v0";
+    pers.is_declaration = true;
+    pers.sig            = sig_i32_to_i32();
+    u32 pers_fid        = mod.add_func(std::move(pers));
+
+    // Tiny linkonce_odr 1-call wrapper called only via invoke -> should inline into caller and strip!
+    func_t wrap;
+    wrap.name    = "_Z11tiny_helperi";
+    wrap.linkage = linkage_t::linkonce_odr;
+    wrap.comdat  = wrap.name;
+    wrap.sig     = sig_i32_to_i32();
+    {
+        u32    b0 = wrap.add_block("entry");
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32    vx = wrap.append_inst(b0, p);
+        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = ext_fid; cl.add_inline_op(vx);
+        u32    vr = wrap.append_inst(b0, cl);
+        inst_t rt; rt.op = op_t::ret; rt.add_inline_op(vr);
+        wrap.append_inst(b0, rt);
+    }
+    u32 wrap_fid = mod.add_func(std::move(wrap));
+
+    // Unreferenced weak_odr must NOT be stripped (explicit instantiation export).
+    func_t weak_exp;
+    weak_exp.name    = "_Z11weak_exporti";
+    weak_exp.linkage = linkage_t::weak_odr;
+    weak_exp.comdat  = weak_exp.name;
+    weak_exp.sig     = sig_i32_to_i32();
+    {
+        u32    b0 = weak_exp.add_block("entry");
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32    vx = weak_exp.append_inst(b0, p);
+        inst_t rt; rt.op = op_t::ret; rt.add_inline_op(vx);
+        weak_exp.append_inst(b0, rt);
+    }
+    u32 weak_fid = mod.add_func(std::move(weak_exp));
+
+    // External caller invoking tiny_helper.
+    func_t caller;
+    caller.name           = "caller_with_eh";
+    caller.personality_fn = pers_fid;
+    caller.sig            = sig_i32_to_i32();
+    {
+        u32    b0   = caller.add_block("entry");
+        u32    b_ok = caller.add_block("ok");
+        u32    b_lp = caller.add_block("lpad");
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32    vx = caller.append_inst(b0, p);
+        inst_t inv; inv.op = op_t::invoke; inv.ty = val_ty_t::i32; inv.target_id = wrap_fid;
+        inv.add_inline_op(vx); inv.set_bbs(b_ok, b_lp);
+        u32    vr = caller.append_inst(b0, inv);
+
+        inst_t rt; rt.op = op_t::ret; rt.add_inline_op(vr);
+        caller.append_inst(b_ok, rt);
+
+        inst_t lp; lp.op = op_t::landingpad; lp.ty = val_ty_t::ptr; lp.set_lp_cleanup(true);
+        u32    exn = caller.append_inst(b_lp, lp);
+        inst_t sel; sel.op = op_t::eh_selector; sel.ty = val_ty_t::i32; sel.add_inline_op(exn);
+        u32    sv = caller.append_inst(b_lp, sel);
+        inst_t res; res.op = op_t::resume; res.set_inline_ops(exn, sv);
+        caller.append_inst(b_lp, res);
+    }
+    u32 caller_fid = mod.add_func(std::move(caller));
+
+    check_verified(mod, "linkonce_strip_before");
+    opt_options_t oo;
+    oo.opt_level = 2u;
+    optimize_module(mod, oo);
+    check_verified(mod, "linkonce_strip_after");
+
+    // tiny_helper was inlined through invoke and dead-stripped; caller now invokes ext_work directly.
+    assert(mod.funcs[wrap_fid].is_declaration && mod.funcs[wrap_fid].blocks.empty());
+    assert(!mod.funcs[weak_fid].is_declaration && !mod.funcs[weak_fid].blocks.empty());
+    bool invokes_ext = false;
+    for (const inst_t& ins : mod.funcs[caller_fid].insts) {
+        if (ins.op == op_t::invoke && ins.target_id == ext_fid)
+            invokes_ext = true;
+    }
+    assert(invokes_ext);
+}
+
 } // namespace
 
 int main() {
@@ -552,6 +644,7 @@ int main() {
     test_empty_loop_elim();
     test_tail_rec_elim();
     test_reg_pressure_licm_and_gvn();
+    test_linkonce_odr_dead_strip_and_invoke_inline();
     std::cout << "test_opt: OK\n";
 
     return 0;

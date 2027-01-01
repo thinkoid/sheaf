@@ -408,6 +408,62 @@ void test_compiler_builtins() {
     assert(ok);
 }
 
+void test_extern_template_suppression() {
+    parse_res_t p;
+    bool        ok = p.parse(R"(
+        template <class T>
+        struct Holder {
+            T v;
+            virtual ~Holder();
+            T heavy(T a);
+            inline T light(T a) { return v + a; }
+        };
+        template <class T>
+        Holder<T>::~Holder() {}
+        template <class T>
+        T Holder<T>::heavy(T a) { return v + a * 2; }
+
+        template <class T>
+        T free_fn(T a) { return a + 1; }
+
+        extern template struct Holder<int>;
+        template long free_fn<long>(long);
+
+        int use_int(Holder<int>& h) { return h.heavy(3) + h.light(4); }
+    )");
+    if (!ok)
+        std::cerr << p.err_stream.str() << "\n";
+    assert(ok);
+
+    xf::ir::module_t mod = xf::ir::lower_tu(p.tu, p.interner, p.diag);
+    assert(!p.diag.has_errors());
+    assert(xf::ir::verify(mod).ok);
+
+    bool found_int_heavy_decl = false;
+    bool found_int_light_def  = false;
+    bool found_long_free_w    = false;
+    for (const xf::ir::func_t& f : mod.funcs) {
+        if (f.name.find("HolderIiE5heavy") != std::string::npos) {
+            assert(f.is_declaration);
+            found_int_heavy_decl = true;
+        }
+        if (f.name.find("HolderIiE5light") != std::string::npos) {
+            assert(!f.is_declaration);
+            found_int_light_def = true;
+        }
+        if (f.name.find("free_fnIlE") != std::string::npos) {
+            assert(!f.is_declaration && f.linkage == xf::ir::linkage_t::weak_odr);
+            found_long_free_w = true;
+        }
+    }
+    assert(found_int_heavy_decl && found_int_light_def && found_long_free_w);
+
+    for (const xf::ir::global_t& g : mod.globals) {
+        if (g.name.find("_ZTV6HolderIiE") != std::string::npos)
+            assert(g.is_declaration);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -418,6 +474,7 @@ int main() {
     test_concepts_and_subsumption();
     test_spaceship_and_cxx23_features();
     test_compiler_builtins();
+    test_extern_template_suppression();
     std::cout << "test_templates: all assertions passed\n";
     return 0;
 }

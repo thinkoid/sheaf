@@ -49,22 +49,30 @@ struct shared_pp_cache_t {
         macro_def_t def;
     };
 
+    struct prefix_cand_t {
+        std::size_t end_tok    = 0u;
+        u64         key_hash   = 0u;
+        u64         chain_hash = 0u;
+    };
+
     struct xfi_replay_t {
-        u64                        state_hash        = 0u;
-        sym_id_t                   header_sym        = sym_invalid;
+        u64                        state_hash            = 0u;
+        sym_id_t                   header_sym            = sym_invalid;
         std::string                disk_path;
-        u32                        base_lim          = 0u;
+        u32                        base_lim              = 0u;
         std::vector<std::string>   extra_syms;
         std::vector<token_t>       tokens;
         std::vector<macro_delta_t> macros;
         std::vector<sym_id_t>      pragma_once;
         std::vector<std::string>   pragma_once_paths;
-        u64                        image_hits        = 0u;
-        u64                        guard_skips       = 0u;
-        u64                        end_state_hash    = 0u;
-        std::size_t                stdlib_end_rel    = 0u;
-        u64                        stdlib_state_hash = 0u;
-        bool                       emitted_non_sys   = false;
+        u64                        image_hits            = 0u;
+        u64                        guard_skips           = 0u;
+        u64                        end_state_hash        = 0u;
+        u64                        end_prefix_chain_hash = 0u;
+        std::vector<prefix_cand_t> rel_prefix_cands;
+        std::size_t                stdlib_end_rel        = 0u;
+        u64                        stdlib_state_hash     = 0u;
+        bool                       emitted_non_sys       = false;
     };
 
     bool                                                                 enable_disk_cache = false;
@@ -127,6 +135,7 @@ public:
     u64         first_include_hash() const noexcept { return m_first_include_hash; }
     std::size_t all_includes_end_tok() const noexcept { return m_all_includes_end_tok; }
     u64         all_includes_hash() const noexcept { return m_all_includes_hash; }
+    std::span<const shared_pp_cache_t::prefix_cand_t> prefix_candidates() const noexcept { return m_prefix_cands; }
 
 private:
     struct cond_frame_t {
@@ -292,9 +301,17 @@ private:
     bool                                                 m_replay_tainted        = false;
     bool                                                 m_replay_fatal          = false;
     u64                                                  m_clean_state_hash      = 0u;
+    u64                                                  m_emitted_depth_mask    = 0u;
+    u64                                                  m_prefix_chain_hash     = 0u;
+    std::vector<shared_pp_cache_t::prefix_cand_t>        m_prefix_cands;
     std::shared_ptr<shared_pp_cache_t::xfi_replay_t>     m_rec_replay;
 
     void mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept;
+    void clear_child_emitted_depth() noexcept {
+        if (m_include_depth + 1u < 64u)
+            m_emitted_depth_mask &= ~(u64{1} << (m_include_depth + 1u));
+    }
+    void record_prefix_step(u64 step_hash, std::size_t out_size);
 };
 
 // Format a preprocessed token stream into valid C/C++ text (for `-E`).

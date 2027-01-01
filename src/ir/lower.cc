@@ -314,11 +314,11 @@ bool is_in_anon_ns(const ns_decl_t* ns) noexcept {
 bool lowerer_t::is_root_func(const decl_t* d) const noexcept {
     if (d == nullptr || d->kind != decl_kind_t::func_decl)
         return false;
-    if (d->is_deleted() || d->is_pure())
+    if (d->is_deleted() || d->is_pure() || m_tu.is_extern_tmpl_func(d))
         return false;
     if (m_tu.fn_body(d) == nullptr && !d->is_defaulted())
         return false;
-    if ((d->cxx_flags & df_explicit_inst) != 0)
+    if ((m_tu.fn_cxx_flags(d) & df_explicit_inst) != 0)
         return true;
 
     // Internal-linkage functions (static, anonymous namespace, lambdas) are never roots;
@@ -496,7 +496,11 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     auto        nit    = m_func_by_name.find(name);
     if (nit != m_func_by_name.end()) {
         u32  fid     = nit->second;
-        bool has_def = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
+        if (d->is_dtor() || (d->type != nullptr && (d->type->flags & tyf_noexcept) != 0))
+            m_mod.funcs[fid].is_nounwind = true;
+        bool has_def = !m_tu.is_extern_tmpl_func(d)
+                    && (m_tu.fn_body(d) != nullptr || d->is_defaulted()
+                        || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
         if (has_def) {
             m_mod.funcs[fid].is_declaration = false;
             m_mod.funcs[fid].sig            = classify_decl_sig(d);
@@ -510,8 +514,8 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     }
 
     // Resolve unmerged forward declaration against a same-TU definition if one exists.
-    if (m_tu.fn_body(d) == nullptr && !d->is_defaulted() && (m_tu.fn_cxx_flags(d) & df_odr_cached) == 0
-        && d->name != sym_invalid) {
+    if (!m_tu.is_extern_tmpl_func(d) && m_tu.fn_body(d) == nullptr && !d->is_defaulted()
+        && (m_tu.fn_cxx_flags(d) & df_odr_cached) == 0 && d->name != sym_invalid) {
         auto dit = m_defined_funcs_by_sym.find(d->name);
         if (dit != m_defined_funcs_by_sym.end()) {
             for (decl_t* cand : dit->second) {
@@ -523,23 +527,31 @@ u32 lowerer_t::ensure_func(decl_t* d) {
         }
     }
 
-    bool   has_def = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
+    bool   is_ext_tmpl = m_tu.is_extern_tmpl_func(d);
+    bool   has_def     = !is_ext_tmpl
+                      && (m_tu.fn_body(d) != nullptr || d->is_defaulted()
+                          || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     func_t fn;
     fn.name           = name;
     fn.is_declaration = !has_def;
+    fn.is_nounwind    = d->is_dtor() || (d->type != nullptr && (d->type->flags & tyf_noexcept) != 0);
     fn.sig            = classify_decl_sig(d);
 
     bool in_anon_ns = is_in_anon_ns(d->parent_ns)
                    || (d->parent_rec != nullptr && is_in_anon_ns(d->parent_rec->parent_ns));
     bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
 
-    if (((d->storage & sc_static) != 0 && !d->is_method()) || in_anon_ns
+    if (is_ext_tmpl) {
+        fn.linkage = linkage_t::external;
+    } else if (((d->storage & sc_static) != 0 && !d->is_method()) || in_anon_ns
         || (d->parent_rec != nullptr && d->parent_rec->is_lambda)) {
         fn.linkage = linkage_t::internal;
     } else if (m_tu.cpp_mode && ((d->storage & sc_inline) != 0 || (d->cxx_flags & df_in_class_defined) != 0
                                  || (d->cxx_flags & df_is_template_inst) != 0 || d->is_constexpr()
                                  || is_tmpl_mem)) {
-        fn.linkage = linkage_t::linkonce_odr;
+        fn.linkage = ((m_tu.fn_cxx_flags(d) & df_explicit_inst) != 0)
+                         ? linkage_t::weak_odr
+                         : linkage_t::linkonce_odr;
         if (!fn.is_declaration)
             fn.comdat = name;
     } else {
@@ -1621,8 +1633,10 @@ lowerer_t::lval_t lowerer_t::lower_lval(const expr_t* e) {
         u32 base_p = e->base_conv.operand->type->is_pointer()
                          ? lower_expr(e->base_conv.operand)
                          : lower_lval(e->base_conv.operand).addr;
-        u32 adj_p  = emit_gep_bytes(base_p, emit_const_int(val_ty_t::i64,
-                                                           static_cast<u64>(-e->base_conv.offset)));
+        u32 adj_p  = (e->base_conv.offset == 0)
+                         ? base_p
+                         : emit_gep_bytes(base_p, emit_const_int(val_ty_t::i64,
+                                                                 static_cast<u64>(-e->base_conv.offset)));
         return lval_t{adj_p, e->type, nullptr, false};
     }
 
@@ -3813,9 +3827,10 @@ void lowerer_t::reset_fn_state(u32 fid, type_t* ret_ty) {
     m_sret_param  = invalid_id;
     m_this_val    = invalid_id;
     m_vtt_val     = invalid_id;
-    m_exn_slot    = invalid_id;
-    m_sel_slot    = invalid_id;
-    m_scope_depth = 0u;
+    m_exn_slot     = invalid_id;
+    m_sel_slot     = invalid_id;
+    m_eh_resume_bb = invalid_id;
+    m_scope_depth  = 0u;
     m_local_slots.clear();
     m_label_bbs.clear();
     m_break_stack.clear();
@@ -3877,6 +3892,8 @@ void lowerer_t::install_odr_entry(u32 fid, const odr_entry_t& ent) {
         u32                   cfid;
         if (it != m_func_by_name.end()) {
             cfid = it->second;
+            if (rf.is_nounwind)
+                m_mod.funcs[cfid].is_nounwind = true;
             if (rf.was_odr_def && !m_lowered_funcs.contains(cfid)) {
                 if (auto sub = m_odr_cache->lookup_by_sym(rf.name, m_odr_lookup_digest, m_odr_dialect_flags)) {
                     m_lowered_funcs.insert(cfid);
@@ -3889,6 +3906,7 @@ void lowerer_t::install_odr_entry(u32 fid, const odr_entry_t& ent) {
             stub.name           = rf.name;
             stub.sig            = odr_to_abi_sig(rf.sig);
             stub.is_declaration = true;
+            stub.is_nounwind    = rf.is_nounwind;
             stub.linkage        = linkage_t::external;
             cfid                = m_mod.add_func(std::move(stub));
             m_func_by_name[rf.name] = cfid;
@@ -3931,6 +3949,7 @@ void lowerer_t::install_odr_entry(u32 fid, const odr_entry_t& ent) {
             ins.sig_id = local_sigs[ins.sig_id];
     }
 
+    fn.is_nounwind   = fn.is_nounwind || m_mod.funcs[fid].is_nounwind;
     m_mod.funcs[fid] = std::move(fn);
 }
 
@@ -3971,6 +3990,10 @@ void lowerer_t::verify_odr_cache_hits(const module_t& mod) const {
             continue;
         std::string fresh_dump  = canonical_func_dump(mod.funcs[fid], mod);
         std::string cached_dump = canonical_entry_dump(*ent);
+        if (fresh_dump != cached_dump) {
+            std::fprintf(stderr, "XF_VERIFY_MEMO ODR mismatch for %s:\n--- FRESH ---\n%s\n--- CACHED ---\n%s\n",
+                         mod.funcs[fid].name.c_str(), fresh_dump.c_str(), cached_dump.c_str());
+        }
         assert(fresh_dump == cached_dump && "XF_VERIFY_MEMO: cross-TU ODR IR cache mismatch");
     }
 #else

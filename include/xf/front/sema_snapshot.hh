@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <utility>
 #include <vector>
@@ -13,6 +16,45 @@
 #include "xf/support/types.hh"
 
 namespace xf {
+
+struct shared_tmpl_arg_t {
+    tmpl_arg_kind_t kind        = tmpl_arg_kind_t::type_arg;
+    bool            is_unsigned = false;
+    type_t*         type        = nullptr;
+    union {
+        i64              ival;
+        template_decl_t* tmpl;
+    };
+    shared_tmpl_arg_t() noexcept : ival(0) {}
+};
+
+struct shared_concept_entry_t {
+    u64                    key       = 0;
+    const template_decl_t* concept_d = nullptr;
+    u8                     argc      = 0;
+    bool                   satisfied = false;
+    shared_tmpl_arg_t      args[4]{};
+};
+
+struct shared_alias_entry_t {
+    u64                    key      = 0;
+    const template_decl_t* tmpl     = nullptr;
+    type_t*                res_type = nullptr;
+    u8                     argc     = 0;
+    shared_tmpl_arg_t      args[4]{};
+};
+
+struct shared_tmpl_cache_t {
+    static constexpr std::size_t num_shards = 16u;
+    struct shard_t {
+        std::mutex                          mu;
+        std::vector<shared_concept_entry_t> concepts;
+        std::vector<shared_alias_entry_t>   aliases;
+    };
+    std::array<shard_t, num_shards> shards;
+    std::atomic<u64>                concept_hits{0u};
+    std::atomic<u64>                alias_hits{0u};
+};
 
 struct sema_snapshot_t {
     u64                                                      prefix_key       = 0;
@@ -34,7 +76,13 @@ struct sema_snapshot_t {
     std::vector<std::pair<const void*, u32>>                 scoped_anon_next;
     std::vector<decl_t*>                                     pending_lazy_methods;
     std::vector<sema_t::pending_func_tmpl_t>                 pending_func_tmpls;
+    std::vector<const record_decl_t*>                        extern_tmpl_records;
+    std::vector<const decl_t*>                               extern_tmpl_funcs;
+    std::vector<tu_t::extern_tmpl_decl_t>                    extern_tmpl_decls;
     std::vector<ns_decl_t*>                                  all_namespaces;
+    std::vector<std::pair<u32, inst_cache_entry_t>>          saved_inst_cache;
+    std::vector<std::pair<u32, concept_cache_entry_t>>       saved_concept_cache;
+    mutable shared_tmpl_cache_t                              shared_tmpl_cache;
     bool                                                     valid            = false;
 
     sema_snapshot_t() = default;
