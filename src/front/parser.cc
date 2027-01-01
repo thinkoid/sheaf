@@ -318,53 +318,14 @@ void parser_t::sync_to_stmt_or_semi() noexcept {
         advance();
 }
 
-bool parser_t::is_type_qualifier(sym_id_t s) const noexcept {
-    return s == sym_kw_const || s == m_syms.s___const || s == m_syms.s___const__
-        || s == sym_kw_volatile || s == m_syms.s___volatile || s == m_syms.s___volatile__
-        || s == sym_kw_restrict || s == m_syms.s___restrict || s == m_syms.s___restrict__
-        || s == m_syms.s_Atomic;
-}
-
-bool parser_t::is_storage_spec(sym_id_t s) const noexcept {
-    if (s == sym_kw_typedef || s == sym_kw_extern || s == sym_kw_static
-        || s == sym_kw_register
-        || s == sym_kw_inline || s == m_syms.s___inline || s == m_syms.s___inline__
-        || s == sym_kw_thread_local || s == m_syms.s_Thread_local
-        || s == m_syms.s_Noreturn) {
-        return true;
-    }
-    if (!cpp_mode() && s == sym_kw_auto)
-        return true;
-    if (cpp_mode() && (s == sym_kw_mutable || s == sym_kw_virtual || s == sym_kw_explicit
-                       || s == sym_kw_constexpr || s == sym_kw_consteval || s == sym_kw_constinit)) {
-        return true;
-    }
-    return false;
-}
-
 bool parser_t::is_type_spec_start() const noexcept {
     if (kind() != tok_kind_t::ident)
         return false;
 
     sym_id_t s = cur().sym;
 
-    if (s == sym_kw_void || s == sym_kw_char || s == sym_kw_short || s == sym_kw_int
-        || s == sym_kw_long || s == sym_kw_signed || s == m_syms.s___signed || s == m_syms.s___signed__
-        || s == sym_kw_unsigned || s == sym_kw_float || s == sym_kw_double
-        || s == sym_kw_bool || s == m_syms.s_Bool || s == sym_kw_struct || s == sym_kw_union
-        || s == sym_kw_enum || s == m_syms.s_Float32 || s == m_syms.s_Float64 || s == m_syms.s_Float128
-        || s == m_syms.s_Float32x || s == m_syms.s_Float64x || s == m_syms.s___int128
-        || s == m_syms.s___int128_t || s == m_syms.s___uint128_t || s == m_syms.s___builtin_va_list
-        || s == m_syms.s_typeof || s == m_syms.s___typeof || s == m_syms.s___typeof__ || s == m_syms.s_Complex) {
+    if ((m_sema.kw_flags(s) & kwf_type_spec) != 0u)
         return true;
-    }
-
-    if (cpp_mode() && (s == sym_kw_class || s == sym_kw_auto || s == sym_kw_decltype
-                       || s == sym_kw_typename
-                       || s == sym_kw_wchar_t || s == sym_kw_char8_t
-                       || s == sym_kw_char16_t || s == sym_kw_char32_t)) {
-        return true;
-    }
 
     if (cpp_mode() && m_sema.builtin_type_xform(s) != builtin_type_xform_t::none)
         return true;
@@ -373,12 +334,14 @@ bool parser_t::is_type_spec_start() const noexcept {
         // Local variable/parameter shadows enclosing class templates and types (`while (value >= 100)`).
         if (m_sema.is_local_value_name(s))
             return false;
-        if (template_decl_t* td = m_sema.lookup_template(s)) {
-            if (td->kind == tmpl_kind_t::class_tmpl || td->kind == tmpl_kind_t::alias_tmpl)
-                return true;
-            if (td->kind == tmpl_kind_t::concept_decl
-                && (peek_sym(sym_kw_auto) || peek().kind == tok_kind_t::less)) {
-                return true;
+        if (m_sema.maybe_template_name(s)) {
+            if (template_decl_t* td = m_sema.lookup_template(s)) {
+                if (td->kind == tmpl_kind_t::class_tmpl || td->kind == tmpl_kind_t::alias_tmpl)
+                    return true;
+                if (td->kind == tmpl_kind_t::concept_decl
+                    && (peek_sym(sym_kw_auto) || peek().kind == tok_kind_t::less)) {
+                    return true;
+                }
             }
         }
     }
@@ -387,26 +350,24 @@ bool parser_t::is_type_spec_start() const noexcept {
 }
 
 bool parser_t::is_decl_spec_start() const noexcept {
-    if (kind() == tok_kind_t::l_bracket && peek().kind == tok_kind_t::l_bracket)
-        return true;
-
-    if (cpp_mode() && kind() == tok_kind_t::colon_colon)
-        return true;
-
-    if (kind() != tok_kind_t::ident)
-        return false;
-
-    sym_id_t s = cur().sym;
-    if (s == m_syms.s___extension__ || s == m_syms.s___attribute || s == m_syms.s___attribute__
-        || s == sym_kw_alignas || s == m_syms.s_Alignas
-        || s == sym_kw_static_assert || s == m_syms.s_Static_assert) {
-        return true;
+    tok_kind_t k = kind();
+    if (k == tok_kind_t::ident) {
+        sym_id_t s  = cur().sym;
+        u8       kf = m_sema.kw_flags(s);
+        if ((kf & (kwf_storage | kwf_qual | kwf_type_spec | kwf_decl_extra)) != 0u)
+            return true;
+        if (cpp_mode() && peek().kind == tok_kind_t::colon_colon && m_sema.is_namespace_name(s))
+            return true;
+        return is_type_spec_start();
     }
 
-    if (cpp_mode() && peek().kind == tok_kind_t::colon_colon && m_sema.is_namespace_name(s))
+    if (k == tok_kind_t::l_bracket && peek().kind == tok_kind_t::l_bracket)
         return true;
 
-    return is_storage_spec(s) || is_type_qualifier(s) || is_type_spec_start();
+    if (cpp_mode() && k == tok_kind_t::colon_colon)
+        return true;
+
+    return false;
 }
 
 bool parser_t::try_parse_paren_type_name(type_t*& out_ty) {
@@ -1646,7 +1607,7 @@ parser_t::declarator_res_t parser_t::parse_declarator(type_t* base_type,
                 // Out-of-line member definition `Ret Outer::Inner::fn(Params...)` sees enclosing classes' nested types!
                 bool pushed_qual_cls = (cpp_mode() && found_qual.rec != nullptr
                                         && m_sema.current_class() != found_qual.rec);
-                std::vector<record_decl_t*> saved_qual_cls;
+                sema_t::class_stack_t saved_qual_cls;
                 if (pushed_qual_cls)
                     saved_qual_cls = m_sema.swap_class_stack(found_qual.rec);
 
@@ -3763,7 +3724,9 @@ expr_t* parser_t::parse_ternary_expr() {
 }
 
 expr_t* parser_t::parse_binary_expr(int min_prec) {
-    expr_t* lhs = cpp_mode() ? parse_pm_expr() : parse_cast_expr();
+    expr_t* lhs = (kind() == tok_kind_t::l_paren) ? parse_cast_expr() : parse_unary_expr();
+    if (cpp_mode() && (kind() == tok_kind_t::dot_star || kind() == tok_kind_t::arrow_star))
+        lhs = parse_pm_tail(lhs);
 
     for (;;) {
         if (m_stop_at_gt && (kind() == tok_kind_t::greater || kind() == tok_kind_t::greater_greater))
@@ -3951,7 +3914,7 @@ expr_t* parser_t::parse_postfix_expr() {
             u32 end = cur().offset + cur().len;
             expect(tok_kind_t::r_bracket, "']'");
             if (cpp_mode() && base->type->non_ref()->is_record() && idx_args.size() != 1u) {
-                sym_id_t osym = m_sema.interner().intern("operator[]");
+                sym_id_t osym = m_syms.s_operator_sub;
                 base = m_sema.resolve_member_call(base, osym, false, false, nullptr,
                                                   idx_args, span_t{base->span.begin, end});
             } else {
@@ -4031,7 +3994,7 @@ expr_t* parser_t::parse_postfix_expr() {
                 expr_t* arrow_base = base;
                 if (is_arrow && arrow_base != nullptr && arrow_base->type != nullptr
                     && arrow_base->type->non_ref()->is_record()) {
-                    sym_id_t op_arrow = m_sema.interner().intern("operator->");
+                    sym_id_t op_arrow = m_syms.s_operator_arrow;
                     u32      hops     = 0u;
                     while (hops++ < 8u && arrow_base != nullptr && arrow_base->type != nullptr
                            && arrow_base->type->non_ref()->is_record()) {
@@ -5035,7 +4998,7 @@ expr_t* parser_t::parse_primary_expr() {
                 span_t  sp{start_off, cur().offset};
                 expr_t* te = m_sema.make_this_expr(sp);
                 if (record_decl_t* cur_cls = m_sema.current_class(); cur_cls != nullptr && cur_cls->is_lambda) {
-                    sym_id_t ts = m_sema.interner().intern("__this");
+                    sym_id_t ts = m_syms.s___this;
                     if (m_sema.types().lookup_field(cur_cls, ts).found())
                         return m_sema.check_member(te, ts, true, sp);
                 }
@@ -5127,35 +5090,36 @@ expr_t* parser_t::parse_primary_expr() {
             }
 
             // Unqualified template expression: concept, variable template, function template, class template temporary / CTAD!
-            // Note: class members in current_class() or enclosing classes (e.g. lambda inside `__tree` naming `iterator`)
-            // shadow outer namespace templates (`std::iterator`, `std::min`).
-            bool shadowed_by_member = false;
-            if (!m_sema.has_local_template(s)) {
-                for (record_decl_t* cr = m_sema.current_class(); cr != nullptr; cr = cr->parent_rec) {
-                    if (m_sema.lookup_template_in_record(cr, s) != nullptr)
-                        break;
-                    if (m_sema.lookup_in_record(cr, s) != nullptr) {
-                        shadowed_by_member = true;
-                        break;
-                    }
-                }
-            }
-            if (!shadowed_by_member && m_sema.is_local_value_name(s))
-                shadowed_by_member = true;
+            // Fast skip when `s` is never a template name in this TU and not an injected-class-name `<`.
             template_decl_t* td = nullptr;
-            // ISO C++ [temp.local]/1: inside a class template or explicit specialization `C<...>`,
-            // the injected-class-name `C` followed by `<` names the primary class template `C`
-            // (e.g. `hash<__libcpp_thread_id>()` inside `struct hash<__thread_id>`).
-            if (peek().kind == tok_kind_t::less && !m_sema.is_local_value_name(s)) {
-                for (record_decl_t* cr = m_sema.current_class(); cr != nullptr; cr = cr->parent_rec) {
-                    if (cr->name == s && cr->tmpl_info != nullptr && cr->tmpl_info->primary != nullptr) {
-                        td = cr->tmpl_info->primary;
-                        break;
+            if (m_sema.maybe_template_name(s)
+                || (peek().kind == tok_kind_t::less && m_sema.current_class() != nullptr)) {
+                bool is_local_val      = m_sema.is_local_value_name(s);
+                bool shadowed_by_member = is_local_val;
+                if (!shadowed_by_member && !m_sema.has_local_template(s)) {
+                    for (record_decl_t* cr = m_sema.current_class(); cr != nullptr; cr = cr->parent_rec) {
+                        if (m_sema.lookup_template_in_record(cr, s) != nullptr)
+                            break;
+                        if (m_sema.lookup_in_record(cr, s) != nullptr) {
+                            shadowed_by_member = true;
+                            break;
+                        }
                     }
                 }
+                // ISO C++ [temp.local]/1: inside a class template or explicit specialization `C<...>`,
+                // the injected-class-name `C` followed by `<` names the primary class template `C`
+                // (e.g. `hash<__libcpp_thread_id>()` inside `struct hash<__thread_id>`).
+                if (peek().kind == tok_kind_t::less && !is_local_val) {
+                    for (record_decl_t* cr = m_sema.current_class(); cr != nullptr; cr = cr->parent_rec) {
+                        if (cr->name == s && cr->tmpl_info != nullptr && cr->tmpl_info->primary != nullptr) {
+                            td = cr->tmpl_info->primary;
+                            break;
+                        }
+                    }
+                }
+                if (td == nullptr && !shadowed_by_member)
+                    td = m_sema.lookup_template(s);
             }
-            if (td == nullptr && !shadowed_by_member && !m_sema.is_local_value_name(s))
-                td = m_sema.lookup_template(s);
             if (td != nullptr) {
                 if (td->kind == tmpl_kind_t::concept_decl && peek().kind == tok_kind_t::less) {
                     advance();
@@ -5204,7 +5168,7 @@ expr_t* parser_t::parse_primary_expr() {
                         if (cur_obj_cls != nullptr && cur_obj_cls->is_lambda) {
                             // Inside a lambda `[&] { enclosing_tmpl_method(); }`, use the captured `__this`
                             // pointee class/constness rather than the lambda's own `operator() const`!
-                            sym_id_t       sym_this = m_sema.interner().intern("__this");
+                            sym_id_t       sym_this = m_syms.s___this;
                             field_lookup_t tlk      = m_sema.types().lookup_field(cur_obj_cls, sym_this);
                             if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
                                 && tlk.field->type->non_ref()->unq->is_pointer()) {
@@ -5352,7 +5316,7 @@ expr_t* parser_t::parse_primary_expr() {
                     || m_sema.lookup_in_record(cur_cls, s) != nullptr) {
                     is_cur_cls_member = true;
                 } else if (cur_cls->is_lambda) {
-                    sym_id_t ts = m_sema.interner().intern("__this");
+                    sym_id_t ts = m_syms.s___this;
                     field_lookup_t tlk = m_sema.types().lookup_field(cur_cls, ts);
                     if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
                         && tlk.field->type->non_ref()->unq->is_pointer()) {

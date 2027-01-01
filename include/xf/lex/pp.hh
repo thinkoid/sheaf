@@ -110,8 +110,11 @@ public:
     void undef(std::string_view name);
     bool is_defined(sym_id_t sym) const noexcept;
 
-    std::vector<token_t> preprocess_file(file_id_t root_file);
-    void                 preprocess_file_into(file_id_t root_file, std::vector<token_t>& out);
+    std::vector<token_t>     preprocess_file(file_id_t root_file);
+    void                     preprocess_file_into(file_id_t root_file, std::vector<token_t>& out);
+    std::span<const token_t> preprocess_file_view(file_id_t             root_file,
+                                                  pod_vec_t<token_t>&   fast_buf,
+                                                  std::vector<token_t>& slow_buf);
 
     u64 include_guard_skips() const noexcept { return m_guard_skips; }
     u64 header_cache_hits() const noexcept { return m_cache_hits; }

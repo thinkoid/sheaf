@@ -14,6 +14,7 @@
 #include "xf/front/template.hh"
 #include "xf/support/diag.hh"
 #include "xf/support/interner.hh"
+#include "xf/support/small_vec.hh"
 #include "xf/support/undo_log.hh"
 
 namespace xf {
@@ -37,6 +38,14 @@ struct frozen_tmpl_ext_t {
     template_param_t*      params         = nullptr;
     u32                    param_count    = 0;
     bool                   has_def        = false;
+};
+
+enum kw_flag_t : u8 {
+    kwf_none       = 0,
+    kwf_qual       = 1u << 0,
+    kwf_storage    = 1u << 1,
+    kwf_type_spec  = 1u << 2,
+    kwf_decl_extra = 1u << 3,
 };
 
 struct parser_syms_t {
@@ -90,6 +99,13 @@ struct parser_syms_t {
     sym_id_t s_final              = sym_invalid;
     sym_id_t s_std                = sym_invalid;
     sym_id_t s_type               = sym_invalid;
+    sym_id_t s_integral_constant  = sym_invalid;
+    sym_id_t s_value              = sym_invalid;
+    sym_id_t s___this             = sym_invalid;
+    sym_id_t s_operator_conv      = sym_invalid;
+    sym_id_t s_operator_call      = sym_invalid;
+    sym_id_t s_operator_sub       = sym_invalid;
+    sym_id_t s_operator_arrow     = sym_invalid;
 };
 
 enum class std_fast_kind_t : u8 {
@@ -316,6 +332,10 @@ public:
     bool                 cpp_mode() const noexcept { return m_tu.cpp_mode; }
     const parser_syms_t& parser_syms() const noexcept { return m_parser_syms; }
 
+    u8 kw_flags(sym_id_t s) const noexcept {
+        return s < m_kw_flags.size() ? m_kw_flags[s] : 0u;
+    }
+
     builtin_trait_kind_t builtin_trait(sym_id_t s) const noexcept {
         return s < m_builtin_trait.size()
                    ? static_cast<builtin_trait_kind_t>(m_builtin_trait[s])
@@ -394,7 +414,11 @@ public:
 
     // Namespaces and class contexts.
     ns_decl_t*     current_ns() const noexcept { return m_current_ns; }
-    ns_decl_t*     resolve_mutable_ns(ns_decl_t* ns) const noexcept;
+    ns_decl_t*     resolve_mutable_ns(ns_decl_t* ns) const noexcept {
+        if (ns == nullptr || !ns->is_frozen || m_frozen_ns_map.empty())
+            return ns;
+        return resolve_mutable_ns_slow(ns);
+    }
     ns_decl_t*     enter_namespace(sym_id_t name, bool is_inline, bool is_anonymous, span_t sp);
     void           bind_reopened_ns_members(ns_decl_t* ns);
     void           leave_namespace() noexcept;
@@ -504,14 +528,17 @@ public:
         }
         return nullptr;
     }
+    using class_stack_t = small_vec_t<record_decl_t*, 8>;
+
     void           clear_live_fields(record_decl_t* rec) { m_live_fields.erase(rec); }
     void           pop_class() noexcept { if (!m_class_stack.empty()) m_class_stack.pop_back(); }
     record_decl_t* current_class() const noexcept { return m_class_stack.empty() ? nullptr : m_class_stack.back(); }
-    std::vector<record_decl_t*> swap_class_stack(record_decl_t* rec) {
-        std::vector<record_decl_t*> saved;
+    class_stack_t  swap_class_stack(record_decl_t* rec) {
+        class_stack_t saved;
         if (rec == nullptr && m_class_stack.empty())
             return saved;
-        saved.swap(m_class_stack);
+        saved = std::move(m_class_stack);
+        m_class_stack.clear();
         if (rec != nullptr) {
             for (record_decl_t* r = rec; r != nullptr; r = r->parent_rec) {
                 ensure_self_decl(r);
@@ -522,8 +549,8 @@ public:
         }
         return saved;
     }
-    void restore_class_stack(std::vector<record_decl_t*>&& saved) noexcept {
-        m_class_stack.swap(saved);
+    void restore_class_stack(class_stack_t&& saved) noexcept {
+        m_class_stack = std::move(saved);
     }
 
     void set_extern_c(bool on) noexcept { m_extern_c = on; }
@@ -655,6 +682,7 @@ public:
     void prepend_tmpl_spec(template_decl_t* t, template_spec_t* sp) {
         if (t == nullptr || sp == nullptr)
             return;
+        bump_tmpl_def_epoch();
         if (!t->is_frozen) {
             sp->next = t->specs;
             t->specs = sp;
@@ -775,6 +803,7 @@ public:
     void set_frozen_tmpl_def(const template_decl_t* t, const template_decl_t& src) {
         if (t == nullptr)
             return;
+        bump_tmpl_def_epoch();
         auto& ext          = m_frozen_tmpl_ext[t];
         ext.tok_base       = src.tok_base;
         ext.tok_len        = src.tok_len;
@@ -878,6 +907,31 @@ public:
     bool spec_had_error() const noexcept { return m_spec_had_error; }
     void clear_spec_error() noexcept { m_spec_had_error = false; }
     void set_spec_error(bool on) noexcept { m_spec_had_error = on; }
+
+    u32  tmpl_def_epoch() const noexcept { return m_tmpl_def_epoch; }
+    void bump_tmpl_def_epoch() noexcept {
+        ++m_tmpl_def_epoch;
+        if (m_tmpl_def_epoch == 0u)
+            m_tmpl_def_epoch = 1u;
+    }
+    void mark_record_no_def(record_decl_t* r) {
+        if (r == nullptr || m_speculating)
+            return;
+        if (!r->is_frozen)
+            r->no_def_epoch = m_tmpl_def_epoch;
+        else
+            m_frozen_no_def_epoch[r] = m_tmpl_def_epoch;
+    }
+    bool is_record_no_def(const record_decl_t* r) const noexcept {
+        if (r == nullptr)
+            return false;
+        if (!r->is_frozen)
+            return r->no_def_epoch == m_tmpl_def_epoch;
+        if (m_frozen_no_def_epoch.empty())
+            return false;
+        auto it = m_frozen_no_def_epoch.find(r);
+        return it != m_frozen_no_def_epoch.end() && it->second == m_tmpl_def_epoch;
+    }
     void set_in_unevaluated(bool on) noexcept { m_in_unevaluated = on; }
     bool in_unevaluated() const noexcept { return m_in_unevaluated; }
     void set_in_tmpl_bind_scope(bool on) noexcept { m_in_tmpl_bind_scope = on; }
@@ -1027,12 +1081,24 @@ private:
         overload_res_t res{};
     };
 
+    struct raw_arg_t {
+        tmpl_arg_kind_t kind        = tmpl_arg_kind_t::type_arg;
+        bool            is_unsigned = false;
+        type_t*         type        = nullptr;
+        union {
+            i64              ival;
+            template_decl_t* tmpl;
+            decl_t*          ref_decl;
+        };
+        raw_arg_t() noexcept : ival(0) {}
+    };
+
     struct raw_inst_cache_entry_t {
         u64                    key      = 0;
         const template_decl_t* tmpl     = nullptr;
         type_t*                res_type = nullptr;
         u8                     argc     = 0;
-        template_arg_t         args[4]{};
+        raw_arg_t              args[4]{};
     };
 
     static constexpr std::size_t overload_cache_size = 1024u;
@@ -1082,6 +1148,7 @@ private:
     }
 
     void       ensure_sym_slot(sym_id_t sym);
+    ns_decl_t* resolve_mutable_ns_slow(ns_decl_t* ns) const noexcept;
     bool       same_param_sig(const type_t* a, const type_t* b) const noexcept;
     binding_t* alloc_binding();
 
@@ -1090,6 +1157,7 @@ private:
     diag_engine_t&                    m_diag;
     undo_log_t&                       m_undo;
     parser_syms_t                     m_parser_syms;
+    std::vector<u8>                   m_kw_flags;
     std::vector<u8>                   m_builtin_trait;
     std::vector<u8>                   m_builtin_xform;
     std::vector<u8>                   m_std_fast_kinds;
@@ -1111,7 +1179,7 @@ private:
     std::deque<binding_t*>            m_scope_head_overflow;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
     u32                                  m_active_using_ns_count = 0u;
-    std::vector<record_decl_t*>       m_class_stack;
+    class_stack_t                     m_class_stack;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
     std::unordered_map<record_decl_t*, std::vector<template_decl_t*>> m_live_member_tmpls;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_ctors;
@@ -1147,6 +1215,8 @@ private:
     std::unordered_map<const ns_decl_t*, ns_decl_t*>              m_frozen_ns_map;
     std::unordered_map<const template_decl_t*, frozen_tmpl_ext_t> m_frozen_tmpl_ext;
     std::unordered_set<const decl_t*>                             m_frozen_lazy_active;
+    u32                                                           m_tmpl_def_epoch = 1u;
+    mutable std::unordered_map<const record_decl_t*, u32>         m_frozen_no_def_epoch;
 };
 
 } // namespace xf

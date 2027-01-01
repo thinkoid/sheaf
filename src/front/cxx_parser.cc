@@ -1262,7 +1262,7 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
 
     std::size_t saved_pos = m_pos;
 
-    std::vector<record_decl_t*> saved_cls;
+    sema_t::class_stack_t saved_cls;
     if (rec != nullptr)
         saved_cls = m_sema.swap_class_stack(rec);
     m_sema.push_scope();
@@ -3675,16 +3675,21 @@ stmt_t* parser_t::parse_range_for_stmt(u32 start_off) {
     return wrap;
 }
 
-expr_t* parser_t::parse_pm_expr() {
-    expr_t* lhs = parse_cast_expr();
-
+expr_t* parser_t::parse_pm_tail(expr_t* lhs) {
     while (kind() == tok_kind_t::dot_star || kind() == tok_kind_t::arrow_star) {
         bool is_arrow = (kind() == tok_kind_t::arrow_star);
         advance();
-        expr_t* rhs = parse_cast_expr();
+        expr_t* rhs = (kind() == tok_kind_t::l_paren) ? parse_cast_expr() : parse_unary_expr();
         lhs         = m_sema.check_member_ptr_op(lhs, rhs, is_arrow, span_t{lhs->span.begin, rhs->span.end});
     }
 
+    return lhs;
+}
+
+expr_t* parser_t::parse_pm_expr() {
+    expr_t* lhs = (kind() == tok_kind_t::l_paren) ? parse_cast_expr() : parse_unary_expr();
+    if (kind() == tok_kind_t::dot_star || kind() == tok_kind_t::arrow_star)
+        return parse_pm_tail(lhs);
     return lhs;
 }
 
@@ -4013,7 +4018,7 @@ expr_t* parser_t::parse_lambda_expr() {
         } else if (at_sym(sym_kw_this)) {
             cap_spec_t cs;
             cs.is_this = true;
-            cs.name    = m_sema.interner().intern("__this");
+            cs.name    = m_syms.s___this;
             cs.span    = span_t{cur().offset, cur().offset + cur().len};
             if (record_decl_t* enc_lam = m_sema.current_class();
                 enc_lam != nullptr && enc_lam->is_lambda && m_sema.types().lookup_field(enc_lam, cs.name).found()) {
@@ -4112,7 +4117,7 @@ expr_t* parser_t::parse_lambda_expr() {
             record_decl_t* enc_cls   = m_sema.current_class();
             record_decl_t* real_enc  = enc_cls;
             bool           via_outer = false;
-            sym_id_t       sym_this  = m_sema.interner().intern("__this");
+            sym_id_t       sym_this  = m_syms.s___this;
             if (enc_cls != nullptr && enc_cls->is_lambda) {
                 field_lookup_t tlk = m_sema.types().lookup_field(enc_cls, sym_this);
                 if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
@@ -4263,7 +4268,7 @@ expr_t* parser_t::parse_lambda_expr() {
 
         auto* mtmpl             = m_sema.tu().sema_arena.make<template_decl_t>();
         mtmpl->kind             = tmpl_kind_t::func_tmpl;
-        mtmpl->name             = m_sema.interner().intern("operator()");
+        mtmpl->name             = m_syms.s_operator_call;
         mtmpl->decl_seq         = m_sema.current_decl_seq();
         mtmpl->span             = span_t{start_off, cur().offset};
         mtmpl->parent_ns        = m_sema.current_ns();
@@ -4385,7 +4390,7 @@ expr_t* parser_t::parse_lambda_expr() {
             }
             record_decl_t* real_enc  = enc_cls;
             bool           via_outer = false;
-            sym_id_t       sym_this  = m_sema.interner().intern("__this");
+            sym_id_t       sym_this  = m_syms.s___this;
             if (enc_cls != nullptr && enc_cls->is_lambda) {
                 field_lookup_t tlk = m_sema.types().lookup_field(enc_cls, sym_this);
                 if (tlk.found() && tlk.field != nullptr && tlk.field->type != nullptr
@@ -4472,7 +4477,7 @@ expr_t* parser_t::parse_lambda_expr() {
     type_t* init_ret = ret_ty != nullptr ? ret_ty : m_sema.types().auto_ty();
     type_t* op_fty   = m_sema.types().func_of(init_ret, ptypes, is_variadic, false, mflags);
 
-    sym_id_t op_name  = m_sema.interner().intern("operator()");
+    sym_id_t op_name  = m_syms.s_operator_call;
     decl_t*  op_call  = m_sema.make_decl(decl_kind_t::func_decl, op_name, span_t{start_off, cur().offset}, op_fty);
     op_call->parent_rec = crec;
     op_call->parent_ns  = m_sema.current_ns();
@@ -4628,7 +4633,7 @@ expr_t* parser_t::parse_lambda_expr() {
         // Conversion operator `operator Ret(*)(Params...)() const noexcept { return &__invoke; }`.
         type_t*  conv_fty  = m_sema.types().func_of(fp_ty, {}, false, false,
                                                     static_cast<u16>(tyf_const_method | tyf_noexcept));
-        sym_id_t conv_name = m_sema.interner().intern("operator_conv");
+        sym_id_t conv_name = m_syms.s_operator_conv;
         decl_t*  conv_op   = m_sema.make_decl(decl_kind_t::func_decl, conv_name, lsp, conv_fty);
         conv_op->parent_rec = crec;
         conv_op->parent_ns  = m_sema.current_ns();

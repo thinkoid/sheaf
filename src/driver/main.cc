@@ -1102,8 +1102,9 @@ int run_compile(const std::vector<std::string>& args,
         for (const std::string& spec : raw_defines)
             pp.define_from_cli(spec);
 
-        thread_local std::vector<xf::token_t> toks;
-        pp.preprocess_file_into(*loaded, toks);
+        thread_local xf::pod_vec_t<xf::token_t> fast_toks;
+        thread_local std::vector<xf::token_t>   slow_toks;
+        std::span<const xf::token_t>            toks = pp.preprocess_file_view(*loaded, fast_toks, slow_toks);
         pt.stop(lex_wall_ns, lex_user_ns, self_rusage_who);
         if (print_pp_stats) {
             (*stat_stream) << "image_hits=" << pp.image_overlay_hits()

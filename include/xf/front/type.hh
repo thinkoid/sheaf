@@ -217,7 +217,9 @@ struct record_decl_t {
     bool vmi_non_diamond_repeat    = false;
     bool vmi_diamond_shaped        = false;
     bool is_frozen                 = false;
+    bool is_defining               = false;
     u16  pack_align                = 0u; // active #pragma pack(N), 0 = natural alignment
+    u32  no_def_epoch              = 0u;
 
     u32 align   = 1u;
     u64 size    = 0;
@@ -376,14 +378,62 @@ struct type_t {
     type_t* non_ref() noexcept { return is_reference() ? pointee : this; }
     const type_t* non_ref() const noexcept { return is_reference() ? pointee : this; }
 
-    bool is_integer() const noexcept;
-    bool is_signed() const noexcept;
-    bool is_floating() const noexcept;
-    bool is_arithmetic() const noexcept;
-    bool is_scalar() const noexcept;
-    bool is_void_ptr() const noexcept;
-    bool is_func_ptr() const noexcept;
-    int  integer_rank() const noexcept;
+    bool is_integer() const noexcept {
+        return (kind >= type_kind_t::bool_ty && kind <= type_kind_t::uint128_ty)
+            || kind == type_kind_t::enum_ty;
+    }
+    bool is_signed() const noexcept {
+        switch (kind) {
+        case type_kind_t::schar_ty:
+        case type_kind_t::short_ty:
+        case type_kind_t::int_ty:
+        case type_kind_t::long_ty:
+        case type_kind_t::llong_ty:
+        case type_kind_t::int128_ty:
+            return true;
+        case type_kind_t::enum_ty:
+            return (enm != nullptr && enm->underlying != nullptr) ? enm->underlying->is_signed() : true;
+        default:
+            return false;
+        }
+    }
+    bool is_floating() const noexcept {
+        return kind >= type_kind_t::float_ty && kind <= type_kind_t::float128_ty;
+    }
+    bool is_arithmetic() const noexcept {
+        return (is_integer() && !is_scoped_enum()) || is_floating();
+    }
+    bool is_scalar() const noexcept {
+        return is_arithmetic() || is_pointer() || is_nullptr() || is_member_ptr() || is_enum();
+    }
+    bool is_void_ptr() const noexcept {
+        return is_pointer() && pointee != nullptr && pointee->is_void();
+    }
+    bool is_func_ptr() const noexcept {
+        return is_pointer() && pointee != nullptr && pointee->is_func();
+    }
+    int integer_rank() const noexcept {
+        static constexpr u8 ranks[32] = {
+            0, 0, // error_ty, void_ty
+            1,    // bool_ty
+            2, 2, 2, // char, schar, uchar
+            4,    // wchar
+            2,    // char8
+            3,    // char16
+            4,    // char32
+            3, 3, // short, ushort
+            4, 4, // int, uint
+            5, 5, // long, ulong
+            6, 6, // llong, ullong
+            7, 7, // int128, uint128
+            0, 0, 0, 0, // floats
+            0, 0, 0, 0, 0, 0, 0, 0,
+        };
+        if (kind == type_kind_t::enum_ty)
+            return 4;
+        u8 idx = static_cast<u8>(kind);
+        return idx < 32u ? static_cast<int>(ranks[idx]) : 0;
+    }
 };
 
 static_assert(std::is_trivially_destructible_v<type_t>);
@@ -556,7 +606,12 @@ private:
     bool     m_char_signed   = false;
     u32      m_next_anon_id  = 1u;
     u64      m_persist_epoch = 0u;
-    std::vector<type_t*> m_func_table;
+    struct func_slot_t {
+        u64     hash = 0u;
+        type_t* ty   = nullptr;
+    };
+
+    std::vector<func_slot_t> m_func_table;
     std::size_t          m_func_count = 0u;
     std::vector<type_t*> m_array_table;
     std::size_t          m_array_count = 0u;

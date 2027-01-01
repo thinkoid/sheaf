@@ -217,107 +217,6 @@ void collect_all_bases_for_vmi(const record_decl_t*                     rec,
 
 } // namespace
 
-bool type_t::is_integer() const noexcept {
-    switch (kind) {
-    case type_kind_t::bool_ty:
-    case type_kind_t::char_ty:
-    case type_kind_t::schar_ty:
-    case type_kind_t::uchar_ty:
-    case type_kind_t::wchar_ty:
-    case type_kind_t::char8_ty:
-    case type_kind_t::char16_ty:
-    case type_kind_t::char32_ty:
-    case type_kind_t::short_ty:
-    case type_kind_t::ushort_ty:
-    case type_kind_t::int_ty:
-    case type_kind_t::uint_ty:
-    case type_kind_t::long_ty:
-    case type_kind_t::ulong_ty:
-    case type_kind_t::llong_ty:
-    case type_kind_t::ullong_ty:
-    case type_kind_t::int128_ty:
-    case type_kind_t::uint128_ty:
-    case type_kind_t::enum_ty:
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool type_t::is_signed() const noexcept {
-    switch (kind) {
-    case type_kind_t::schar_ty:
-    case type_kind_t::short_ty:
-    case type_kind_t::int_ty:
-    case type_kind_t::long_ty:
-    case type_kind_t::llong_ty:
-    case type_kind_t::int128_ty:
-        return true;
-    case type_kind_t::enum_ty:
-        if (enm != nullptr && enm->underlying != nullptr)
-            return enm->underlying->is_signed();
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool type_t::is_floating() const noexcept {
-    return kind == type_kind_t::float_ty
-        || kind == type_kind_t::double_ty
-        || kind == type_kind_t::ldouble_ty
-        || kind == type_kind_t::float128_ty;
-}
-
-bool type_t::is_arithmetic() const noexcept {
-    return (is_integer() && !is_scoped_enum()) || is_floating();
-}
-
-bool type_t::is_scalar() const noexcept {
-    return is_arithmetic() || is_pointer() || is_nullptr() || is_member_ptr() || is_enum();
-}
-
-bool type_t::is_void_ptr() const noexcept {
-    return is_pointer() && pointee != nullptr && pointee->is_void();
-}
-
-bool type_t::is_func_ptr() const noexcept {
-    return is_pointer() && pointee != nullptr && pointee->is_func();
-}
-
-int type_t::integer_rank() const noexcept {
-    switch (kind) {
-    case type_kind_t::bool_ty:
-        return 1;
-    case type_kind_t::char_ty:
-    case type_kind_t::schar_ty:
-    case type_kind_t::uchar_ty:
-    case type_kind_t::char8_ty:
-        return 2;
-    case type_kind_t::short_ty:
-    case type_kind_t::ushort_ty:
-    case type_kind_t::char16_ty:
-        return 3;
-    case type_kind_t::int_ty:
-    case type_kind_t::uint_ty:
-    case type_kind_t::wchar_ty:
-    case type_kind_t::char32_ty:
-    case type_kind_t::enum_ty:
-        return 4;
-    case type_kind_t::long_ty:
-    case type_kind_t::ulong_ty:
-        return 5;
-    case type_kind_t::llong_ty:
-    case type_kind_t::ullong_ty:
-        return 6;
-    case type_kind_t::int128_ty:
-    case type_kind_t::uint128_ty:
-        return 7;
-    default:
-        return 0;
-    }
-}
-
 type_t* type_system_t::make_builtin(type_kind_t k, u64 size, u32 align) {
     auto* t       = m_arena.make<type_t>();
     t->kind       = k;
@@ -677,19 +576,24 @@ type_t* type_system_t::func_of(type_t*                  ret,
                                  | (is_knr ? static_cast<u16>(tyf_knr_func) : u16{0})
                                  | extra_flags);
 
-    u64 h = hash_u64(reinterpret_cast<u64>(ret))
-          ^ hash_u64((static_cast<u64>(flags) << 32) | static_cast<u64>(params.size()));
-    for (type_t* pt : params)
-        h = hash_u64(h ^ reinterpret_cast<u64>(pt));
+    u64 h = (reinterpret_cast<u64>(ret) ^ (static_cast<u64>(flags) << 48) ^ static_cast<u64>(params.size()))
+          * 0x9e3779b97f4a7c15ULL;
+    for (type_t* pt : params) {
+        h ^= reinterpret_cast<u64>(pt);
+        h *= 0x9e3779b97f4a7c15ULL;
+    }
+    h ^= h >> 33;
 
     if (!m_func_table.empty()) {
         std::size_t mask = m_func_table.size() - 1u;
         std::size_t idx  = static_cast<std::size_t>(h) & mask;
         for (;;) {
-            type_t* cand = m_func_table[idx];
+            const func_slot_t& slot = m_func_table[idx];
+            type_t*            cand = slot.ty;
             if (cand == nullptr)
                 break;
-            if (cand->fn.ret == ret && cand->flags == flags && cand->fn.param_count == params.size()) {
+            if (slot.hash == h && cand->fn.ret == ret && cand->flags == flags
+                && cand->fn.param_count == params.size()) {
                 bool eq = true;
                 for (u32 i = 0u; i < cand->fn.param_count; ++i) {
                     if (cand->fn.params[i] != params[i]) {
@@ -726,18 +630,14 @@ type_t* type_system_t::func_of(type_t*                  ret,
     }
 
     if (m_func_table.empty() || (m_func_count + 1u) * 2u > m_func_table.size()) {
-        std::size_t          ncap = m_func_table.empty() ? 256u : m_func_table.size() * 2u;
-        std::vector<type_t*> ntab(ncap, nullptr);
-        std::size_t          nmask = ncap - 1u;
-        for (type_t* old : m_func_table) {
-            if (old == nullptr)
+        std::size_t              ncap = m_func_table.empty() ? 256u : m_func_table.size() * 2u;
+        std::vector<func_slot_t> ntab(ncap);
+        std::size_t              nmask = ncap - 1u;
+        for (const func_slot_t& old : m_func_table) {
+            if (old.ty == nullptr)
                 continue;
-            u64 oh = hash_u64(reinterpret_cast<u64>(old->fn.ret))
-                   ^ hash_u64((static_cast<u64>(old->flags) << 32) | static_cast<u64>(old->fn.param_count));
-            for (u32 i = 0u; i < old->fn.param_count; ++i)
-                oh = hash_u64(oh ^ reinterpret_cast<u64>(old->fn.params[i]));
-            std::size_t oi = static_cast<std::size_t>(oh) & nmask;
-            while (ntab[oi] != nullptr)
+            std::size_t oi = static_cast<std::size_t>(old.hash) & nmask;
+            while (ntab[oi].ty != nullptr)
                 oi = (oi + 1u) & nmask;
             ntab[oi] = old;
         }
@@ -746,9 +646,9 @@ type_t* type_system_t::func_of(type_t*                  ret,
 
     std::size_t mask = m_func_table.size() - 1u;
     std::size_t idx  = static_cast<std::size_t>(h) & mask;
-    while (m_func_table[idx] != nullptr)
+    while (m_func_table[idx].ty != nullptr)
         idx = (idx + 1u) & mask;
-    m_func_table[idx] = f;
+    m_func_table[idx] = func_slot_t{h, f};
     ++m_func_count;
     ++m_persist_epoch;
 
@@ -2374,8 +2274,8 @@ void type_system_t::mark_all_frozen_types() noexcept {
     };
     for (type_t* b : builtins)
         mark_frozen_type(b);
-    for (type_t* f : m_func_table)
-        mark_frozen_type(f);
+    for (const func_slot_t& f : m_func_table)
+        mark_frozen_type(f.ty);
     for (type_t* a : m_array_table)
         mark_frozen_type(a);
 }

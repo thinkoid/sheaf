@@ -512,6 +512,7 @@ struct ns_decl_t {
     ns_decl_t*      parent         = nullptr;
     bool            is_inline      = false;
     bool            is_anonymous   = false;
+    bool            is_frozen      = false;
     span_t          span{};
     ns_member_t*    members        = nullptr;
     ns_hash_slot_t* hash_slots     = nullptr;

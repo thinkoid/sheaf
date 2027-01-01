@@ -3006,7 +3006,17 @@ std::vector<token_t> preprocessor_t::preprocess_file(file_id_t root_file) {
 }
 
 void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token_t>& out) {
-    out.clear();
+    pod_vec_t<token_t> fast_buf;
+    std::span<const token_t> view = preprocess_file_view(root_file, fast_buf, out);
+    if (view.data() == fast_buf.data())
+        out.assign(view.begin(), view.end());
+}
+
+std::span<const token_t> preprocessor_t::preprocess_file_view(file_id_t             root_file,
+                                                              pod_vec_t<token_t>&   fast_buf,
+                                                              std::vector<token_t>& slow_buf) {
+    fast_buf.clear();
+    slow_buf.clear();
     std::string_view src  = m_sm.content(root_file);
     std::string      name = std::string(m_sm.filename(root_file));
     m_base_file           = name;
@@ -3015,12 +3025,12 @@ void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token
     lopts.link_brackets = false;
     lopts.emit_eof      = false;
     lopts.cpp_mode      = m_cfg.cpp_mode;
-    lex_result_t  lex   = lex_buffer(src, m_sm.base_offset(root_file), m_interner, &m_diag, lopts);
+    bool has_directives = lex_buffer_into(src, m_sm.base_offset(root_file), m_interner, fast_buf, &m_diag, lopts);
 
-    // Zero-copy preprocessor bypass when no '#' directives and no active macro hits.
-    if (!lex.has_directives) {
+    // True zero-copy preprocessor bypass when no '#' directives and no active macro hits.
+    if (!has_directives) {
         bool any_macro = false;
-        for (const token_t& t : lex.tokens) {
+        for (const token_t& t : fast_buf) {
             if (t.kind == tok_kind_t::ident
                 && (is_maybe_macro(t.sym) || t.sym == sym_pp_pragma_op)) {
                 any_macro = true;
@@ -3028,7 +3038,7 @@ void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token
             }
         }
         if (!any_macro) {
-            lex.tokens.push_back(token_t{
+            fast_buf.push_back(token_t{
                 tok_kind_t::eof,
                 tf_none,
                 0u,
@@ -3038,9 +3048,8 @@ void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token
                 0,
             });
             if (m_cfg.link_brackets)
-                link_bracket_tokens(lex.tokens.span());
-            out.assign(lex.tokens.begin(), lex.tokens.end());
-            return;
+                link_bracket_tokens(fast_buf.span());
+            return fast_buf.span();
         }
     }
 
@@ -3051,14 +3060,14 @@ void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token
     root_ctx.search_idx     = -1;
 
     std::size_t want_cap = m_cfg.cpp_mode && m_cfg.header_image != nullptr
-                               ? std::max<std::size_t>(lex.tokens.size() + 64u, 262144u)
-                               : lex.tokens.size() + 64u;
-    if (out.capacity() < want_cap)
-        out.reserve(want_cap);
+                               ? std::max<std::size_t>(fast_buf.size() + 64u, 262144u)
+                               : fast_buf.size() + 64u;
+    if (slow_buf.capacity() < want_cap)
+        slow_buf.reserve(want_cap);
 
-    process_token_stream(lex.tokens, root_ctx, out);
+    process_token_stream(fast_buf, root_ctx, slow_buf);
 
-    out.push_back(token_t{
+    slow_buf.push_back(token_t{
         tok_kind_t::eof,
         tf_none,
         0u,
@@ -3069,7 +3078,8 @@ void preprocessor_t::preprocess_file_into(file_id_t root_file, std::vector<token
     });
 
     if (m_cfg.link_brackets)
-        link_bracket_tokens(out);
+        link_bracket_tokens(slow_buf);
+    return std::span<const token_t>(slow_buf);
 }
 
 std::string format_preprocessed(std::span<const token_t> tokens, const interner_t& interner) {

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <span>
 #include <type_traits>
 
@@ -125,6 +126,11 @@ public:
     T*       end() noexcept { return m_data + m_size; }
     const T* begin() const noexcept { return m_data; }
     const T* end() const noexcept { return m_data + m_size; }
+
+    std::reverse_iterator<T*>       rbegin() noexcept { return std::reverse_iterator<T*>(end()); }
+    std::reverse_iterator<T*>       rend() noexcept { return std::reverse_iterator<T*>(begin()); }
+    std::reverse_iterator<const T*> rbegin() const noexcept { return std::reverse_iterator<const T*>(end()); }
+    std::reverse_iterator<const T*> rend() const noexcept { return std::reverse_iterator<const T*>(begin()); }
 
     std::span<T>       span() noexcept { return std::span<T>(m_data, m_size); }
     std::span<const T> span() const noexcept { return std::span<const T>(m_data, m_size); }

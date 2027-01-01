@@ -231,6 +231,7 @@ std::shared_ptr<const sema_snapshot_t> build_sema_snapshot(
     for (decl_t* d : snap->tu->decls)
         freeze_decl(d, snap->tu->types);
     for (ns_decl_t* ns : snap->all_namespaces) {
+        ns->is_frozen = true;
         for (ns_member_t* m = ns->members; m != nullptr; m = m->next) {
             freeze_decl(m->decl, snap->tu->types);
             freeze_tmpl(m->tmpl, snap->tu->types);

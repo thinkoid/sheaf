@@ -20,10 +20,6 @@ sema_t::sema_t(tu_t&          tu,
     m_current_ns = m_tu.global_ns;
     m_scope_head_inline[0] = nullptr; // file scope (depth 0)
     m_using_ns_scopes.emplace_back();
-    m_overload_cache.resize(overload_cache_size);
-    m_inst_cache.resize(inst_cache_size);
-    m_raw_inst_cache.resize(raw_inst_cache_size);
-    m_concept_cache.resize(concept_cache_size);
     std::size_t init_syms = std::max<std::size_t>(interner.size() + 64u, 4096u);
     m_ord_head.ensure(init_syms, m_tu.sema_arena);
     m_tag_head.ensure(init_syms, m_tu.sema_arena);
@@ -79,6 +75,62 @@ sema_t::sema_t(tu_t&          tu,
     m_parser_syms.s_final              = m_interner.intern("final");
     m_parser_syms.s_std                = m_interner.intern("std");
     m_parser_syms.s_type               = m_interner.intern("type");
+    m_parser_syms.s_integral_constant  = m_interner.intern("integral_constant");
+    m_parser_syms.s_value              = m_interner.intern("value");
+    m_parser_syms.s___this             = m_interner.intern("__this");
+    m_parser_syms.s_operator_conv      = m_interner.intern("operator_conv");
+    m_parser_syms.s_operator_call      = m_interner.intern("operator()");
+    m_parser_syms.s_operator_sub       = m_interner.intern("operator[]");
+    m_parser_syms.s_operator_arrow     = m_interner.intern("operator->");
+
+    // Precompute single-load specifier bitmask table for parser_t hot paths.
+    {
+        auto add_kwf = [this](sym_id_t s, u8 f) {
+            if (s == sym_invalid)
+                return;
+            if (s >= m_kw_flags.size())
+                m_kw_flags.resize(static_cast<std::size_t>(s) + 1u, 0u);
+            m_kw_flags[s] |= f;
+        };
+
+        auto add_kwf_list = [&](std::initializer_list<sym_id_t> syms, u8 f) {
+            for (sym_id_t s : syms)
+                add_kwf(s, f);
+        };
+
+        add_kwf_list({sym_kw_const, m_parser_syms.s___const, m_parser_syms.s___const__,
+                      sym_kw_volatile, m_parser_syms.s___volatile, m_parser_syms.s___volatile__,
+                      sym_kw_restrict, m_parser_syms.s___restrict, m_parser_syms.s___restrict__,
+                      m_parser_syms.s_Atomic}, kwf_qual);
+
+        add_kwf_list({sym_kw_typedef, sym_kw_extern, sym_kw_static, sym_kw_register,
+                      sym_kw_inline, m_parser_syms.s___inline, m_parser_syms.s___inline__,
+                      sym_kw_thread_local, m_parser_syms.s_Thread_local, m_parser_syms.s_Noreturn}, kwf_storage);
+        if (!m_tu.cpp_mode) {
+            add_kwf(sym_kw_auto, kwf_storage);
+        } else {
+            add_kwf_list({sym_kw_mutable, sym_kw_virtual, sym_kw_explicit,
+                          sym_kw_constexpr, sym_kw_consteval, sym_kw_constinit}, kwf_storage);
+        }
+
+        add_kwf_list({sym_kw_void, sym_kw_char, sym_kw_short, sym_kw_int, sym_kw_long,
+                      sym_kw_signed, m_parser_syms.s___signed, m_parser_syms.s___signed__,
+                      sym_kw_unsigned, sym_kw_float, sym_kw_double, sym_kw_bool,
+                      m_parser_syms.s_Bool, sym_kw_struct, sym_kw_union, sym_kw_enum,
+                      m_parser_syms.s_Float32, m_parser_syms.s_Float64, m_parser_syms.s_Float128,
+                      m_parser_syms.s_Float32x, m_parser_syms.s_Float64x, m_parser_syms.s___int128,
+                      m_parser_syms.s___int128_t, m_parser_syms.s___uint128_t,
+                      m_parser_syms.s___builtin_va_list, m_parser_syms.s_typeof,
+                      m_parser_syms.s___typeof, m_parser_syms.s___typeof__, m_parser_syms.s_Complex}, kwf_type_spec);
+        if (m_tu.cpp_mode) {
+            add_kwf_list({sym_kw_class, sym_kw_auto, sym_kw_decltype, sym_kw_typename,
+                          sym_kw_wchar_t, sym_kw_char8_t, sym_kw_char16_t, sym_kw_char32_t}, kwf_type_spec);
+        }
+
+        add_kwf_list({m_parser_syms.s___extension__, m_parser_syms.s___attribute,
+                      m_parser_syms.s___attribute__, sym_kw_alignas, m_parser_syms.s_Alignas,
+                      sym_kw_static_assert, m_parser_syms.s_Static_assert}, kwf_decl_extra);
+    }
 
     if (m_tu.cpp_mode) {
         init_builtin_sym_tables(m_interner, m_builtin_trait, m_builtin_xform);

@@ -284,3 +284,50 @@ Verified under GCC 16 (`debugoptimized`, 24/24 tests, 0 warnings), Clang 23
 
 1. **Cross-TU Sema template sharing & `.xfi` disk-persisted Sema**: in-memory frozen CoW `sema_snapshot_t` eliminates bailouts (`0` across 33 TUs) and saves `-8.4%` at `-j1 -O0` and `-22%` to `-24%` in warm `--daemon` mode, while cold single-TU invocations and cross-header template instantiations (`std::vector`, `std::unordered_map`, `std::string`) remain per-TU.
 2. **Backend/loop codegen gap on `stage2/xf` and `sieve(2M)`**: `fib(38)` (`1.20x`), `qsort(200k)` (`1.24x`), `nbody(400k)` (`1.14x`), and `switch(20M)` (`1.39x`) are now close to `clang++ -O2`; remaining `stage2/xf` CPU gap (`34.1 s` vs `11.8 s` `build/xf` user) and `sieve(2M)` (`8.71` vs `2.12 ms`) point to loop-invariant load hoisting / alias-aware LICM, loop-strength reduction (induction-variable GEP folding), and register allocator live-range splitting around calls.
+
+---
+
+## 5. Phase 8 Bearings Baseline (`3c21055`, AArch64 12-core, vs. Clang 23.1.7 & GCC 16.2.1)
+
+Controlled apples-to-apples measurements on `3c21055` (`sheaf` built with GCC
+16.2.1 `debugoptimized`; `xf` and `clang++` both use `-stdlib=libc++`; `g++`
+uses `libstdc++`; `libcxx_v4.xfi` = `112.74 MiB`, `750 ms` one-time build).
+
+### 5.1 Full 33-TU `sheaf` Self-Build (`67,014` LOC, 12 cores)
+
+| Mode (12 cores) | `xf -j0 (.xfi)` | `clang++ -j12` | `g++ -j12` | `xf` vs `clang++` (wall / CPU) | `xf` vs `g++` (wall / CPU) |
+|---|---:|---:|---:|---:|---:|
+| `-fsyntax-only` (Frontend) | `1.416 s` / `7.70 s` CPU | `4.801 s` / `33.67 s` | `4.466 s` / `32.20 s` | `3.4x` / `4.4x` | `3.2x` / `4.2x` |
+| Backend `-O0` (`-O0` − `-fsyntax` CPU) | `2.60 s` CPU | `10.03 s` CPU | `25.11 s` CPU | — / `3.9x` | — / `9.7x` |
+| Backend `-O2` (`-O2` − `-fsyntax` CPU) | `4.69 s` CPU | `45.43 s` CPU | `114.21 s` CPU | — / `9.7x` | — / `24.4x` |
+| End-to-end `-c -O0` | `1.781 s` / `10.30 s` (`60.1 MB` `.o`) | `6.085 s` / `43.70 s` (`34.6 MB`) | `7.794 s` / `57.31 s` (`25.6 MB`) | `3.4x` / `4.2x` | `4.4x` / `5.6x` |
+| End-to-end `-c -O2` | `1.958 s` / `12.39 s` (`21.7 MB` `.o`) | `9.851 s` / `79.10 s` (`4.6 MB`) | `16.215 s` / `146.41 s` (`4.5 MB`) | `5.0x` / `6.4x` | `8.3x` / `11.8x` |
+
+Uncontended `xf -j1 -O2 --time-phases` across all 33 TUs (`8.417 s` wall,
+`11.19 s` CPU = `10.09 s` user + `1.10 s` sys): `lex+pp` `0.79 s` (`0.70 s`
+user, `7.1%`), `parse+sema` `5.31 s` (`5.11 s` user, `51.8%`), `ir_lower`
+`0.66 s` (`6.6%`), `ir_verify` `0.11 s` (`1.1%`), `backend` `1.15 s` (`3.28 s`
+user, `33.3%`).
+
+### 5.2 Single-TU & Header-Free Isolation (Best of 3)
+
+- **Header-free C++23 (`10,016` LOC)**:
+  - `-E`: `xf` `7.8 ms` (`6.9` CPU) vs `clang++` `29.8 ms` (`3.8x`) vs `g++` `21.9 ms` (`2.8x`).
+  - `parse+sema` (`-fsyntax` − `-E`): `xf` `10.2 ms` (`9.5` CPU) vs `clang++` `59.5 ms` (`5.8x`) vs `g++` `86.7 ms` (`8.5x`).
+  - `-c -O2`: `xf` `40.3 ms` (`128.8` CPU, `32 MB`) vs `clang++` `955.6 ms` (`23.7x` wall / `7.4x` CPU) vs `g++` `3,107.9 ms` (`77.1x` wall / `23.8x` CPU).
+- **Single real TU (`src/driver/main.cc`, `1,850` LOC + host stdlib)**:
+  - `xf` cold (no `.xfi`): `-fsyntax` `700.0 ms`, `-c -O2` `801.4 ms` (`923.5 ms` CPU, `222 MB` RSS).
+  - `xf` (`--image libcxx_v4.xfi`): `-fsyntax` `721.1 ms`, `-c -O2` `846.8 ms` (`951.4 ms` CPU, `364 MB` RSS) — `+45 ms` / `+142 MB` regression vs cold single-TU.
+  - `clang++ -stdlib=libc++`: `-fsyntax` `2,340.2 ms`, `-c -O2` `3,825.9 ms` (`3,575.0 ms` CPU, `384 MB` RSS).
+  - `g++` (`libstdc++`): `-fsyntax` `1,897.9 ms`, `-c -O2` `4,437.6 ms` (`4,364.3 ms` CPU, `516 MB` RSS).
+- **Native `-O2` kernels (volatile-sunk, bit-for-bit identical checksums vs `xf-llvm`, `clang++ -O2 -ffp-contract=off`, `g++ -O2 -ffp-contract=off`)**:
+  - `fib(38)` `128.1 ms` (`1.20x` Clang), `sieve(2M)` `6.72 ms` (`3.84x` Clang), `qsort(200k)` `13.39 ms` (`1.23x` Clang), `nbody(400k)` `22.35 ms` (`1.13x` Clang), `switch(20M)` `44.82 ms` (`1.37x` Clang).
+
+### 5.3 Phase 8 Ordered Execution Plan
+
+1. **Header-free & per-TU `parse+sema` (why `5.8x`, not `10x+`)**: profile `pure10k` and `main.cc` `parse+sema`, cut parser/lookup/template hot spots, and reclaim single-TU frontend overhead.
+2. **Cross-TU template instantiation sharing & persisted Sema**: share instantiated class/function/variable template Sema across TUs beyond the frozen stdlib prefix (`XF_VERIFY_MEMO`-guarded) and evaluate disk-persisted Sema to break the `7.70 s` 33-TU frontend floor.
+3. **Multi-TU parallel scaling (`-j0` `6.3x` vs `8.0x`/`9.0x` on 12 cores)**: lightweight investigation of straggler TU ordering and batch snapshot/ODR lock contention.
+4. **Cold single-TU `.xfi` v4 regression**: eliminate the `+45 ms` / `+142 MB` RSS penalty of `--image libcxx_v4.xfi` on single-TU invocations via demand-paged / lean image loading.
+5. **Object bloat (`21.7 MB` vs `4.5 MB` at `-O2`; `60.1 MB` at `-O0`)**: inspect ELF sections, COMDAT/weak emission duplication, relocations, `.eh_frame`/DWARF, and code density.
+6. **Native `-O2` runtime parity (`sieve(2M)` / `stage2/xf` loops)**: lowest priority; alias-aware LICM, loop-strength reduction, and linear-scan call-splitting after compile-speed goals are met.

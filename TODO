@@ -8,6 +8,21 @@ Stage 1 emits LLVM IR as bring-up backend and permanent oracle; Stage 2 builds
 the native parallel SSA + linear-scan backend under that oracle.
 Design rationale and invariants live in [docs/architecture.md](docs/architecture.md).
 
+## Active Plan — Phase 8: >= 10x Compile-Speed Closure ([docs/perf-plan.md](docs/perf-plan.md) §5)
+
+All compilation-performance work executes in strict order to clear `>= 10x`
+end-to-end compile speed (wall and CPU) against GCC 16 and Clang 23 while
+preserving 24/24 tests, `IR::verify()`, `XF_VERIFY_MEMO=1`, and byte-identical
+3-stage self-hosting (`stage2 == stage3`):
+
+- [ ] **1. Header-free & per-TU `parse+sema` (why 5.8x, not 10x+)**: profile `parse+sema` on header-free C++23 (`10k` LOC: currently `5.8x` vs Clang, `8.5x` vs GCC) and real `libc++` TUs (`5.11 s` user / `51.8%` of 33-TU `-O2` user CPU); eliminate parser, lookup, and per-TU Sema/template overhead.
+- [ ] **2. Cross-TU template instantiation sharing & persisted Sema**: share instantiated class/function/variable template Sema across TUs beyond the frozen stdlib prefix (with `XF_VERIFY_MEMO` checks) and evaluate disk-persisted Sema to cut 33-TU `-fsyntax-only` from `7.70 s` (`4.4x` vs Clang) toward `< 3.0 s` CPU.
+- [ ] **3. Multi-TU parallel scaling (`-j0` `6.3x` vs Clang `8.0x` / GCC `9.0x` on 12 cores)**: lightweight investigation of straggler TU scheduling and batch snapshot/ODR lock contention; take easy wall-time wins without over-investing.
+- [ ] **4. Cold single-TU `.xfi` v4 regression**: diagnose why `--image libcxx_v4.xfi` (`112.74 MiB`) adds `+45 ms` wall and `+142 MB` RSS on single-TU `main.cc` vs cold text parsing (`846.8` vs `801.4 ms`), and make `.xfi` loading demand-paged so single-TU compiles win too.
+- [ ] **5. Object bloat (`21.7 MB` vs `4.5 MB` at `-O2`; `60.1 MB` at `-O0`)**: audit ELF sections, weak/COMDAT duplication, relocations, `.eh_frame`/DWARF, and code density (`4.8x` larger `.o` at `-O2` inflates `elf_emit`, disk I/O, and link time).
+- [ ] **6. Native `-O2` runtime parity (`sieve(2M)` `3.84x`, `stage2/xf` loop codegen)**: lowest priority; alias-aware LICM, loop-strength reduction, and linear-scan call-splitting after compile-speed goals are met.
+- **Exit gate:** `33`-TU `sheaf` `-O2` build reaches `>= 10x` wall and CPU vs `clang++ -O2` and `g++ -O2`, single-TU `.xfi` beats cold parsing, `-O2` `.o` bloat is understood and cut, and all 24/24 tests + 3-stage self-hosting remain byte-identical.
+
 ## Runway
 
 ### Phase 0 — Foundation and Harness (`docs/architecture.md` §3.1, §7)

@@ -691,9 +691,7 @@ ns_hash_slot_t* ns_hash_get_or_insert(ns_decl_t* ns, sym_id_t name, arena_t& are
 
 } // namespace
 
-ns_decl_t* sema_t::resolve_mutable_ns(ns_decl_t* ns) const noexcept {
-    if (ns == nullptr || m_frozen_ns_map.empty())
-        return ns;
+ns_decl_t* sema_t::resolve_mutable_ns_slow(ns_decl_t* ns) const noexcept {
     auto it = m_frozen_ns_map.find(ns);
     return it != m_frozen_ns_map.end() ? it->second : ns;
 }
@@ -1515,14 +1513,23 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
             visit_type(visit_type, a->type);
     }
 
-    auto add_fn_unique = [&](decl_t* fn) {
+    auto add_fn_unique = [&](decl_t* fn, std::size_t dedup_end) {
         if (fn == nullptr || fn->kind != decl_kind_t::func_decl)
             return;
-        for (decl_t*& e : out_funcs) {
-            if (e == fn)
+        // Fast pass: pointer identity check (avoids O(N^2) signature comparisons when unqualified lookup
+        // already inserted the exact same namespace overload chain).
+        for (std::size_t i = 0u; i < dedup_end; ++i) {
+            if (out_funcs[i] == fn)
                 return;
-            // Deduplicate `friend` declaration vs namespace-scope declaration/definition of the same function!
-            if (e->name == fn->name && resolve_mutable_ns(e->parent_ns) == resolve_mutable_ns(fn->parent_ns)
+        }
+        // Slow pass: deduplicate `friend` declarations vs namespace-scope declarations of the same function.
+        ns_decl_t* fn_ns = resolve_mutable_ns(fn->parent_ns);
+        u32        fn_pc = (fn->type != nullptr && fn->type->is_func()) ? fn->type->fn.param_count : ~u32{0};
+        for (std::size_t i = 0u; i < dedup_end; ++i) {
+            decl_t*& e = out_funcs[i];
+            if (e->name == fn->name
+                && e->type != nullptr && e->type->is_func() && e->type->fn.param_count == fn_pc
+                && (e->parent_ns == fn->parent_ns || resolve_mutable_ns(e->parent_ns) == fn_ns)
                 && same_param_sig(e->type, fn->type)) {
                 if (m_tu.fn_body(e) == nullptr && m_tu.fn_body(fn) != nullptr)
                     e = fn;
@@ -1546,8 +1553,10 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
     // via `ns->using_ns`, so no O(N) walk of `ns->members` is needed).
     for (ns_decl_t* ns : assoc_ns) {
         if (decl_t* d = lookup_in_namespace(ns, name, true)) {
+            // Entries inside a single namespace's overload chain already have distinct signatures.
+            std::size_t prev_end = out_funcs.size();
             for (decl_t* c = d; c != nullptr; c = c->next_overload)
-                add_fn_unique(c);
+                add_fn_unique(c, prev_end);
         }
         std::vector<template_decl_t*> ns_tmpls;
         collect_templates_in_namespace(ns, name, ns_tmpls);
@@ -1560,7 +1569,7 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
         for (u32 i = 0; i < cls->friend_func_count; ++i) {
             decl_t* ff = cls->friend_funcs[i];
             if (ff != nullptr && ff->name == name)
-                add_fn_unique(ff);
+                add_fn_unique(ff, out_funcs.size());
         }
     }
 }
@@ -1622,8 +1631,10 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
                               type_t*                         res_ty,
                               decl_t*                         res_decl,
                               const template_inst_entry_t*    inst_ent) {
-    if (tmpl == nullptr || m_inst_cache.empty() || m_in_std_fast_verify)
+    if (tmpl == nullptr || m_in_std_fast_verify)
         return;
+    if (m_inst_cache.empty())
+        m_inst_cache.resize(inst_cache_size);
 
     u64                 key   = hash_template_args(tmpl, args);
     std::size_t         slot  = static_cast<std::size_t>(key) & (inst_cache_size - 1u);
@@ -1646,8 +1657,29 @@ bool sema_t::lookup_raw_inst_cache(const template_decl_t*          tmpl,
     const raw_inst_cache_entry_t& entry = m_raw_inst_cache[slot];
     if (entry.key == key && entry.tmpl == tmpl && entry.argc == supplied.size() && entry.res_type != nullptr) {
         for (u8 i = 0u; i < entry.argc; ++i) {
-            if (!same_template_arg(m_tu.types, entry.args[i], supplied[i]))
+            const raw_arg_t&      ra = entry.args[i];
+            const template_arg_t& sb = supplied[i];
+            if (ra.kind != sb.kind)
                 return false;
+            switch (ra.kind) {
+            case tmpl_arg_kind_t::type_arg:
+                if (ra.type != sb.type && !m_tu.types.same_type(ra.type, sb.type, false))
+                    return false;
+                break;
+            case tmpl_arg_kind_t::value_arg:
+                if (ra.ival != sb.ival || ra.is_unsigned != sb.is_unsigned
+                    || sb.ref_decl != nullptr
+                    || (ra.type != sb.type && !m_tu.types.same_type(ra.type, sb.type, true))) {
+                    return false;
+                }
+                break;
+            case tmpl_arg_kind_t::template_arg:
+                if (ra.tmpl != sb.tmpl)
+                    return false;
+                break;
+            default:
+                return false;
+            }
         }
         out_ty = entry.res_type;
         return true;
@@ -1659,7 +1691,7 @@ bool sema_t::lookup_raw_inst_cache(const template_decl_t*          tmpl,
 void sema_t::store_raw_inst_cache(const template_decl_t*          tmpl,
                                   std::span<const template_arg_t> supplied,
                                   type_t*                         res_ty) {
-    if (tmpl == nullptr || m_raw_inst_cache.empty() || m_in_std_fast_verify
+    if (tmpl == nullptr || m_in_std_fast_verify
         || supplied.empty() || supplied.size() > 4u || res_ty == nullptr || res_ty->is_error()) {
         return;
     }
@@ -1668,7 +1700,11 @@ void sema_t::store_raw_inst_cache(const template_decl_t*          tmpl,
             return;
         if (a.kind == tmpl_arg_kind_t::type_arg && (a.type == nullptr || a.type->is_error()))
             return;
+        if (a.kind == tmpl_arg_kind_t::value_arg && a.ref_decl != nullptr)
+            return;
     }
+    if (m_raw_inst_cache.empty())
+        m_raw_inst_cache.resize(raw_inst_cache_size);
 
     u64                     key   = hash_template_args(tmpl, supplied);
     std::size_t             slot  = static_cast<std::size_t>(key) & (raw_inst_cache_size - 1u);
@@ -1677,8 +1713,17 @@ void sema_t::store_raw_inst_cache(const template_decl_t*          tmpl,
     entry.tmpl                    = tmpl;
     entry.res_type                = res_ty;
     entry.argc                    = static_cast<u8>(supplied.size());
-    for (u8 i = 0u; i < entry.argc; ++i)
-        entry.args[i] = supplied[i];
+    for (u8 i = 0u; i < entry.argc; ++i) {
+        raw_arg_t&            ra = entry.args[i];
+        const template_arg_t& sb = supplied[i];
+        ra.kind                  = sb.kind;
+        ra.is_unsigned           = sb.is_unsigned;
+        ra.type                  = sb.type;
+        if (sb.kind == tmpl_arg_kind_t::template_arg)
+            ra.tmpl = sb.tmpl;
+        else
+            ra.ival = sb.ival;
+    }
 }
 
 bool sema_t::lookup_concept_cache(const template_decl_t*          concept_d,
@@ -1701,7 +1746,7 @@ bool sema_t::lookup_concept_cache(const template_decl_t*          concept_d,
 void sema_t::store_concept_cache(const template_decl_t*          concept_d,
                                  std::span<const template_arg_t> args,
                                  bool                            sat) {
-    if (concept_d == nullptr || m_concept_cache.empty())
+    if (concept_d == nullptr)
         return;
 
     // Never cache a concept result while any record/enum reachable from `args` is incomplete
@@ -1734,6 +1779,8 @@ void sema_t::store_concept_cache(const template_decl_t*          concept_d,
             return;
     }
 
+    if (m_concept_cache.empty())
+        m_concept_cache.resize(concept_cache_size);
     u64                    key   = hash_template_args(concept_d, args);
     std::size_t            slot  = static_cast<std::size_t>(key) & (concept_cache_size - 1u);
     concept_cache_entry_t& entry = m_concept_cache[slot];
@@ -2997,19 +3044,23 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
             return compute();
     }
 
-    std::size_t             slot  = static_cast<std::size_t>(key) & (overload_cache_size - 1u);
-    overload_cache_entry_t& entry = m_overload_cache[slot];
-    if (entry.gen == m_overload_cache_gen && entry.key == key) {
-        overload_res_t cached = entry.res;
+    std::size_t slot = static_cast<std::size_t>(key) & (overload_cache_size - 1u);
+    if (!m_overload_cache.empty()) {
+        overload_cache_entry_t& entry = m_overload_cache[slot];
+        if (entry.gen == m_overload_cache_gen && entry.key == key) {
+            overload_res_t cached = entry.res;
 #ifdef XF_VERIFY_MEMO
-        overload_res_t check = compute();
-        assert(check.best == cached.best && check.ambiguous == cached.ambiguous
-               && "XF_VERIFY_MEMO: OverloadCache mismatch");
+            overload_res_t check = compute();
+            assert(check.best == cached.best && check.ambiguous == cached.ambiguous
+                   && "XF_VERIFY_MEMO: OverloadCache mismatch");
 #endif
-        return cached;
+            return cached;
+        }
     }
 
     overload_res_t res = compute();
+    if (m_overload_cache.empty())
+        m_overload_cache.resize(overload_cache_size);
     m_overload_cache[slot].key = key;
     m_overload_cache[slot].gen = m_overload_cache_gen;
     m_overload_cache[slot].res = res;
@@ -3686,8 +3737,8 @@ void sema_t::ensure_lazy_defined(decl_t* d) {
 
 record_decl_t* sema_t::ensure_record_complete(record_decl_t* rec, span_t sp) const {
     rec = m_tu.types.resolve_record(rec);
-    if (rec != nullptr && !rec->is_complete && rec->tmpl_info != nullptr
-        && rec->tmpl_info->primary != nullptr && m_active_parser != nullptr) {
+    if (rec != nullptr && !rec->is_complete && !rec->is_defining && !is_record_no_def(rec)
+        && rec->tmpl_info != nullptr && rec->tmpl_info->primary != nullptr && m_active_parser != nullptr) {
         m_active_parser->instantiate_class_or_alias(
             rec->tmpl_info->primary,
             std::span<const template_arg_t>(rec->tmpl_info->args, rec->tmpl_info->arg_count), sp);

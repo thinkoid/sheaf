@@ -239,8 +239,12 @@ private:
     void           sync_to_stmt_or_semi() noexcept;
 
     bool is_decl_spec_start() const noexcept;
-    bool is_type_qualifier(sym_id_t s) const noexcept;
-    bool is_storage_spec(sym_id_t s) const noexcept;
+    bool is_type_qualifier(sym_id_t s) const noexcept {
+        return (m_sema.kw_flags(s) & kwf_qual) != 0u;
+    }
+    bool is_storage_spec(sym_id_t s) const noexcept {
+        return (m_sema.kw_flags(s) & kwf_storage) != 0u;
+    }
     bool is_type_spec_start() const noexcept;
     bool is_cxx_decl_stmt_start();
     bool try_parse_paren_type_name(type_t*& out_ty);
@@ -304,6 +308,7 @@ private:
     expr_t* parse_ternary_expr();
     expr_t* parse_binary_expr(int min_prec);
     expr_t* parse_pm_expr();
+    expr_t* parse_pm_tail(expr_t* lhs);
     expr_t* parse_cast_expr();
     expr_t* parse_unary_expr();
     expr_t* parse_postfix_expr();
