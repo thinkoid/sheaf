@@ -978,6 +978,39 @@ void sema_t::add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target) {
     sl->sub_ns         = target;
 }
 
+bool sema_t::is_func_defined(const decl_t* d) const noexcept {
+    if (d == nullptr || d->kind != decl_kind_t::func_decl)
+        return false;
+    if (m_tu.fn_body(d) != nullptr)
+        return true;
+    const u32 fl = m_tu.fn_cxx_flags(d);
+    return (fl & (df_is_defined | df_in_class_defined | df_defaulted | df_deleted)) != 0u;
+}
+
+bool sema_t::register_friend_func(ns_decl_t* ns, decl_t* fn, bool is_def) {
+    if (fn == nullptr || fn->name == sym_invalid)
+        return false;
+    ns = resolve_mutable_ns(ns);
+    decl_t* cur = lookup_in_namespace(ns, fn->name, false);
+    if (is_def && cur != nullptr && cur->kind == decl_kind_t::func_decl
+        && fn->type != nullptr && fn->type->is_func()) {
+        for (const decl_t* cand = cur; cand != nullptr; cand = cand->next_overload) {
+            if (cand == fn || cand->kind != decl_kind_t::func_decl
+                || cand->type == nullptr || !cand->type->is_func()) {
+                continue;
+            }
+            if (cand->type->fn.param_count == fn->type->fn.param_count
+                && same_param_sig(cand->type, fn->type) && is_func_defined(cand)) {
+                error(fn->span, "redefinition of function '" + std::string(m_interner.view(fn->name)) + "'");
+                return false;
+            }
+        }
+    }
+    if (cur == nullptr || cur->kind == decl_kind_t::func_decl)
+        add_ns_member(ns, fn->name, fn);
+    return true;
+}
+
 void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
     ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid || d == nullptr)

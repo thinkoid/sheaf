@@ -464,6 +464,46 @@ void test_extern_template_suppression() {
     }
 }
 
+void test_friend_func_redefinition() {
+    // 1. Uninstantiated template body referencing S<int>: S<int> is deferred, so void f(int) {} is valid.
+    {
+        parse_res_t r;
+        assert(r.parse(R"cpp(
+            template <typename> struct S { friend void f(int) {} };
+            template <typename> void f() { S<int> s = {}; }
+            void f(int) {}
+        )cpp"));
+    }
+
+    auto expect_err = [](std::string_view src) {
+        parse_res_t r;
+        assert(!r.parse(src));
+        assert(r.err_stream.str().find("redefinition of function 'f'") != std::string::npos);
+    };
+
+    // 2. Instantiating f<int>() instantiates S<int>, colliding with namespace-scope void f(int) {}.
+    expect_err(R"cpp(
+        template <typename> struct S { friend void f(int) {} };
+        template <typename> void f() { S<int> s = {}; }
+        void f(int) {}
+        void g() { f<int>(); }
+    )cpp");
+
+    // 3. Reverse order: friend defined first, then namespace-scope definition (even with template f<> in scope).
+    expect_err(R"cpp(
+        template <typename> void f();
+        struct S { friend void f(int) {} };
+        void f(int) {}
+    )cpp");
+
+    // 4. Two instantiations of S<T> injecting duplicate non-dependent friend void f(int) {}.
+    expect_err(R"cpp(
+        template <typename> struct S { friend void f(int) {} };
+        S<int> a;
+        S<double> b;
+    )cpp");
+}
+
 } // namespace
 
 int main() {
@@ -475,6 +515,7 @@ int main() {
     test_spaceship_and_cxx23_features();
     test_compiler_builtins();
     test_extern_template_suppression();
+    test_friend_func_redefinition();
     std::cout << "test_templates: all assertions passed\n";
     return 0;
 }

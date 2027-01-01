@@ -1845,10 +1845,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 expect(tok_kind_t::semi, "';'");
                 if (freq_satisfied) {
                     friend_funcs.push_back(fn);
-                    decl_t* cur_ns_mem = m_sema.lookup_in_namespace(m_sema.current_ns(), fn->name, true);
-                    if (cur_ns_mem == nullptr || cur_ns_mem->kind == decl_kind_t::func_decl)
-                        m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
-                    if (fn->is_defaulted())
+                    if (m_sema.register_friend_func(m_sema.current_ns(), fn, true) && fn->is_defaulted())
                         m_sema.tu().decls.push_back(fn);
                 }
             } else if (kind() == tok_kind_t::l_brace) {
@@ -1867,11 +1864,10 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 fn->fn.body_tok_end    = static_cast<u32>(m_pos);
                 if (freq_satisfied) {
                     friend_funcs.push_back(fn);
-                    deferred_methods.push_back(fn);
-                    decl_t* cur_ns_mem = m_sema.lookup_in_namespace(m_sema.current_ns(), fn->name, true);
-                    if (cur_ns_mem == nullptr || cur_ns_mem->kind == decl_kind_t::func_decl)
-                        m_sema.add_ns_member(m_sema.current_ns(), fn->name, fn);
-                    m_sema.tu().decls.push_back(fn);
+                    if (m_sema.register_friend_func(m_sema.current_ns(), fn, true)) {
+                        deferred_methods.push_back(fn);
+                        m_sema.tu().decls.push_back(fn);
+                    }
                 }
             } else {
                 expect(tok_kind_t::semi, "';'");

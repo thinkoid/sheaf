@@ -2579,6 +2579,8 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                 }
             }
             decl_t* reg = m_sema.declare_ordinary(fnd);
+            if (reg != fnd && m_sema.is_func_defined(reg))
+                m_sema.error(fnd->span, "redefinition of function '" + std::string(m_sema.interner().view(fnd->name)) + "'");
 
             m_sema.push_scope();
             decl_t* prev_fn       = m_sema.current_func();

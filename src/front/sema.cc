@@ -748,8 +748,17 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
             && (prev->kind == decl_kind_t::func_decl
                 || (cpp_mode() && prev->kind == decl_kind_t::template_decl))) {
             if (cpp_mode()) {
-                // Search existing overload chain at this scope (or reopened namespace!) for matching parameter signature.
-                for (decl_t* cand = prev; cand != nullptr; cand = cand->next_overload) {
+                // Search existing overload chain at this scope (and enclosing namespace if `prev`
+                // came from a template binding, e.g. hidden friend defined alongside a template of the same name).
+                decl_t* chains[2] = {prev, nullptr};
+                if (!prev_from_ns && m_current_func == nullptr && m_class_stack.empty()
+                    && m_current_ns != nullptr && !m_in_tmpl_bind_scope) {
+                    decl_t* nprev = lookup_in_namespace(m_current_ns, d->name, false);
+                    if (nprev != nullptr && nprev != prev && nprev->kind == decl_kind_t::func_decl)
+                        chains[1] = nprev;
+                }
+                for (int ci = 0; ci < 2; ++ci)
+                for (decl_t* cand = chains[ci]; cand != nullptr; cand = cand->next_overload) {
                     if (cand == d) {
                         if (prev_from_ns) {
                             auto* b          = alloc_binding();
@@ -771,7 +780,7 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
                         && cand->type->is_func() && d->type->is_func()
                         && cand->type->fn.param_count == d->type->fn.param_count
                         && same_param_sig(cand->type, d->type)) {
-                        if (m_tu.fn_body(cand) != nullptr && d->fn.body != nullptr) {
+                        if (is_func_defined(cand) && is_func_defined(d)) {
                             error(d->span, "redefinition of function '" + std::string(m_interner.view(d->name)) + "'");
                             return cand;
                         }

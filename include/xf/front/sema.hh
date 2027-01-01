@@ -423,6 +423,8 @@ public:
     void           bind_reopened_ns_members(ns_decl_t* ns);
     void           leave_namespace() noexcept;
     void           add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d);
+    bool           is_func_defined(const decl_t* d) const noexcept;
+    bool           register_friend_func(ns_decl_t* ns, decl_t* fn, bool is_def);
     void           add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t);
     void           add_using_namespace(ns_decl_t* target);
     void           add_using_decl(decl_t* target, sym_id_t name);
