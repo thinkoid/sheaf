@@ -114,13 +114,15 @@ private:
     };
 
     struct decl_spec_t {
-        type_t* base_type      = nullptr;
-        u16     storage        = sc_none;
-        u32     cxx_flags      = df_none;
-        u32     align_override = 0;
+        type_t* base_type            = nullptr;
+        u16     storage              = sc_none;
+        u32     cxx_flags            = df_none;
+        u32     align_override       = 0;
+        u32     vector_bytes         = 0;
+        u32     neon_lanes           = 0;
         bool    is_packed            = false;
         bool    is_no_unique_address = false;
-        bool    has_type_spec  = false;
+        bool    has_type_spec        = false;
     };
 
     struct param_info_t {
@@ -130,6 +132,7 @@ private:
         bool     is_explicit_obj  = false; // C++23 deducing this (`this Self&& self`)
         span_t   span{};
         u32      def_tok_start    = 0u;    // deferred default argument token offset inside incomplete class body
+        bool     is_tmpl_dep      = false; // declared using a template parameter during template replay
     };
 
     struct qual_scope_t {
@@ -254,6 +257,7 @@ private:
     void           skip_balanced() noexcept;
     void           skip_template_angle_bracket() noexcept;
     void           skip_attributes();
+    void           parse_trailing_decl_attrs(type_t*& ty);
     sym_id_t       skip_asm_label();
     void           sync_to_stmt_or_semi() noexcept;
 
@@ -269,6 +273,7 @@ private:
     bool try_parse_paren_type_name(type_t*& out_ty);
     bool try_parse_qualified_scope(qual_scope_t& out);
     type_t* try_parse_qualified_type();
+    bool tokens_have_dependent_name(std::size_t lo, std::size_t hi) const noexcept;
 
     decl_spec_t      parse_decl_specs(bool allow_ctor_no_type = false);
     type_t*          parse_record_spec(bool is_union, bool is_class = false);

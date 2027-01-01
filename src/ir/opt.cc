@@ -311,6 +311,7 @@ bool is_pure_licm_op(op_t op) noexcept {
     case op_t::fsub:
     case op_t::fmul:
     case op_t::fneg:
+    case op_t::simd:
     case op_t::icmp_eq:
     case op_t::icmp_ne:
     case op_t::icmp_slt:
@@ -1362,25 +1363,65 @@ u32 run_const_and_copy_prop(func_t& fn) {
                         }
                     }
 
-                    // Boolean comparison simplifications (eliminates frontend zext(i1)->icmp_ne(0) chains).
-                    if (iop == op_t::icmp_ne && c_const && cv == 0u) {
-                        if (a.ty == val_ty_t::i1) {
-                            set_rep(iid, op0);
+                    // Boolean comparison simplifications (eliminates frontend zext(i1)->icmp_ne/eq(0) and xor(icmp, 1) chains).
+                    auto invert_icmp_op = [](op_t op) noexcept -> op_t {
+                        switch (op) {
+                        case op_t::icmp_eq:  return op_t::icmp_ne;
+                        case op_t::icmp_ne:  return op_t::icmp_eq;
+                        case op_t::icmp_slt: return op_t::icmp_sge;
+                        case op_t::icmp_sle: return op_t::icmp_sgt;
+                        case op_t::icmp_sgt: return op_t::icmp_sle;
+                        case op_t::icmp_sge: return op_t::icmp_slt;
+                        case op_t::icmp_ult: return op_t::icmp_uge;
+                        case op_t::icmp_ule: return op_t::icmp_ugt;
+                        case op_t::icmp_ugt: return op_t::icmp_ule;
+                        case op_t::icmp_uge: return op_t::icmp_ult;
+                        default:             return op_t::undef;
+                        }
+                    };
+                    auto unwrap_bool_i1 = [&](u32 vid) noexcept -> u32 {
+                        const inst_t& vi = fn.insts[vid];
+                        if (vi.ty == val_ty_t::i1)
+                            return vid;
+                        if (vi.op == op_t::zext && vi.op_count() == 1u
+                            && fn.insts[fn.inst_op(vi, 0u)].ty == val_ty_t::i1) {
+                            return fn.inst_op(vi, 0u);
+                        }
+                        return invalid_id;
+                    };
+                    if ((iop == op_t::icmp_ne && c_const && cv == 0u)
+                        || (iop == op_t::icmp_eq && c_const && cv == 1u)) {
+                        u32 b1 = unwrap_bool_i1(op0);
+                        if (b1 != invalid_id) {
+                            set_rep(iid, b1);
                             continue;
                         }
-                        if (a.op == op_t::zext && a.op_count() == 1u
-                            && fn.insts[fn.inst_op(a, 0u)].ty == val_ty_t::i1) {
-                            set_rep(iid, fn.inst_op(a, 0u));
-                            continue;
+                    } else if ((iop == op_t::icmp_eq && c_const && cv == 0u)
+                               || (iop == op_t::icmp_ne && c_const && cv == 1u)) {
+                        u32 b1 = unwrap_bool_i1(op0);
+                        if (b1 != invalid_id) {
+                            op_t inv = invert_icmp_op(fn.insts[b1].op);
+                            if (inv != op_t::undef && fn.insts[b1].op_count() == 2u) {
+                                u32 lhs = fn.inst_op(fn.insts[b1], 0u);
+                                u32 rhs = fn.inst_op(fn.insts[b1], 1u);
+                                fn.insts[iid].op = inv;
+                                fn.insts[iid].set_inline_ops(lhs, rhs);
+                                ++folded;
+                                changed = true;
+                                continue;
+                            }
                         }
-                    } else if (iop == op_t::icmp_eq && c_const && cv == 1u) {
-                        if (a.ty == val_ty_t::i1) {
-                            set_rep(iid, op0);
-                            continue;
-                        }
-                        if (a.op == op_t::zext && a.op_count() == 1u
-                            && fn.insts[fn.inst_op(a, 0u)].ty == val_ty_t::i1) {
-                            set_rep(iid, fn.inst_op(a, 0u));
+                    } else if (iop == op_t::xor_op && ity == val_ty_t::i1
+                               && ((c_const && cv == 1u) || (a_const && av == 1u))) {
+                        u32  src_id = (c_const && cv == 1u) ? op0 : op1;
+                        op_t inv    = invert_icmp_op(fn.insts[src_id].op);
+                        if (inv != op_t::undef && fn.insts[src_id].op_count() == 2u) {
+                            u32 lhs = fn.inst_op(fn.insts[src_id], 0u);
+                            u32 rhs = fn.inst_op(fn.insts[src_id], 1u);
+                            fn.insts[iid].op = inv;
+                            fn.insts[iid].set_inline_ops(lhs, rhs);
+                            ++folded;
+                            changed = true;
                             continue;
                         }
                     }
@@ -1693,7 +1734,7 @@ u32 run_gvn(func_t& fn) {
         k.op     = ins.op;
         k.ty     = ins.ty;
         k.target = ins.target_id;
-        if (ins.op == op_t::const_int || ins.op == op_t::const_float)
+        if (ins.op == op_t::const_int || ins.op == op_t::const_float || ins.op == op_t::simd)
             k.imm = ins.payload;
         if (ops.size() >= 1u) k.op0 = ops[0];
         if (ops.size() >= 2u) k.op1 = ops[1];
@@ -1986,6 +2027,103 @@ u32 run_dce(func_t& fn) {
 // Pass 8: Loop-Invariant Code Motion (pure non-trapping ops to preheader)
 // ---------------------------------------------------------------------------
 
+struct ptr_origin_t {
+    u32  base       = invalid_id;
+    i64  const_off  = 0;
+    bool has_offset = true;
+};
+
+ptr_origin_t trace_ptr_origin(const func_t& fn, u32 pid) noexcept {
+    ptr_origin_t r;
+    u32          cur = pid;
+    for (int depth = 0; depth < 12 && cur < fn.insts.size(); ++depth) {
+        const inst_t& ins = fn.insts[cur];
+        if (ins.op == op_t::gep_bytes && ins.op_count() == 2u) {
+            const inst_t& oins = fn.insts[fn.inst_op(ins, 1u)];
+            if (oins.op == op_t::const_int) {
+                i64 delta = (oins.ty == val_ty_t::i32)
+                                ? static_cast<i64>(static_cast<i32>(oins.imm_u64()))
+                                : static_cast<i64>(oins.imm_u64());
+                r.const_off += delta;
+            } else {
+                r.has_offset = false;
+            }
+            cur = fn.inst_op(ins, 0u);
+            continue;
+        }
+        if (ins.op == op_t::bitcast && ins.op_count() == 1u && fn.insts[fn.inst_op(ins, 0u)].ty == val_ty_t::ptr) {
+            cur = fn.inst_op(ins, 0u);
+            continue;
+        }
+        break;
+    }
+    r.base = cur;
+    return r;
+}
+
+std::vector<u8> compute_alloca_escaped(const func_t& fn) {
+    u32             ni = static_cast<u32>(fn.insts.size());
+    std::vector<u8> esc(ni, 0u);
+    for (const block_t& b : fn.blocks) {
+        for (u32 iid : b.insts) {
+            const inst_t& ins = fn.insts[iid];
+            if (ins.op == op_t::gep_bytes || ins.op == op_t::bitcast || ins.op == op_t::load)
+                continue;
+            auto ops = fn.inst_ops(ins);
+            for (std::size_t oi = 0u; oi < ops.size(); ++oi) {
+                if (ins.op == op_t::store && oi == 1u)
+                    continue; // store destination address does not escape the object
+                u32 op = ops[oi];
+                if (op >= ni || fn.insts[op].ty != val_ty_t::ptr)
+                    continue;
+                ptr_origin_t orig = trace_ptr_origin(fn, op);
+                if (orig.base < ni && fn.insts[orig.base].op == op_t::alloca_op)
+                    esc[orig.base] = 1u;
+            }
+        }
+    }
+    return esc;
+}
+
+bool ptrs_may_alias(const func_t&          fn,
+                    const std::vector<u8>& alloca_esc,
+                    const ptr_origin_t&    a,
+                    u32                    a_bytes,
+                    const ptr_origin_t&    b,
+                    u32                    b_bytes) noexcept {
+    if (a.base == b.base) {
+        if (a.has_offset && b.has_offset) {
+            i64 a_end = a.const_off + static_cast<i64>(a_bytes);
+            i64 b_end = b.const_off + static_cast<i64>(b_bytes);
+            if (a_end <= b.const_off || b_end <= a.const_off)
+                return false;
+        }
+        return true;
+    }
+
+    if (a.base >= fn.insts.size() || b.base >= fn.insts.size())
+        return true;
+
+    const inst_t& ba = fn.insts[a.base];
+    const inst_t& bb = fn.insts[b.base];
+
+    bool a_ident = (ba.op == op_t::alloca_op || ba.op == op_t::global_addr);
+    bool b_ident = (bb.op == op_t::alloca_op || bb.op == op_t::global_addr);
+    if (a_ident && b_ident) {
+        if (ba.op == op_t::global_addr && bb.op == op_t::global_addr && ba.target_id == bb.target_id)
+            return true;
+        return false; // Distinct allocas or distinct globals or alloca vs global never alias!
+    }
+
+    // A non-escaping local alloca can never alias any pointer derived from another base.
+    if (ba.op == op_t::alloca_op && !alloca_esc[a.base])
+        return false;
+    if (bb.op == op_t::alloca_op && !alloca_esc[b.base])
+        return false;
+
+    return true;
+}
+
 u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
     if (out_has_loops != nullptr)
         *out_has_loops = false;
@@ -2007,7 +2145,8 @@ u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
     if (out_has_loops != nullptr)
         *out_has_loops = true;
 
-    u32 hoisted = 0u;
+    std::vector<u8> alloca_esc = compute_alloca_escaped(fn);
+    u32             hoisted    = 0u;
 
     for (const auto& [header, latches] : header_latches) {
         if (header == 0u)
@@ -2063,19 +2202,35 @@ u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
             return dom.rpo_num[a] < dom.rpo_num[b];
         });
 
-        // Estimate loop register pressure (live-ins + header phis + call presence) so LICM
-        // avoids hoisting cheap rematerializable constants/address offsets or overflowing
-        // allocatable registers into loop-carried stack spills.
-        bool                            loop_has_call = false;
-        u32                             cur_gp        = 0u;
-        u32                             cur_fp        = 0u;
-        std::unordered_set<u32>         seen_live_in;
-        std::unordered_set<u32>         non_mem_gep_use;
+        // Estimate loop register pressure (live-ins + header phis + call presence) and collect
+        // loop memory writes for sound alias-aware invariant load hoisting.
+        bool loop_has_call         = false;
+        bool loop_has_opaque_write = false;
+        u32  cur_gp                = 0u;
+        u32  cur_fp                = 0u;
+        struct loop_store_t {
+            ptr_origin_t orig;
+            u32          bytes = 1u;
+        };
+        std::vector<loop_store_t> loop_stores;
+        std::unordered_set<u32>   seen_live_in;
+        std::unordered_set<u32>   non_mem_gep_use;
         for (u32 b : loop_blocks) {
             for (u32 iid : fn.blocks[b].insts) {
                 const inst_t& ins = fn.insts[iid];
-                if (ins.op == op_t::call || ins.op == op_t::invoke)
-                    loop_has_call = true;
+                if (ins.op == op_t::call || ins.op == op_t::invoke) {
+                    loop_has_call         = true;
+                    loop_has_opaque_write = true;
+                } else if (ins.op == op_t::memcpy_op || ins.op == op_t::memset_op
+                           || ins.op == op_t::atomic_store || ins.op == op_t::atomic_rmw
+                           || ins.op == op_t::atomic_cas || ins.op == op_t::fence
+                           || ins.op == op_t::va_arg || ins.op == op_t::va_start
+                           || ins.op == op_t::va_copy) {
+                    loop_has_opaque_write = true;
+                } else if (ins.op == op_t::store && ins.op_count() >= 2u) {
+                    u32 vbytes = std::max<u32>(1u, val_ty_bytes(fn.insts[fn.inst_op(ins, 0u)].ty));
+                    loop_stores.push_back(loop_store_t{trace_ptr_origin(fn, fn.inst_op(ins, 1u)), vbytes});
+                }
                 if (b == header && ins.op == op_t::phi) {
                     if (is_float_ty(ins.ty))
                         ++cur_fp;
@@ -2103,7 +2258,60 @@ u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
         const u32 max_gp = loop_has_call ? 8u : 14u;
         const u32 max_fp = loop_has_call ? 6u : 12u;
 
-        // Hoist pure non-trapping loop-invariant instructions in RPO order until fixed point.
+        // Collect pointers already dereferenced in blocks dominating `preheader` (guaranteed non-faulting).
+        std::unordered_set<u32> deref_before_loop;
+        for (u32 db = preheader; db != invalid_id; db = (db == 0u ? invalid_id : dom.idom[db])) {
+            for (u32 iid : fn.blocks[db].insts) {
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op == op_t::load && ins.op_count() >= 1u)
+                    deref_before_loop.insert(fn.inst_op(ins, 0u));
+                else if (ins.op == op_t::store && ins.op_count() >= 2u)
+                    deref_before_loop.insert(fn.inst_op(ins, 1u));
+            }
+        }
+
+        auto can_hoist_load = [&](u32 blk_id, const inst_t& ins) -> bool {
+            if (ins.op != op_t::load || ins.is_volatile() || ins.op_count() < 1u)
+                return false;
+            if (ins.ty == val_ty_t::void_ty || ins.ty == val_ty_t::i128
+                || ins.ty == val_ty_t::v128 || ins.ty == val_ty_t::v256) {
+                return false;
+            }
+            u32           pid  = fn.inst_op(ins, 0u);
+            const inst_t& pins = fn.insts[pid];
+            if (in_loop[pins.block_id] || !dom.dominates(pins.block_id, preheader))
+                return false;
+
+            u32          lbytes = std::max<u32>(1u, val_ty_bytes(ins.ty));
+            ptr_origin_t lorig  = trace_ptr_origin(fn, pid);
+
+            // Speculative-load safety: must never fault if loop runs 0 times.
+            bool safe_spec = (blk_id == header) || deref_before_loop.contains(pid);
+            if (!safe_spec && lorig.base < fn.insts.size() && lorig.has_offset && lorig.const_off >= 0) {
+                const inst_t& base_ins = fn.insts[lorig.base];
+                if (base_ins.op == op_t::alloca_op
+                    && static_cast<u64>(lorig.const_off) + lbytes <= base_ins.imm_u64()) {
+                    safe_spec = true;
+                }
+            }
+            if (!safe_spec)
+                return false;
+
+            // Alias check against all writes in the loop.
+            if (loop_has_opaque_write) {
+                if (lorig.base >= fn.insts.size() || fn.insts[lorig.base].op != op_t::alloca_op
+                    || alloca_esc[lorig.base]) {
+                    return false;
+                }
+            }
+            for (const loop_store_t& st : loop_stores) {
+                if (ptrs_may_alias(fn, alloca_esc, lorig, lbytes, st.orig, st.bytes))
+                    return false;
+            }
+            return true;
+        };
+
+        // Hoist pure non-trapping ops and alias-free loop-invariant loads in RPO order until fixed point.
         std::vector<u32> hoisted_ids;
         bool             changed = true;
         while (changed) {
@@ -2115,13 +2323,24 @@ u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
                 for (std::size_t i = 0u; i < blk.insts.size(); ++i) {
                     u32     iid = blk.insts[i];
                     inst_t& ins = fn.insts[iid];
+                    bool    over_cap = is_float_ty(ins.ty) ? (cur_fp >= max_fp)
+                                                           : (ins.ty != val_ty_t::void_ty && cur_gp >= max_gp);
+                    if (!over_cap && can_hoist_load(b, ins)) {
+                        fn.insts[iid].block_id = preheader;
+                        hoisted_ids.push_back(iid);
+                        if (is_float_ty(fn.insts[iid].ty))
+                            ++cur_fp;
+                        else if (fn.insts[iid].ty != val_ty_t::void_ty)
+                            ++cur_gp;
+                        ++hoisted;
+                        changed = true;
+                        continue;
+                    }
                     if (is_pure_licm_op(ins.op) && !is_cheap_remat_const(ins)) {
                         // Do not hoist small-offset `gep_bytes` that folds directly into load/store addressing.
                         bool skip_addr = (ins.op == op_t::gep_bytes && ins.op_count() == 2u
                                           && !non_mem_gep_use.contains(iid)
                                           && is_cheap_addr_or_imm_alu(fn, ins));
-                        bool over_cap  = is_float_ty(ins.ty) ? (cur_fp >= max_fp)
-                                                             : (ins.ty != val_ty_t::void_ty && cur_gp >= max_gp);
                         if (!skip_addr && !over_cap) {
                             bool inv = true;
                             for (u32 op : fn.inst_ops(ins)) {
@@ -2180,6 +2399,796 @@ u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
     }
 
     return hoisted;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 8c: Loop-Strength Reduction (Pointer IV for non-foldable struct strides)
+// ---------------------------------------------------------------------------
+
+u32 run_lsr(func_t& fn) {
+    if (fn.blocks.size() < 2u)
+        return 0u;
+
+    cfg_dom_t dom = build_cfg_dom(fn);
+    std::unordered_map<u32, std::vector<u32>> header_latches;
+    for (u32 b : dom.rpo) {
+        for (u32 s : dom.succs[b]) {
+            if (dom.dominates(s, b))
+                header_latches[s].push_back(b);
+        }
+    }
+    if (header_latches.empty())
+        return 0u;
+
+    u32 reduced = 0u;
+
+    for (const auto& [header, latches] : header_latches) {
+        if (header == 0u || latches.size() != 1u)
+            continue;
+        u32 latch = latches[0u];
+
+        // Collect natural loop blocks.
+        std::vector<u8>  in_loop(dom.nb, 0u);
+        std::vector<u32> loop_blocks;
+        std::vector<u32> work;
+        in_loop[header] = 1u;
+        loop_blocks.push_back(header);
+        if (!in_loop[latch]) {
+            in_loop[latch] = 1u;
+            loop_blocks.push_back(latch);
+            work.push_back(latch);
+        }
+        while (!work.empty()) {
+            u32 cur = work.back();
+            work.pop_back();
+            for (u32 p : dom.preds[cur]) {
+                if (!in_loop[p]) {
+                    in_loop[p] = 1u;
+                    loop_blocks.push_back(p);
+                    work.push_back(p);
+                }
+            }
+        }
+
+        // Unique outside preheader ending in unconditional `br header`.
+        u32  preheader = invalid_id;
+        bool valid_ph  = true;
+        for (u32 p : dom.preds[header]) {
+            if (in_loop[p])
+                continue;
+            if (preheader != invalid_id) {
+                valid_ph = false;
+                break;
+            }
+            preheader = p;
+        }
+        if (!valid_ph || preheader == invalid_id)
+            continue;
+        const block_t& ph_blk = fn.blocks[preheader];
+        if (ph_blk.insts.empty() || fn.insts[ph_blk.insts.back()].op != op_t::br
+            || fn.insts[ph_blk.insts.back()].bb_true() != header) {
+            continue;
+        }
+
+        // Skip loops with calls or high GP pressure to avoid introducing callee-saved spills.
+        bool loop_has_call = false;
+        u32  header_phis   = 0u;
+        for (u32 b : loop_blocks) {
+            for (u32 iid : fn.blocks[b].insts) {
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op == op_t::call || ins.op == op_t::invoke)
+                    loop_has_call = true;
+                if (b == header && ins.op == op_t::phi)
+                    ++header_phis;
+            }
+        }
+        if (loop_has_call || header_phis >= 8u)
+            continue;
+
+        // Identify basic integer induction variables in `header`.
+        struct biv_t {
+            u32      phi_id   = invalid_id;
+            u32      init_val = invalid_id;
+            val_ty_t ty       = val_ty_t::i64;
+            i64      step     = 0;
+            bool     u32_ult1 = false; // u32 iv with step == +1 bounded by icmp_ult in header
+        };
+        std::unordered_map<u32, biv_t> bivs;
+
+        // Check header exit icmp_ult(iv, bound) for sound zext(u32) LSR.
+        u32 header_ult_lhs = invalid_id;
+        if (!fn.blocks[header].insts.empty()) {
+            const inst_t& hterm = fn.insts[fn.blocks[header].insts.back()];
+            if (hterm.op == op_t::cond_br && hterm.op_count() == 1u) {
+                const inst_t& hcmp = fn.insts[fn.inst_op(hterm, 0u)];
+                if (hcmp.op == op_t::icmp_ult && hcmp.op_count() == 2u)
+                    header_ult_lhs = fn.inst_op(hcmp, 0u);
+            }
+        }
+
+        for (u32 iid : fn.blocks[header].insts) {
+            const inst_t& ins = fn.insts[iid];
+            if (ins.op != op_t::phi)
+                break;
+            if (ins.ty != val_ty_t::i64 && ins.ty != val_ty_t::i32)
+                continue;
+            u32  init_v  = invalid_id;
+            u32  latch_v = invalid_id;
+            bool ok      = true;
+            for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                if (inc.block_id == preheader)
+                    init_v = inc.val_id;
+                else if (inc.block_id == latch)
+                    latch_v = inc.val_id;
+                else
+                    ok = false;
+            }
+            if (!ok || init_v == invalid_id || latch_v == invalid_id)
+                continue;
+            const inst_t& lins = fn.insts[latch_v];
+            if ((lins.op != op_t::add && lins.op != op_t::sub) || lins.op_count() != 2u)
+                continue;
+            u32 lop0 = fn.inst_op(lins, 0u);
+            u32 lop1 = fn.inst_op(lins, 1u);
+            i64 step = 0;
+            if (lop0 == iid && fn.insts[lop1].op == op_t::const_int) {
+                step = sext_int(fn.insts[lop1].imm_u64(), lins.ty);
+                if (lins.op == op_t::sub) step = -step;
+            } else if (lins.op == op_t::add && lop1 == iid && fn.insts[lop0].op == op_t::const_int) {
+                step = sext_int(fn.insts[lop0].imm_u64(), lins.ty);
+            } else {
+                continue;
+            }
+            if (step == 0)
+                continue;
+            biv_t b;
+            b.phi_id   = iid;
+            b.init_val = init_v;
+            b.ty       = ins.ty;
+            b.step     = step;
+            b.u32_ult1 = (ins.ty == val_ty_t::i32 && step == 1 && iid == header_ult_lhs);
+            bivs.emplace(iid, b);
+        }
+        if (bivs.empty())
+            continue;
+
+        // Deduplicate pointer IVs by (base, biv, stride) and cap at 3 per loop.
+        struct piv_key_t {
+            u32 base   = invalid_id;
+            u32 biv_id = invalid_id;
+            i64 stride = 0;
+            bool operator==(const piv_key_t& o) const noexcept = default;
+        };
+        struct piv_entry_t {
+            piv_key_t key;
+            u32       phi_id = invalid_id;
+        };
+        std::vector<piv_entry_t> created_pivs;
+        std::vector<u32>         rep(fn.insts.size());
+        for (u32 i = 0u; i < rep.size(); ++i)
+            rep[i] = i;
+        std::vector<u8> dead(fn.insts.size(), 0u);
+        u32             loop_reduced = 0u;
+
+        for (u32 b : loop_blocks) {
+            std::vector<u32> b_insts = fn.blocks[b].insts;
+            for (u32 iid : b_insts) {
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op != op_t::gep_bytes || ins.op_count() != 2u)
+                    continue;
+                u32 base_id = fn.inst_op(ins, 0u);
+                u32 off_id  = fn.inst_op(ins, 1u);
+                if (in_loop[fn.insts[base_id].block_id]
+                    || !dom.dominates(fn.insts[base_id].block_id, preheader)) {
+                    continue;
+                }
+
+                // Match `mul(idx, C)` or `shl(idx, K)` where stride cannot fold into AArch64 `[base, idx, lsl #0..3]`.
+                const inst_t& oins   = fn.insts[off_id];
+                u32           idx_id = invalid_id;
+                i64           stride = 0;
+                if (oins.op == op_t::mul && oins.ty == val_ty_t::i64 && oins.op_count() == 2u) {
+                    u32 m0 = fn.inst_op(oins, 0u);
+                    u32 m1 = fn.inst_op(oins, 1u);
+                    if (fn.insts[m1].op == op_t::const_int) {
+                        idx_id = m0;
+                        stride = static_cast<i64>(fn.insts[m1].imm_u64());
+                    } else if (fn.insts[m0].op == op_t::const_int) {
+                        idx_id = m1;
+                        stride = static_cast<i64>(fn.insts[m0].imm_u64());
+                    }
+                } else if (oins.op == op_t::shl && oins.ty == val_ty_t::i64 && oins.op_count() == 2u) {
+                    u32 s1 = fn.inst_op(oins, 1u);
+                    if (fn.insts[s1].op == op_t::const_int) {
+                        u64 sh = fn.insts[s1].imm_u64();
+                        if (sh >= 4u && sh <= 12u) {
+                            idx_id = fn.inst_op(oins, 0u);
+                            stride = i64{1} << sh;
+                        }
+                    }
+                }
+                if (idx_id == invalid_id || stride == 0)
+                    continue;
+                // Only strength-reduce strides that do NOT fold into AArch64 scaled addressing (1, 2, 4, 8).
+                if (stride == 1 || stride == 2 || stride == 4 || stride == 8)
+                    continue;
+
+                // Unwrap `sext(i32->i64)` or bounded `zext(u32->i64)` to find a BIV.
+                u32  biv_id   = idx_id;
+                bool is_zext  = false;
+                bool is_sext  = false;
+                if (fn.insts[idx_id].op == op_t::sext && fn.insts[idx_id].op_count() == 1u) {
+                    biv_id  = fn.inst_op(fn.insts[idx_id], 0u);
+                    is_sext = true;
+                } else if (fn.insts[idx_id].op == op_t::zext && fn.insts[idx_id].op_count() == 1u) {
+                    biv_id  = fn.inst_op(fn.insts[idx_id], 0u);
+                    is_zext = true;
+                }
+                auto bit = bivs.find(biv_id);
+                if (bit == bivs.end())
+                    continue;
+                const biv_t& bv = bit->second;
+                if (is_zext && !bv.u32_ult1)
+                    continue;
+                if (!is_zext && !is_sext && bv.ty != val_ty_t::i64)
+                    continue;
+
+                piv_key_t key{base_id, biv_id, stride};
+                u32       piv_phi = invalid_id;
+                for (const piv_entry_t& pe : created_pivs) {
+                    if (pe.key == key) {
+                        piv_phi = pe.phi_id;
+                        break;
+                    }
+                }
+                if (piv_phi == invalid_id) {
+                    if (created_pivs.size() >= 3u)
+                        continue;
+                    // Build initial pointer in `preheader`: base + init_val * stride (skip mul if init_val == 0).
+                    u32 init_ptr = base_id;
+                    const inst_t& init_ins = fn.insts[bv.init_val];
+                    if (!(init_ins.op == op_t::const_int && init_ins.imm_u64() == 0u)) {
+                        u32 init64 = bv.init_val;
+                        if (bv.ty != val_ty_t::i64) {
+                            inst_t ex;
+                            ex.op = is_zext ? op_t::zext : op_t::sext;
+                            ex.ty = val_ty_t::i64;
+                            ex.set_inline_ops(bv.init_val);
+                            init64 = alloc_detached_inst(fn, preheader, ex);
+                            fn.blocks[preheader].insts.insert(fn.blocks[preheader].insts.end() - 1, init64);
+                        }
+                        inst_t sc;
+                        sc.op = op_t::const_int;
+                        sc.ty = val_ty_t::i64;
+                        sc.set_imm_u64(static_cast<u64>(stride));
+                        u32 sc_id = alloc_detached_inst(fn, preheader, sc);
+                        fn.blocks[preheader].insts.insert(fn.blocks[preheader].insts.end() - 1, sc_id);
+
+                        inst_t ml;
+                        ml.op = op_t::mul;
+                        ml.ty = val_ty_t::i64;
+                        ml.set_inline_ops(init64, sc_id);
+                        u32 ml_id = alloc_detached_inst(fn, preheader, ml);
+                        fn.blocks[preheader].insts.insert(fn.blocks[preheader].insts.end() - 1, ml_id);
+
+                        inst_t gp;
+                        gp.op = op_t::gep_bytes;
+                        gp.ty = val_ty_t::ptr;
+                        gp.set_inline_ops(base_id, ml_id);
+                        init_ptr = alloc_detached_inst(fn, preheader, gp);
+                        fn.blocks[preheader].insts.insert(fn.blocks[preheader].insts.end() - 1, init_ptr);
+                    }
+
+                    // Create pointer phi in `header` and step gep_bytes(phi, step * stride) in `latch`.
+                    inst_t phi;
+                    phi.op = op_t::phi;
+                    phi.ty = val_ty_t::ptr;
+                    piv_phi = alloc_detached_inst(fn, header, phi);
+                    fn.blocks[header].insts.insert(fn.blocks[header].insts.begin(), piv_phi);
+
+                    inst_t step_c;
+                    step_c.op = op_t::const_int;
+                    step_c.ty = val_ty_t::i64;
+                    step_c.set_imm_u64(static_cast<u64>(bv.step * stride));
+                    u32 step_cid = alloc_detached_inst(fn, latch, step_c);
+                    fn.blocks[latch].insts.insert(fn.blocks[latch].insts.end() - 1, step_cid);
+
+                    inst_t next_p;
+                    next_p.op = op_t::gep_bytes;
+                    next_p.ty = val_ty_t::ptr;
+                    next_p.set_inline_ops(piv_phi, step_cid);
+                    u32 next_pid = alloc_detached_inst(fn, latch, next_p);
+                    fn.blocks[latch].insts.insert(fn.blocks[latch].insts.end() - 1, next_pid);
+
+                    fn.add_phi_in(fn.insts[piv_phi], phi_incoming_t{preheader, init_ptr});
+                    fn.add_phi_in(fn.insts[piv_phi], phi_incoming_t{latch, next_pid});
+                    created_pivs.push_back(piv_entry_t{key, piv_phi});
+                }
+
+                if (iid < rep.size()) {
+                    rep[iid]  = piv_phi;
+                    dead[iid] = 1u;
+                    ++loop_reduced;
+                    ++reduced;
+                }
+            }
+        }
+
+        if (loop_reduced > 0u) {
+            // Resize rep/dead to include newly allocated instructions (identity for new insts).
+            std::size_t old_sz = rep.size();
+            rep.resize(fn.insts.size());
+            dead.resize(fn.insts.size(), 0u);
+            for (std::size_t i = old_sz; i < rep.size(); ++i)
+                rep[i] = static_cast<u32>(i);
+            apply_replacements(fn, rep);
+            sweep_dead_insts(fn, dead);
+        }
+    }
+
+    return reduced;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 8d: Bottom-Tested Loop Rotation (2 branches/iter -> 1 branch/iter)
+// ---------------------------------------------------------------------------
+
+u32 run_loop_rotate(func_t& fn) {
+    if (fn.blocks.size() < 3u)
+        return 0u;
+
+    u32 total_rotated = 0u;
+
+    for (int iter = 0; iter < 6; ++iter) {
+        cfg_dom_t dom = build_cfg_dom(fn);
+        std::unordered_map<u32, std::vector<u32>> header_latches;
+        for (u32 b : dom.rpo) {
+            for (u32 s : dom.succs[b]) {
+                if (dom.dominates(s, b))
+                    header_latches[s].push_back(b);
+            }
+        }
+        if (header_latches.empty())
+            break;
+
+        bool rotated_one = false;
+
+        for (const auto& [header, latches] : header_latches) {
+            if (header == 0u || latches.size() != 1u)
+                continue;
+            u32 latch = latches[0u];
+            if (latch == header)
+                continue;
+
+            // Collect natural loop blocks.
+            std::vector<u8>  in_loop(dom.nb, 0u);
+            std::vector<u32> loop_blocks;
+            std::vector<u32> work;
+            in_loop[header] = 1u;
+            loop_blocks.push_back(header);
+            in_loop[latch] = 1u;
+            loop_blocks.push_back(latch);
+            work.push_back(latch);
+            while (!work.empty()) {
+                u32 cur = work.back();
+                work.pop_back();
+                for (u32 p : dom.preds[cur]) {
+                    if (!in_loop[p]) {
+                        in_loop[p] = 1u;
+                        loop_blocks.push_back(p);
+                        work.push_back(p);
+                    }
+                }
+            }
+
+            // Require unique outside preheader ending in unconditional `br header`, and `latch` ending in `br header`.
+            u32  preheader = invalid_id;
+            bool valid_ph  = true;
+            for (u32 p : dom.preds[header]) {
+                if (in_loop[p])
+                    continue;
+                if (preheader != invalid_id) {
+                    valid_ph = false;
+                    break;
+                }
+                preheader = p;
+            }
+            if (!valid_ph || preheader == invalid_id)
+                continue;
+            if (fn.blocks[preheader].insts.empty()
+                || fn.insts[fn.blocks[preheader].insts.back()].op != op_t::br
+                || fn.insts[fn.blocks[preheader].insts.back()].bb_true() != header) {
+                continue;
+            }
+            if (fn.blocks[latch].insts.empty()
+                || fn.insts[fn.blocks[latch].insts.back()].op != op_t::br
+                || fn.insts[fn.blocks[latch].insts.back()].bb_true() != header) {
+                continue;
+            }
+
+            // Require `header` ends in `cond_br(cond, body, exit)` (or flipped) where `body` is inside
+            // the loop (with unique pred = header and no phis) and `exit` is outside the loop.
+            const block_t& hblk = fn.blocks[header];
+            if (hblk.insts.empty())
+                continue;
+            const inst_t& hterm = fn.insts[hblk.insts.back()];
+            if (hterm.op != op_t::cond_br || hterm.op_count() != 1u)
+                continue;
+            u32  orig_cond  = fn.inst_op(hterm, 0u);
+            u32  bt         = hterm.bb_true();
+            u32  bf         = hterm.bb_false();
+            bool true_in    = (bt < dom.nb && in_loop[bt] && bt != header);
+            bool false_in   = (bf < dom.nb && in_loop[bf] && bf != header);
+            if (true_in == false_in)
+                continue;
+            u32 body = true_in ? bt : bf;
+            u32 exit = true_in ? bf : bt;
+            if (exit == header || in_loop[exit])
+                continue;
+            if (dom.preds[body].size() != 1u || dom.preds[body][0u] != header)
+                continue;
+            if (!fn.blocks[body].insts.empty() && fn.insts[fn.blocks[body].insts.front()].op == op_t::phi)
+                continue;
+
+            // Collect header phis and small pure condition instructions (<= 6 insts).
+            std::vector<u32>                      h_phis;
+            std::vector<u32>                      h_conds;
+            std::unordered_map<u32, u32>          phi_pre_val;
+            std::unordered_map<u32, u32>          phi_latch_val;
+            std::unordered_set<u32>               h_cond_set;
+            bool                                  ok = true;
+
+            for (std::size_t i = 0u; i + 1u < hblk.insts.size(); ++i) {
+                u32           iid = hblk.insts[i];
+                const inst_t& ins = fn.insts[iid];
+                if (ins.op == op_t::phi) {
+                    u32 pv = invalid_id;
+                    u32 lv = invalid_id;
+                    for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                        if (inc.block_id == preheader) pv = inc.val_id;
+                        else if (inc.block_id == latch) lv = inc.val_id;
+                        else ok = false;
+                    }
+                    if (!ok || pv == invalid_id || lv == invalid_id) {
+                        ok = false;
+                        break;
+                    }
+                    h_phis.push_back(iid);
+                    phi_pre_val[iid]   = pv;
+                    phi_latch_val[iid] = lv;
+                } else {
+                    if (!is_pure_licm_op(ins.op) || h_conds.size() >= 6u) {
+                        ok = false;
+                        break;
+                    }
+                    h_conds.push_back(iid);
+                    h_cond_set.insert(iid);
+                }
+            }
+            if (!ok)
+                continue;
+
+            // Verify no non-phi header inst is used outside header, and classify header phi uses outside the loop.
+            // A use in block `use_bb` dominated by `exit` needs a merge phi in `exit`; a use dominated by `body`
+            // (e.g. an early-return/break block) remains dominated by the moved phi in `body`; any other outside use
+            // (e.g. a merge reachable from both `exit` and an early exit) prevents rotation.
+            std::unordered_set<u32> outside_used_phis;
+            for (u32 b : dom.rpo) {
+                if (b == header)
+                    continue;
+                for (u32 iid : fn.blocks[b].insts) {
+                    const inst_t& ins = fn.insts[iid];
+                    auto check_use = [&](u32 u, u32 use_bb) {
+                        if (h_cond_set.contains(u)) {
+                            ok = false;
+                            return;
+                        }
+                        if (!in_loop[use_bb] && phi_pre_val.contains(u)) {
+                            if (dom.dominates(exit, use_bb)) {
+                                outside_used_phis.insert(u);
+                            } else if (dom.dominates(body, use_bb)) {
+                                // Still dominated by `body` after header phis move to `body`.
+                            } else {
+                                ok = false;
+                            }
+                        }
+                    };
+                    if (ins.op == op_t::phi) {
+                        for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                            if (b == exit && inc.block_id == header) {
+                                // Handled by updating exit phis directly below; make sure non-phi header conds aren't used.
+                                if (h_cond_set.contains(inc.val_id))
+                                    ok = false;
+                            } else if (inc.block_id == header) {
+                                ok = false;
+                            } else {
+                                check_use(inc.val_id, inc.block_id);
+                            }
+                        }
+                    } else {
+                        for (u32 op : fn.inst_ops(ins))
+                            check_use(op, b);
+                    }
+                }
+                if (!ok)
+                    break;
+            }
+            if (!ok)
+                continue;
+
+            // If any header phi is used directly outside the loop (or exit has phis), require exit's sole pred == header
+            // so we can cleanly insert/update merge phis in `exit` with predecessors {preheader, latch}.
+            bool exit_has_phis = (!fn.blocks[exit].insts.empty() && fn.insts[fn.blocks[exit].insts.front()].op == op_t::phi);
+            if ((!outside_used_phis.empty() || exit_has_phis)
+                && (dom.preds[exit].size() != 1u || dom.preds[exit][0u] != header)) {
+                continue;
+            }
+
+            // Helper to clone header condition instructions into target block, remapping header phis via `val_map`.
+            auto emit_cond_clone = [&](u32 dst_bb, const std::unordered_map<u32, u32>& phi_map) -> u32 {
+                std::unordered_map<u32, u32> cmap = phi_map;
+                for (u32 cid : h_conds) {
+                    inst_t copy = fn.insts[cid];
+                    auto   ops  = fn.inst_ops(fn.insts[cid]);
+                    std::vector<u32> nops(ops.begin(), ops.end());
+                    for (u32& op : nops) {
+                        auto it = cmap.find(op);
+                        if (it != cmap.end())
+                            op = it->second;
+                    }
+                    copy.clear_ops();
+                    u32 nid = alloc_detached_inst(fn, dst_bb, copy);
+                    fn.set_ops(fn.insts[nid], nops);
+                    fn.blocks[dst_bb].insts.insert(fn.blocks[dst_bb].insts.end() - 1, nid);
+                    cmap[cid] = nid;
+                }
+                auto it       = cmap.find(orig_cond);
+                return it != cmap.end() ? it->second : orig_cond;
+            };
+
+            // 1. Update preheader terminator: br header -> cond_br(pre_cond, body/exit).
+            u32 pre_cond = emit_cond_clone(preheader, phi_pre_val);
+            {
+                u32     term_id = fn.blocks[preheader].insts.back();
+                inst_t& pterm   = fn.insts[term_id];
+                pterm.op        = op_t::cond_br;
+                pterm.set_inline_ops(pre_cond);
+                pterm.set_bbs(true_in ? body : exit, true_in ? exit : body);
+            }
+
+            // 2. Update latch terminator: br header -> cond_br(latch_cond, body/exit).
+            u32 latch_cond = emit_cond_clone(latch, phi_latch_val);
+            {
+                u32     term_id = fn.blocks[latch].insts.back();
+                inst_t& lterm   = fn.insts[term_id];
+                lterm.op        = op_t::cond_br;
+                lterm.set_inline_ops(latch_cond);
+                lterm.set_bbs(true_in ? body : exit, true_in ? exit : body);
+            }
+
+            // 3. Move header phis into `body` (their incoming blocks are already {preheader, latch}!).
+            for (u32 pid : h_phis)
+                fn.insts[pid].block_id = body;
+            fn.blocks[body].insts.insert(fn.blocks[body].insts.begin(), h_phis.begin(), h_phis.end());
+
+            // 4. Update existing `exit` phis that had incoming `header` -> {preheader, latch}.
+            for (u32 iid : fn.blocks[exit].insts) {
+                inst_t& ins = fn.insts[iid];
+                if (ins.op != op_t::phi)
+                    break;
+                std::vector<phi_incoming_t> new_in;
+                for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                    if (inc.block_id == header) {
+                        auto pit = phi_pre_val.find(inc.val_id);
+                        if (pit != phi_pre_val.end()) {
+                            new_in.push_back(phi_incoming_t{preheader, pit->second});
+                            new_in.push_back(phi_incoming_t{latch, phi_latch_val[inc.val_id]});
+                        } else {
+                            new_in.push_back(phi_incoming_t{preheader, inc.val_id});
+                            new_in.push_back(phi_incoming_t{latch, inc.val_id});
+                        }
+                    } else {
+                        new_in.push_back(inc);
+                    }
+                }
+                fn.set_phi_in(ins, new_in);
+            }
+
+            // 5. Insert exit merge phis for any header phi used directly outside the loop.
+            if (!outside_used_phis.empty()) {
+                std::unordered_map<u32, u32> exit_phi_map;
+                for (u32 pid : h_phis) {
+                    if (!outside_used_phis.contains(pid))
+                        continue;
+                    inst_t ep;
+                    ep.op  = op_t::phi;
+                    ep.ty  = fn.insts[pid].ty;
+                    u32 eid = alloc_detached_inst(fn, exit, ep);
+                    fn.add_phi_in(fn.insts[eid], phi_incoming_t{preheader, phi_pre_val[pid]});
+                    fn.add_phi_in(fn.insts[eid], phi_incoming_t{latch, phi_latch_val[pid]});
+                    fn.blocks[exit].insts.insert(fn.blocks[exit].insts.begin(), eid);
+                    exit_phi_map[pid] = eid;
+                }
+                for (u32 b : dom.rpo) {
+                    if (b == header || in_loop[b])
+                        continue;
+                    bool exit_dom_b = dom.dominates(exit, b);
+                    for (u32 iid : fn.blocks[b].insts) {
+                        inst_t& ins = fn.insts[iid];
+                        if (ins.op == op_t::phi) {
+                            if (b == exit)
+                                continue;
+                            for (phi_incoming_t& inc : fn.phi_in(ins)) {
+                                if (!dom.dominates(exit, inc.block_id))
+                                    continue;
+                                auto it = exit_phi_map.find(inc.val_id);
+                                if (it != exit_phi_map.end())
+                                    inc.val_id = it->second;
+                            }
+                        } else if (exit_dom_b) {
+                            for (u32& op : fn.inst_ops(ins)) {
+                                auto it = exit_phi_map.find(op);
+                                if (it != exit_phi_map.end())
+                                    op = it->second;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clear dead header (compacted away cleanly).
+            fn.blocks[header].insts.clear();
+            inst_t unr;
+            unr.op = op_t::unreachable;
+            unr.ty = val_ty_t::void_ty;
+            u32 uid = alloc_detached_inst(fn, header, unr);
+            fn.blocks[header].insts.push_back(uid);
+
+            ++total_rotated;
+            rotated_one = true;
+            break;
+        }
+
+        if (!rotated_one)
+            break;
+    }
+
+    return total_rotated;
+}
+
+// ---------------------------------------------------------------------------
+// Pass 8e: Sink single-use addressing ops adjacent to gep_bytes + load/store
+// ---------------------------------------------------------------------------
+
+void run_sink_addr_ops(func_t& fn) {
+    u32              ni = static_cast<u32>(fn.insts.size());
+    std::vector<u32> uses(ni, 0u);
+    for (const block_t& b : fn.blocks) {
+        for (u32 iid : b.insts) {
+            const inst_t& ins = fn.insts[iid];
+            if (ins.op == op_t::phi) {
+                for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                    if (inc.val_id < ni)
+                        ++uses[inc.val_id];
+                }
+            } else {
+                for (u32 op : fn.inst_ops(ins)) {
+                    if (op < ni)
+                        ++uses[op];
+                }
+            }
+        }
+    }
+
+    for (block_t& blk : fn.blocks) {
+        if (blk.insts.size() < 3u)
+            continue;
+        std::vector<u8> sunk(blk.insts.size(), 0u);
+        std::vector<u32> pos_in_blk;
+        bool             any_cand = false;
+        for (std::size_t i = 0u; i < blk.insts.size(); ++i) {
+            const inst_t& ins = fn.insts[blk.insts[i]];
+            if (ins.op == op_t::gep_bytes && uses[blk.insts[i]] == 1u) {
+                any_cand = true;
+                break;
+            }
+        }
+        if (!any_cand)
+            continue;
+
+        // Build local map iid -> index in block.
+        std::unordered_map<u32, std::size_t> bpos;
+        bpos.reserve(blk.insts.size() * 2u);
+        for (std::size_t i = 0u; i < blk.insts.size(); ++i)
+            bpos[blk.insts[i]] = i;
+
+        std::vector<std::vector<u32>> before(blk.insts.size());
+        bool                          moved = false;
+
+        for (std::size_t i = 0u; i < blk.insts.size(); ++i) {
+            u32           mid = blk.insts[i];
+            const inst_t& mem = fn.insts[mid];
+            u32           gid = invalid_id;
+            if (mem.op == op_t::load && mem.op_count() >= 1u)
+                gid = fn.inst_op(mem, 0u);
+            else if (mem.op == op_t::store && mem.op_count() >= 2u)
+                gid = fn.inst_op(mem, 1u);
+            else
+                continue;
+
+            auto git = bpos.find(gid);
+            if (git == bpos.end() || git->second >= i || uses[gid] != 1u || sunk[git->second])
+                continue;
+            const inst_t& gep = fn.insts[gid];
+            if (gep.op != op_t::gep_bytes || gep.op_count() != 2u)
+                continue;
+            if (mem.op == op_t::store && fn.inst_op(mem, 0u) == gid)
+                continue;
+
+            // Optional chain: ext(i32->i64) -> shl(ext, 1..3) -> gep -> mem, or ext -> gep -> mem, or shl -> gep -> mem.
+            u32           oid    = fn.inst_op(gep, 1u);
+            std::size_t   sh_idx = blk.insts.size();
+            std::size_t   ex_idx = blk.insts.size();
+            auto          oit    = bpos.find(oid);
+            if (oit != bpos.end() && oit->second < git->second && uses[oid] == 1u && !sunk[oit->second]) {
+                const inst_t& oins = fn.insts[oid];
+                if (oins.op == op_t::shl && oins.ty == val_ty_t::i64 && oins.op_count() == 2u
+                    && fn.insts[fn.inst_op(oins, 1u)].op == op_t::const_int) {
+                    u64 sh = fn.insts[fn.inst_op(oins, 1u)].imm_u64();
+                    if (sh >= 1u && sh <= 3u) {
+                        sh_idx = oit->second;
+                        u32 eid = fn.inst_op(oins, 0u);
+                        auto eit = bpos.find(eid);
+                        if (eit != bpos.end() && eit->second < sh_idx && uses[eid] == 1u && !sunk[eit->second]) {
+                            const inst_t& eins = fn.insts[eid];
+                            if ((eins.op == op_t::zext || eins.op == op_t::sext) && eins.ty == val_ty_t::i64
+                                && fn.insts[fn.inst_op(eins, 0u)].ty == val_ty_t::i32) {
+                                ex_idx = eit->second;
+                            }
+                        }
+                    }
+                } else if ((oins.op == op_t::zext || oins.op == op_t::sext) && oins.ty == val_ty_t::i64
+                           && oins.op_count() == 1u
+                           && fn.insts[fn.inst_op(oins, 0u)].ty == val_ty_t::i32) {
+                    ex_idx = oit->second;
+                }
+            }
+
+            // Only rebuild if at least one instruction actually moves closer to `mem`.
+            bool needs_move = (git->second + 1u != i)
+                           || (sh_idx < blk.insts.size() && sh_idx + 1u != git->second)
+                           || (ex_idx < blk.insts.size()
+                               && ((sh_idx < blk.insts.size() && ex_idx + 1u != sh_idx)
+                                   || (sh_idx == blk.insts.size() && ex_idx + 1u != git->second)));
+            if (!needs_move)
+                continue;
+
+            if (ex_idx < blk.insts.size()) {
+                sunk[ex_idx] = 1u;
+                before[i].push_back(blk.insts[ex_idx]);
+            }
+            if (sh_idx < blk.insts.size()) {
+                sunk[sh_idx] = 1u;
+                before[i].push_back(blk.insts[sh_idx]);
+            }
+            sunk[git->second] = 1u;
+            before[i].push_back(gid);
+            moved = true;
+        }
+
+        if (moved) {
+            std::vector<u32> rebuilt;
+            rebuilt.reserve(blk.insts.size());
+            for (std::size_t i = 0u; i < blk.insts.size(); ++i) {
+                if (sunk[i])
+                    continue;
+                for (u32 sid : before[i])
+                    rebuilt.push_back(sid);
+                rebuilt.push_back(blk.insts[i]);
+            }
+            blk.insts.swap(rebuilt);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4172,6 +5181,22 @@ opt_stats_t optimize_func_single(func_t& fn, u32 opt_level, bool already_pre_cle
             st.dce_elim   += run_dce(fn);
             st.cfg_merges += run_simplify_cfg(fn);
         }
+
+        if (has_loops && fn.blocks.size() > 1u) {
+            u32 lsr = run_lsr(fn);
+            if (lsr > 0u) {
+                st.licm_hoisted += lsr;
+                st.dce_elim     += run_dce(fn);
+            }
+            u32 rot = run_loop_rotate(fn);
+            if (rot > 0u) {
+                st.cfg_merges += rot;
+                st.folded_insts += run_const_and_copy_prop(fn);
+                st.dce_elim     += run_dce(fn);
+                st.cfg_merges   += run_simplify_cfg(fn);
+            }
+        }
+        run_sink_addr_ops(fn);
     }
 
     if (st.sroa_splits + st.promoted_allocas + st.folded_insts + st.gvn_elim

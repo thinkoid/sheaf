@@ -185,11 +185,23 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
         std::vector<u8> vis(nb, 0u);
         auto            dfs = [&](auto&& self, u32 b) -> void {
             vis[b] = 1u;
-            // Visit normal edge before unwind edge so unwind/landingpad blocks sink toward the end.
-            for_each_succ(fn, b, [&](u32 s) {
-                if (s < nb && !vis[s])
-                    self(self, s);
-            });
+            // For cond_br, visit bb_false before bb_true in postorder so RPO places bb_true
+            // (typically the hot loop body or likely branch) immediately after b as fallthrough.
+            const block_t& blk = fn.blocks[b];
+            if (!blk.insts.empty() && fn.insts[blk.insts.back()].op == op_t::cond_br) {
+                const inst_t& term = fn.insts[blk.insts.back()];
+                u32           bf   = term.bb_false();
+                u32           bt   = term.bb_true();
+                if (bf < nb && !vis[bf])
+                    self(self, bf);
+                if (bt < nb && !vis[bt])
+                    self(self, bt);
+            } else {
+                for_each_succ(fn, b, [&](u32 s) {
+                    if (s < nb && !vis[s])
+                        self(self, s);
+                });
+            }
             postorder.push_back(b);
         };
         dfs(dfs, 0u);
@@ -317,7 +329,8 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
                 continue;
             }
 
-            reg_class_t rc       = is_float_ty(ins.ty) ? reg_class_t::fp : reg_class_t::gp;
+            reg_class_t rc       = (is_float_ty(ins.ty) || ins.ty == val_ty_t::v64)
+                                       ? reg_class_t::fp : reg_class_t::gp;
             res.locs[iid].rclass = rc;
             needs_alloc[iid]     = 1u;
         }
@@ -477,13 +490,58 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
                 }
             }
         }
+        // Exact per-call liveness: mark a variable `crosses_call` ONLY if it is actually live
+        // across a call instruction (eliminates false callee-save pressure from cold calls in
+        // disjoint branches or post-loop cleanups that happen to sit inside [start, end) in RPO).
+        if (!call_positions.empty()) {
+            bitset_t live(nvars);
+            for (u32 b : res.block_order) {
+                const block_t& blk      = fn.blocks[b];
+                bool           has_call = false;
+                for (u32 iid : blk.insts) {
+                    if (is_call_clobber_inst(fn.insts[iid])) {
+                        has_call = true;
+                        break;
+                    }
+                }
+                if (!has_call)
+                    continue;
+                live = live_out[b];
+                for (auto it = blk.insts.rbegin(); it != blk.insts.rend(); ++it) {
+                    u32           iid = *it;
+                    const inst_t& ins = fn.insts[iid];
+                    if (ins.op == op_t::phi)
+                        break;
+                    if (inst_to_var[iid] != invalid_id)
+                        live.clear(inst_to_var[iid]);
+                    if (is_call_clobber_inst(ins)) {
+                        for (u32 w = 0u; w < live.words.size(); ++w) {
+                            u64 bits = live.words[w];
+                            while (bits != 0u) {
+                                u32 bit = static_cast<u32>(__builtin_ctzll(bits));
+                                bits &= bits - 1u;
+                                u32 v = (w << 6) + bit;
+                                if (v < nvars)
+                                    ivs[v].crosses_call = true;
+                            }
+                        }
+                    }
+                    for (u32 op : fn.inst_ops(ins)) {
+                        if (op < ni && inst_to_var[op] != invalid_id)
+                            live.set(inst_to_var[op]);
+                    }
+                }
+            }
+        }
     }
 
-    // Mark intervals that cross calls.
-    for (interval_t& iv : ivs) {
-        auto it = std::upper_bound(call_positions.begin(), call_positions.end(), iv.start);
-        if (it != call_positions.end() && *it < iv.end)
-            iv.crosses_call = true;
+    // For single-block functions, linear [start, end) check against call_positions is exact.
+    if (nb == 1u && !call_positions.empty()) {
+        for (interval_t& iv : ivs) {
+            auto it = std::upper_bound(call_positions.begin(), call_positions.end(), iv.start);
+            if (it != call_positions.end() && *it < iv.end)
+                iv.crosses_call = true;
+        }
     }
 
     // Populate ABI preferred register hints for coalescing.
@@ -502,7 +560,9 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
             if (pa.kind == abi_kind_t::ignore)
                 continue;
             if (pa.kind == abi_kind_t::direct && pa.direct_ty != val_ty_t::i128) {
-                if (is_float_ty(pa.direct_ty)) {
+                if (pa.direct_ty == val_ty_t::v128) {
+                    ++fp_i;
+                } else if (is_float_ty(pa.direct_ty) || pa.direct_ty == val_ty_t::v64) {
                     if (fp_i < cfg.fp_param_regs.size())
                         param_hint[pidx] = cfg.fp_param_regs[fp_i++];
                 } else {
@@ -514,7 +574,7 @@ regalloc_result_t run_linear_scan(const func_t& fn, const reg_bank_config_t& cfg
                     param_hint[pidx] = cfg.gp_param_regs[gp_i++];
             } else if (pa.kind == abi_kind_t::coerce) {
                 for (val_ty_t ct : pa.coerce_tys) {
-                    if (is_float_ty(ct)) ++fp_i;
+                    if (is_float_ty(ct) || ct == val_ty_t::v64 || ct == val_ty_t::v128) ++fp_i;
                     else ++gp_i;
                 }
             }

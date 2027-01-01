@@ -565,6 +565,37 @@ type_t* type_system_t::array_of(type_t* elem, u64 count, bool has_size, bool is_
     return a;
 }
 
+type_t* type_system_t::vector_of(type_t* elem, u32 count, bool is_neon) {
+    if (elem == nullptr || count == 0u || elem->size == 0u)
+        return m_error;
+
+    elem = resolve_type(elem)->unq;
+    for (type_t* v : m_vector_table) {
+        if (v->vec.elem == elem && v->vec.count == count && v->vec.is_neon == is_neon)
+            return v;
+    }
+
+    auto* v        = m_arena.make<type_t>();
+    v->kind        = type_kind_t::vector_ty;
+    v->quals       = qual_none;
+    v->flags       = tyf_complete;
+    v->size        = elem->size * count;
+    v->align       = static_cast<u32>(v->size <= 32u ? v->size : 32u);
+    v->unq         = v;
+    v->quals_next  = nullptr;
+    v->ptr_cache   = nullptr;
+    v->lref_cache  = nullptr;
+    v->rref_cache  = nullptr;
+    v->vec.elem    = elem;
+    v->vec.count   = count;
+    v->vec.is_neon = is_neon;
+
+    m_vector_table.push_back(v);
+    ++m_persist_epoch;
+
+    return v;
+}
+
 type_t* type_system_t::func_of(type_t*                  ret,
                                std::span<type_t* const> params,
                                bool                     is_variadic,
@@ -2155,6 +2186,11 @@ bool type_system_t::same_type(const type_t* a,
         if ((a->flags & tyf_incomplete_array) != 0 || (b->flags & tyf_incomplete_array) != 0)
             return true;
         return a->arr.count == b->arr.count;
+
+    case type_kind_t::vector_ty:
+        return a->vec.count == b->vec.count
+            && a->vec.is_neon == b->vec.is_neon
+            && same_type(a->vec.elem, b->vec.elem, false);
 
     case type_kind_t::func_ty: {
         if (!same_type(a->fn.ret, b->fn.ret, true))

@@ -432,6 +432,11 @@ verify_result_t verify_func(const module_t& mod, const func_t& fn) {
                 }
                 break;
 
+            case op_t::simd:
+                if (ins.ty == val_ty_t::void_ty || ops.empty())
+                    return fail("function @" + fn.name + " simd instruction requires non-void result and operand(s)");
+                break;
+
             case op_t::landingpad:
                 if (ins.ty != val_ty_t::ptr)
                     return fail("function @" + fn.name + " landingpad must produce ptr");

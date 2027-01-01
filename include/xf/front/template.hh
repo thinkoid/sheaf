@@ -136,6 +136,7 @@ struct template_decl_t {
     bool                   is_static_member = false;
     bool                   is_ctor          = false;
     bool                   is_conv_op       = false;
+    bool                   is_tmpl_param    = false;
     cxx_op_t               op_kind          = cxx_op_t::none;
 
     template_param_t*      params           = nullptr;

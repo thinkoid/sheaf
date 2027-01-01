@@ -28,6 +28,7 @@ std::string llvm_val_ty(val_ty_t t) {
     case val_ty_t::ptr:     return "ptr";
     case val_ty_t::f32:     return "float";
     case val_ty_t::f64:     return "double";
+    case val_ty_t::v64:     return "<8 x i8>";
     case val_ty_t::v128:    return "<16 x i8>";
     case val_ty_t::v256:    return "<32 x i8>";
     }
@@ -263,9 +264,14 @@ public:
             out << "declare void @llvm.trap()\n";
         if (m_need_eh_typeid)
             out << "declare i32 @llvm.eh.typeid.for.p0(ptr)\n";
+        if (m_need_sqrt_f32)
+            out << "declare float @llvm.sqrt.f32(float)\n";
+        if (m_need_sqrt_f64)
+            out << "declare double @llvm.sqrt.f64(double)\n";
 
         if (m_need_memcpy || m_need_memset || m_need_va_start || m_need_va_end
-            || m_need_va_copy || m_need_trap || m_need_eh_typeid) {
+            || m_need_va_copy || m_need_trap || m_need_eh_typeid
+            || m_need_sqrt_f32 || m_need_sqrt_f64) {
             out << "\n";
         }
 
@@ -378,6 +384,8 @@ private:
 
         switch (ins.op) {
         case op_t::const_int:
+            if (is_vec_ty(ins.ty))
+                return "zeroinitializer";
             return std::to_string(static_cast<i64>(ins.imm_u64()));
         case op_t::const_float:
             return llvm_float_hex(ins.ty, ins.imm_f64());
@@ -792,6 +800,407 @@ private:
                     break;
                 }
 
+                case op_t::simd: {
+                    auto lane_info = [](simd_lane_t ln, std::string& ety, u32& ebytes, bool& is_fp, bool& is_u) {
+                        is_fp = false;
+                        is_u  = false;
+                        switch (ln) {
+                        case simd_lane_t::u8:  ety = "i8";     ebytes = 1u; is_u  = true; break;
+                        case simd_lane_t::s8:  ety = "i8";     ebytes = 1u; break;
+                        case simd_lane_t::u16: ety = "i16";    ebytes = 2u; is_u  = true; break;
+                        case simd_lane_t::s16: ety = "i16";    ebytes = 2u; break;
+                        case simd_lane_t::u32: ety = "i32";    ebytes = 4u; is_u  = true; break;
+                        case simd_lane_t::s32: ety = "i32";    ebytes = 4u; break;
+                        case simd_lane_t::u64: ety = "i64";    ebytes = 8u; is_u  = true; break;
+                        case simd_lane_t::s64: ety = "i64";    ebytes = 8u; break;
+                        case simd_lane_t::f32: ety = "float";  ebytes = 4u; is_fp = true; break;
+                        case simd_lane_t::f64: ety = "double"; ebytes = 8u; is_fp = true; break;
+                        }
+                    };
+                    std::string ety;
+                    u32         ebytes = 1u;
+                    bool        is_fp  = false;
+                    bool        is_u   = false;
+                    simd_op_t   sop    = ins.simd_op();
+                    simd_lane_t ln     = ins.simd_lane();
+                    u16         imm    = ins.simd_imm();
+                    lane_info(ln, ety, ebytes, is_fp, is_u);
+
+                    auto raw_ty_of = [](val_ty_t t) -> std::string {
+                        return t == val_ty_t::v64 ? "<8 x i8>" : "<16 x i8>";
+                    };
+                    auto vty_str = [&](u32 total_bytes, std::string_view el) -> std::string {
+                        return "<" + std::to_string(total_bytes / ebytes) + " x " + std::string(el) + ">";
+                    };
+                    auto cast_in = [&](u32 idx, const std::string& target_vty) -> std::string {
+                        std::string raw = raw_ty_of(fn.insts[fn.inst_op(ins, idx)].ty);
+                        if (raw == target_vty)
+                            return op_ref(idx);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t << " = bitcast " << raw << " " << op_ref(idx) << " to " << target_vty << "\n";
+                        return t;
+                    };
+                    auto cast_out = [&](const std::string& val, const std::string& from_vty) {
+                        if (from_vty == res_ty) {
+                            // Alias via select/bitcast identity to bind `dst`.
+                            os << "  " << dst << " = bitcast " << from_vty << " " << val << " to " << res_ty << "\n";
+                        } else {
+                            os << "  " << dst << " = bitcast " << from_vty << " " << val << " to " << res_ty << "\n";
+                        }
+                    };
+
+                    u32         vbytes = is_vec_ty(ins.ty) ? val_ty_bytes(ins.ty)
+                                                           : val_ty_bytes(fn.insts[fn.inst_op(ins, 0)].ty);
+                    u32         nlanes = vbytes / ebytes;
+                    std::string vty    = vty_str(vbytes, ety);
+                    std::string shuf_z = "<" + std::to_string(nlanes) + " x i32> zeroinitializer";
+
+                    switch (sop) {
+                    case simd_op_t::dup: {
+                        std::string t1 = "%t" + std::to_string(tmp_id++);
+                        std::string t2 = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t1 << " = insertelement " << vty << " poison, " << ety << " " << op_ref(0) << ", i32 0\n";
+                        os << "  " << t2 << " = shufflevector " << vty << " " << t1 << ", " << vty << " poison, " << shuf_z << "\n";
+                        cast_out(t2, vty);
+                        break;
+                    }
+                    case simd_op_t::add:
+                    case simd_op_t::sub:
+                    case simd_op_t::mul:
+                    case simd_op_t::div: {
+                        std::string a  = cast_in(0, vty);
+                        std::string b  = cast_in(1, vty);
+                        std::string t  = "%t" + std::to_string(tmp_id++);
+                        const char* op = (sop == simd_op_t::add) ? (is_fp ? "fadd" : "add")
+                                       : (sop == simd_op_t::sub) ? (is_fp ? "fsub" : "sub")
+                                       : (sop == simd_op_t::mul) ? (is_fp ? "fmul" : "mul")
+                                                                 : (is_fp ? "fdiv" : (is_u ? "udiv" : "sdiv"));
+                        os << "  " << t << " = " << op << " " << vty << " " << a << ", " << b << "\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::and_op:
+                    case simd_op_t::or_op:
+                    case simd_op_t::xor_op: {
+                        const char* op = (sop == simd_op_t::and_op) ? "and"
+                                       : (sop == simd_op_t::or_op)  ? "or" : "xor";
+                        os << "  " << dst << " = " << op << " " << res_ty << " " << op_ref(0) << ", " << op_ref(1) << "\n";
+                        break;
+                    }
+                    case simd_op_t::bic: {
+                        std::string inv = "%t" + std::to_string(tmp_id++);
+                        os << "  " << inv << " = xor " << res_ty << " " << op_ref(1) << ", <";
+                        for (u32 k = 0u; k < vbytes; ++k) os << (k ? ", " : "") << "i8 -1";
+                        os << ">\n";
+                        os << "  " << dst << " = and " << res_ty << " " << op_ref(0) << ", " << inv << "\n";
+                        break;
+                    }
+                    case simd_op_t::not_op: {
+                        os << "  " << dst << " = xor " << res_ty << " " << op_ref(0) << ", <";
+                        for (u32 k = 0u; k < vbytes; ++k) os << (k ? ", " : "") << "i8 -1";
+                        os << ">\n";
+                        break;
+                    }
+                    case simd_op_t::bsl: {
+                        std::string inv = "%t" + std::to_string(tmp_id++);
+                        std::string t1  = "%t" + std::to_string(tmp_id++);
+                        std::string t2  = "%t" + std::to_string(tmp_id++);
+                        os << "  " << inv << " = xor " << res_ty << " " << op_ref(0) << ", <";
+                        for (u32 k = 0u; k < vbytes; ++k) os << (k ? ", " : "") << "i8 -1";
+                        os << ">\n";
+                        os << "  " << t1 << " = and " << res_ty << " " << op_ref(0) << ", " << op_ref(1) << "\n";
+                        os << "  " << t2 << " = and " << res_ty << " " << inv << ", " << op_ref(2) << "\n";
+                        os << "  " << dst << " = or " << res_ty << " " << t1 << ", " << t2 << "\n";
+                        break;
+                    }
+                    case simd_op_t::ceq:
+                    case simd_op_t::cgt:
+                    case simd_op_t::cge:
+                    case simd_op_t::clt:
+                    case simd_op_t::cle:
+                    case simd_op_t::tst: {
+                        std::string a    = cast_in(0, vty);
+                        std::string b    = cast_in(1, vty);
+                        std::string mty  = "<" + std::to_string(nlanes) + " x i" + std::to_string(ebytes * 8u) + ">";
+                        std::string bty  = "<" + std::to_string(nlanes) + " x i1>";
+                        std::string cmp  = "%t" + std::to_string(tmp_id++);
+                        std::string ext  = "%t" + std::to_string(tmp_id++);
+                        if (sop == simd_op_t::tst) {
+                            std::string av = "%t" + std::to_string(tmp_id++);
+                            os << "  " << av << " = and " << vty << " " << a << ", " << b << "\n";
+                            os << "  " << cmp << " = icmp ne " << vty << " " << av << ", zeroinitializer\n";
+                        } else if (is_fp) {
+                            const char* pr = (sop == simd_op_t::ceq) ? "oeq"
+                                           : (sop == simd_op_t::cgt) ? "ogt"
+                                           : (sop == simd_op_t::cge) ? "oge"
+                                           : (sop == simd_op_t::clt) ? "olt" : "ole";
+                            os << "  " << cmp << " = fcmp " << pr << " " << vty << " " << a << ", " << b << "\n";
+                        } else {
+                            const char* pr = (sop == simd_op_t::ceq) ? "eq"
+                                           : (sop == simd_op_t::cgt) ? (is_u ? "ugt" : "sgt")
+                                           : (sop == simd_op_t::cge) ? (is_u ? "uge" : "sge")
+                                           : (sop == simd_op_t::clt) ? (is_u ? "ult" : "slt")
+                                                                     : (is_u ? "ule" : "sle");
+                            os << "  " << cmp << " = icmp " << pr << " " << vty << " " << a << ", " << b << "\n";
+                        }
+                        os << "  " << ext << " = sext " << bty << " " << cmp << " to " << mty << "\n";
+                        cast_out(ext, mty);
+                        break;
+                    }
+                    case simd_op_t::min_op:
+                    case simd_op_t::max_op: {
+                        std::string a   = cast_in(0, vty);
+                        std::string b   = cast_in(1, vty);
+                        std::string cmp = "%t" + std::to_string(tmp_id++);
+                        std::string sel = "%t" + std::to_string(tmp_id++);
+                        bool        gt  = (sop == simd_op_t::max_op);
+                        if (is_fp)
+                            os << "  " << cmp << " = fcmp " << (gt ? "ogt" : "olt") << " " << vty << " " << a << ", " << b << "\n";
+                        else
+                            os << "  " << cmp << " = icmp " << (gt ? (is_u ? "ugt" : "sgt") : (is_u ? "ult" : "slt"))
+                               << " " << vty << " " << a << ", " << b << "\n";
+                        os << "  " << sel << " = select <" << nlanes << " x i1> " << cmp << ", " << vty << " " << a << ", " << vty << " " << b << "\n";
+                        cast_out(sel, vty);
+                        break;
+                    }
+                    case simd_op_t::neg: {
+                        std::string a = cast_in(0, vty);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        if (is_fp)
+                            os << "  " << t << " = fneg " << vty << " " << a << "\n";
+                        else
+                            os << "  " << t << " = sub " << vty << " zeroinitializer, " << a << "\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::abs: {
+                        std::string a   = cast_in(0, vty);
+                        std::string neg = "%t" + std::to_string(tmp_id++);
+                        std::string cmp = "%t" + std::to_string(tmp_id++);
+                        std::string sel = "%t" + std::to_string(tmp_id++);
+                        if (is_fp) {
+                            os << "  " << neg << " = fneg " << vty << " " << a << "\n";
+                            os << "  " << cmp << " = fcmp olt " << vty << " " << a << ", zeroinitializer\n";
+                        } else {
+                            os << "  " << neg << " = sub " << vty << " zeroinitializer, " << a << "\n";
+                            os << "  " << cmp << " = icmp slt " << vty << " " << a << ", zeroinitializer\n";
+                        }
+                        os << "  " << sel << " = select <" << nlanes << " x i1> " << cmp << ", " << vty << " " << neg << ", " << vty << " " << a << "\n";
+                        cast_out(sel, vty);
+                        break;
+                    }
+                    case simd_op_t::sqrt: {
+                        if (ebytes == 4u) m_need_sqrt_f32 = true;
+                        else              m_need_sqrt_f64 = true;
+                        std::string a = cast_in(0, vty);
+                        std::string cur = "poison";
+                        for (u32 k = 0u; k < nlanes; ++k) {
+                            std::string e0 = "%t" + std::to_string(tmp_id++);
+                            std::string s0 = "%t" + std::to_string(tmp_id++);
+                            std::string nx = "%t" + std::to_string(tmp_id++);
+                            os << "  " << e0 << " = extractelement " << vty << " " << a << ", i32 " << k << "\n";
+                            os << "  " << s0 << " = call " << ety << " @llvm.sqrt." << (ebytes == 4u ? "f32" : "f64") << "(" << ety << " " << e0 << ")\n";
+                            os << "  " << nx << " = insertelement " << vty << " " << cur << ", " << ety << " " << s0 << ", i32 " << k << "\n";
+                            cur = nx;
+                        }
+                        cast_out(cur, vty);
+                        break;
+                    }
+                    case simd_op_t::fma: {
+                        std::string a = cast_in(0, vty);
+                        std::string b = cast_in(1, vty);
+                        std::string c = cast_in(2, vty);
+                        std::string m = "%t" + std::to_string(tmp_id++);
+                        std::string r = "%t" + std::to_string(tmp_id++);
+                        os << "  " << m << " = " << (is_fp ? "fmul" : "mul") << " " << vty << " " << b << ", " << c << "\n";
+                        os << "  " << r << " = " << (is_fp ? "fadd" : "add") << " " << vty << " " << a << ", " << m << "\n";
+                        cast_out(r, vty);
+                        break;
+                    }
+                    case simd_op_t::shl_n:
+                    case simd_op_t::shr_n: {
+                        std::string a  = cast_in(0, vty);
+                        std::string t  = "%t" + std::to_string(tmp_id++);
+                        const char* op = (sop == simd_op_t::shl_n) ? "shl" : (is_u ? "lshr" : "ashr");
+                        os << "  " << t << " = " << op << " " << vty << " " << a << ", <";
+                        for (u32 k = 0u; k < nlanes; ++k) os << (k ? ", " : "") << ety << " " << imm;
+                        os << ">\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::shrn_n: {
+                        u32         src_bytes = val_ty_bytes(fn.insts[fn.inst_op(ins, 0)].ty);
+                        u32         slanes    = src_bytes / ebytes;
+                        std::string svty      = "<" + std::to_string(slanes) + " x " + ety + ">";
+                        std::string nety      = "i" + std::to_string(ebytes * 4u);
+                        std::string nvty      = "<" + std::to_string(slanes) + " x " + nety + ">";
+                        std::string a         = cast_in(0, svty);
+                        std::string sh        = "%t" + std::to_string(tmp_id++);
+                        std::string tr        = "%t" + std::to_string(tmp_id++);
+                        os << "  " << sh << " = " << (is_u ? "lshr" : "ashr") << " " << svty << " " << a << ", <";
+                        for (u32 k = 0u; k < slanes; ++k) os << (k ? ", " : "") << ety << " " << imm;
+                        os << ">\n";
+                        os << "  " << tr << " = trunc " << svty << " " << sh << " to " << nvty << "\n";
+                        cast_out(tr, nvty);
+                        break;
+                    }
+                    case simd_op_t::zip1:
+                    case simd_op_t::zip2:
+                    case simd_op_t::uzp1:
+                    case simd_op_t::uzp2:
+                    case simd_op_t::trn1:
+                    case simd_op_t::trn2: {
+                        std::string a = cast_in(0, vty);
+                        std::string b = cast_in(1, vty);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t << " = shufflevector " << vty << " " << a << ", " << vty << " " << b << ", <"
+                           << nlanes << " x i32> <";
+                        for (u32 k = 0u; k < nlanes; ++k) {
+                            u32 idx = 0u;
+                            if (sop == simd_op_t::zip1)      idx = (k & 1u) ? (nlanes + k / 2u) : (k / 2u);
+                            else if (sop == simd_op_t::zip2) idx = (k & 1u) ? (nlanes + nlanes / 2u + k / 2u) : (nlanes / 2u + k / 2u);
+                            else if (sop == simd_op_t::uzp1) idx = k * 2u;
+                            else if (sop == simd_op_t::uzp2) idx = k * 2u + 1u;
+                            else if (sop == simd_op_t::trn1) idx = (k & 1u) ? (nlanes + k - 1u) : k;
+                            else                             idx = (k & 1u) ? (nlanes + k) : (k + 1u);
+                            os << (k ? ", " : "") << "i32 " << idx;
+                        }
+                        os << ">\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::ext: {
+                        std::string a = cast_in(0, vty);
+                        std::string b = cast_in(1, vty);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t << " = shufflevector " << vty << " " << a << ", " << vty << " " << b << ", <"
+                           << nlanes << " x i32> <";
+                        for (u32 k = 0u; k < nlanes; ++k)
+                            os << (k ? ", " : "") << "i32 " << ((imm + k) % (2u * nlanes));
+                        os << ">\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::rev16:
+                    case simd_op_t::rev32:
+                    case simd_op_t::rev64: {
+                        u32 grp = (sop == simd_op_t::rev16 ? 2u : (sop == simd_op_t::rev32 ? 4u : 8u)) / ebytes;
+                        if (grp < 1u) grp = 1u;
+                        std::string a = cast_in(0, vty);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t << " = shufflevector " << vty << " " << a << ", " << vty << " poison, <"
+                           << nlanes << " x i32> <";
+                        for (u32 k = 0u; k < nlanes; ++k) {
+                            u32 base = (k / grp) * grp;
+                            u32 idx  = base + (grp - 1u - (k % grp));
+                            os << (k ? ", " : "") << "i32 " << idx;
+                        }
+                        os << ">\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::combine: {
+                        os << "  " << dst << " = shufflevector <8 x i8> " << op_ref(0) << ", <8 x i8> " << op_ref(1)
+                           << ", <16 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, "
+                              "i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n";
+                        break;
+                    }
+                    case simd_op_t::get_low: {
+                        os << "  " << dst << " = shufflevector <16 x i8> " << op_ref(0)
+                           << ", <16 x i8> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n";
+                        break;
+                    }
+                    case simd_op_t::get_high: {
+                        os << "  " << dst << " = shufflevector <16 x i8> " << op_ref(0)
+                           << ", <16 x i8> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n";
+                        break;
+                    }
+                    case simd_op_t::get_lane: {
+                        std::string a = cast_in(0, vty);
+                        os << "  " << dst << " = extractelement " << vty << " " << a << ", i32 " << imm << "\n";
+                        break;
+                    }
+                    case simd_op_t::set_lane: {
+                        std::string a = cast_in(0, vty);
+                        std::string t = "%t" + std::to_string(tmp_id++);
+                        os << "  " << t << " = insertelement " << vty << " " << a << ", " << ety << " " << op_ref(1)
+                           << ", i32 " << imm << "\n";
+                        cast_out(t, vty);
+                        break;
+                    }
+                    case simd_op_t::addv:
+                    case simd_op_t::maxv:
+                    case simd_op_t::minv: {
+                        std::string a   = cast_in(0, vty);
+                        std::string acc = "%t" + std::to_string(tmp_id++);
+                        os << "  " << acc << " = extractelement " << vty << " " << a << ", i32 0\n";
+                        for (u32 k = 1u; k < nlanes; ++k) {
+                            std::string el = "%t" + std::to_string(tmp_id++);
+                            std::string nx = "%t" + std::to_string(tmp_id++);
+                            os << "  " << el << " = extractelement " << vty << " " << a << ", i32 " << k << "\n";
+                            if (sop == simd_op_t::addv) {
+                                os << "  " << nx << " = " << (is_fp ? "fadd" : "add") << " " << ety << " " << acc << ", " << el << "\n";
+                            } else {
+                                std::string c = "%t" + std::to_string(tmp_id++);
+                                bool        g = (sop == simd_op_t::maxv);
+                                if (is_fp)
+                                    os << "  " << c << " = fcmp " << (g ? "ogt" : "olt") << " " << ety << " " << el << ", " << acc << "\n";
+                                else
+                                    os << "  " << c << " = icmp " << (g ? (is_u ? "ugt" : "sgt") : (is_u ? "ult" : "slt"))
+                                       << " " << ety << " " << el << ", " << acc << "\n";
+                                os << "  " << nx << " = select i1 " << c << ", " << ety << " " << el << ", " << ety << " " << acc << "\n";
+                            }
+                            acc = nx;
+                        }
+                        if (is_fp)
+                            os << "  " << dst << " = fadd " << ety << " " << acc << ", 0.0\n";
+                        else
+                            os << "  " << dst << " = add " << ety << " " << acc << ", 0\n";
+                        break;
+                    }
+                    case simd_op_t::padd: {
+                        std::string a  = cast_in(0, vty);
+                        std::string b  = cast_in(1, vty);
+                        std::string ev = "%t" + std::to_string(tmp_id++);
+                        std::string od = "%t" + std::to_string(tmp_id++);
+                        std::string r  = "%t" + std::to_string(tmp_id++);
+                        os << "  " << ev << " = shufflevector " << vty << " " << a << ", " << vty << " " << b << ", <" << nlanes << " x i32> <";
+                        for (u32 k = 0u; k < nlanes; ++k) os << (k ? ", " : "") << "i32 " << (k * 2u);
+                        os << ">\n";
+                        os << "  " << od << " = shufflevector " << vty << " " << a << ", " << vty << " " << b << ", <" << nlanes << " x i32> <";
+                        for (u32 k = 0u; k < nlanes; ++k) os << (k ? ", " : "") << "i32 " << (k * 2u + 1u);
+                        os << ">\n";
+                        os << "  " << r << " = " << (is_fp ? "fadd" : "add") << " " << vty << " " << ev << ", " << od << "\n";
+                        cast_out(r, vty);
+                        break;
+                    }
+                    case simd_op_t::paddl: {
+                        std::string a    = cast_in(0, vty);
+                        u32         half = nlanes / 2u;
+                        std::string hvty = "<" + std::to_string(half) + " x " + ety + ">";
+                        std::string wety = "i" + std::to_string(ebytes * 16u);
+                        std::string wvty = "<" + std::to_string(half) + " x " + wety + ">";
+                        std::string ev   = "%t" + std::to_string(tmp_id++);
+                        std::string od   = "%t" + std::to_string(tmp_id++);
+                        std::string evw  = "%t" + std::to_string(tmp_id++);
+                        std::string odw  = "%t" + std::to_string(tmp_id++);
+                        std::string r    = "%t" + std::to_string(tmp_id++);
+                        os << "  " << ev << " = shufflevector " << vty << " " << a << ", " << vty << " poison, <" << half << " x i32> <";
+                        for (u32 k = 0u; k < half; ++k) os << (k ? ", " : "") << "i32 " << (k * 2u);
+                        os << ">\n";
+                        os << "  " << od << " = shufflevector " << vty << " " << a << ", " << vty << " poison, <" << half << " x i32> <";
+                        for (u32 k = 0u; k < half; ++k) os << (k ? ", " : "") << "i32 " << (k * 2u + 1u);
+                        os << ">\n";
+                        os << "  " << evw << " = " << (is_u ? "zext" : "sext") << " " << hvty << " " << ev << " to " << wvty << "\n";
+                        os << "  " << odw << " = " << (is_u ? "zext" : "sext") << " " << hvty << " " << od << " to " << wvty << "\n";
+                        os << "  " << r << " = add " << wvty << " " << evw << ", " << odw << "\n";
+                        cast_out(r, wvty);
+                        break;
+                    }
+                    }
+                    break;
+                }
+
                 case op_t::select:
                     os << "  " << dst << " = select i1 " << op_ref(0) << ", " << res_ty << " "
                        << op_ref(1) << ", " << res_ty << " " << op_ref(2) << "\n";
@@ -1029,6 +1438,8 @@ private:
     bool                  m_need_va_copy   = false;
     bool                  m_need_trap      = false;
     bool                  m_need_eh_typeid = false;
+    bool                  m_need_sqrt_f32  = false;
+    bool                  m_need_sqrt_f64  = false;
 };
 
 } // namespace

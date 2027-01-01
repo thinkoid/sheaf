@@ -3139,6 +3139,7 @@ void bind_single_param(sema_t& sema, sym_id_t name, const template_arg_t& arg) {
     if (arg.kind == tmpl_arg_kind_t::type_arg && arg.type != nullptr) {
         decl_t* td  = sema.make_transient_decl(decl_kind_t::typedef_decl, name, span_t{}, arg.type);
         td->storage = sc_typedef;
+        td->flags  |= decl_flag_tmpl_dep;
         sema.declare_ordinary(td);
     } else if (arg.kind == tmpl_arg_kind_t::value_arg) {
         if (arg.ref_decl != nullptr) {
@@ -3148,11 +3149,13 @@ void bind_single_param(sema_t& sema, sym_id_t name, const template_arg_t& arg) {
             decl_t* vd     = sema.make_decl(decl_kind_t::enum_const_decl, name, span_t{}, vt);
             vd->enum_value = arg.ival;
             vd->cxx_flags  = df_constexpr;
+            vd->flags     |= decl_flag_tmpl_dep;
             sema.declare_ordinary(vd);
         }
     } else if (arg.kind == tmpl_arg_kind_t::template_arg && arg.tmpl != nullptr) {
         auto* alias            = sema.tu().sema_arena.make<template_decl_t>(*arg.tmpl);
         alias->name            = name;
+        alias->is_tmpl_param   = true;
         alias->next_overload   = nullptr;
         alias->insts           = nullptr;
         alias->inst_hash_slots = nullptr;
@@ -9066,6 +9069,8 @@ decl_t* parser_t::instantiate_func_template(template_decl_t*                tmpl
                                                   d.fn_params[pi].span, d.fn_params[pi].type);
                     if (d.fn_params[pi].is_explicit_obj)
                         pd->cxx_flags |= df_explicit_obj;
+                    if (d.fn_params[pi].is_tmpl_dep)
+                        pd->flags |= decl_flag_tmpl_dep;
                     fn->fn.params[pi] = pd;
                     if (d.fn_params[pi].default_arg != nullptr)
                         any_def = true;
@@ -9107,6 +9112,8 @@ decl_t* parser_t::instantiate_func_template(template_decl_t*                tmpl
             decl_t* pd = m_sema.make_decl(decl_kind_t::param_decl, pi.name, pi.span, pi.type);
             if (pi.is_explicit_obj)
                 pd->cxx_flags |= df_explicit_obj;
+            if (pi.is_tmpl_dep)
+                pd->flags |= decl_flag_tmpl_dep;
             m_sema.declare_ordinary(pd);
             pdecls.push_back(pd);
             if (pi.default_arg != nullptr)
@@ -9399,6 +9406,8 @@ decl_t* parser_t::instantiate_func_template(template_decl_t*                tmpl
                                               d.fn_params[pi].span, d.fn_params[pi].type);
                 if (d.fn_params[pi].is_explicit_obj)
                     pd->cxx_flags |= df_explicit_obj;
+                if (d.fn_params[pi].is_tmpl_dep)
+                    pd->flags |= decl_flag_tmpl_dep;
                 fn->fn.params[pi] = pd;
                 if (d.fn_params[pi].default_arg != nullptr)
                     any_def = true;

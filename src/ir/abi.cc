@@ -36,6 +36,23 @@ void collect_hfa(const type_t* ty, hfa_info_t& info, const type_system_t* ts) no
         return;
     }
 
+    case type_kind_t::vector_ty: {
+        // AAPCS64 HVA (Homogeneous Short-Vector Aggregate): 1..4 64-bit or 128-bit SIMD vectors.
+        if (ty->size != 8u && ty->size != 16u) {
+            info.valid = false;
+            return;
+        }
+        val_ty_t vt = (ty->size == 8u) ? val_ty_t::v64 : val_ty_t::v128;
+        if (info.elem_ty == val_ty_t::void_ty)
+            info.elem_ty = vt;
+        else if (info.elem_ty != vt)
+            info.valid = false;
+        ++info.count;
+        if (info.count > 4u)
+            info.valid = false;
+        return;
+    }
+
     case type_kind_t::array_ty:
         if ((ty->flags & tyf_incomplete_array) != 0 || ty->arr.count == 0u || ty->arr.count > 4u) {
             info.valid = false;
@@ -264,6 +281,11 @@ val_ty_t lower_scalar_type(const type_t* ty) noexcept {
     case type_kind_t::double_ty:
     case type_kind_t::ldouble_ty:
     case type_kind_t::float128_ty: return val_ty_t::f64;
+    case type_kind_t::vector_ty:
+        if (ty->size == 8u)  return val_ty_t::v64;
+        if (ty->size == 16u) return val_ty_t::v128;
+        if (ty->size == 32u) return val_ty_t::v256;
+        return val_ty_t::v128;
     case type_kind_t::pointer_ty:
     case type_kind_t::lvalue_ref_ty:
     case type_kind_t::rvalue_ref_ty:

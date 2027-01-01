@@ -71,6 +71,10 @@ sema_t::sema_t(tu_t&          tu,
     m_parser_syms.s___packed__         = m_interner.intern("__packed__");
     m_parser_syms.s_aligned            = m_interner.intern("aligned");
     m_parser_syms.s___aligned__        = m_interner.intern("__aligned__");
+    m_parser_syms.s_vector_size        = m_interner.intern("vector_size");
+    m_parser_syms.s___vector_size__    = m_interner.intern("__vector_size__");
+    m_parser_syms.s_neon_vector_type   = m_interner.intern("neon_vector_type");
+    m_parser_syms.s___neon_vector_type__ = m_interner.intern("__neon_vector_type__");
     m_parser_syms.s_override           = m_interner.intern("override");
     m_parser_syms.s_final              = m_interner.intern("final");
     m_parser_syms.s_std                = m_interner.intern("std");
@@ -427,6 +431,22 @@ sema_t::sema_t(tu_t&          tu,
     add_builtin_fn("__atomic_signal_fence", m_tu.types.void_ty());
     add_builtin_fn("__atomic_always_lock_free", m_tu.types.bool_ty(), true);
     add_builtin_fn("__atomic_is_lock_free", m_tu.types.bool_ty());
+    add_builtin_fn("__xf_neon_load64", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_load128", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_store", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_dup64", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_dup128", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_unary", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_bin", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_tern", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_shift", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_ext", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_combine", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_low", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_high", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_get_lane", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_set_lane", m_tu.types.void_ty());
+    add_builtin_fn("__xf_neon_reduce", m_tu.types.void_ty());
 
     // Predeclare AArch64 NEON/SVE builtin vector types referenced by glibc <bits/math-vector.h>.
     auto add_opaque_vec_typedef = [this](std::string_view name) {
@@ -1239,6 +1259,11 @@ bool sema_t::check_assignable(type_t*          dst,
     if (d->is_enum() && s->is_enum() && d->enm == s->enm)
         return true;
 
+    if (d->is_vector() && s->is_vector()
+        && (m_tu.types.same_type(d, s, true) || d->size == s->size)) {
+        return true;
+    }
+
     if (d->is_bool() && s->is_scalar())
         return true;
 
@@ -1529,6 +1554,10 @@ expr_t* sema_t::check_unary(unary_op_t op, expr_t* operand, span_t sp) {
     switch (op) {
     case unary_op_t::plus:
     case unary_op_t::minus:
+        if (operand->type->unq->is_vector()) {
+            res_ty = operand->type->unq;
+            break;
+        }
         if (!operand->type->is_arithmetic()) {
             error(sp, "unary +/- requires arithmetic operand");
             return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
@@ -1537,6 +1566,10 @@ expr_t* sema_t::check_unary(unary_op_t op, expr_t* operand, span_t sp) {
         break;
 
     case unary_op_t::bit_not:
+        if (operand->type->unq->is_vector() && operand->type->unq->vec.elem->is_integer()) {
+            res_ty = operand->type->unq;
+            break;
+        }
         if (!operand->type->is_integer()) {
             error(sp, "bitwise '~' requires integer operand");
             return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
@@ -1924,6 +1957,28 @@ expr_t* sema_t::check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp
     type_t* lt     = m_tu.types.decay(lhs->type);
     type_t* rt     = m_tu.types.decay(rhs->type);
     type_t* res_ty = m_tu.types.error_ty();
+
+    // Vector binary operations (+, -, *, /, &, |, ^, comparisons).
+    if (lt->is_vector() && rt->is_vector() && m_tu.types.same_type(lt, rt, true)) {
+        bool is_cmp = (op == binary_op_t::eq || op == binary_op_t::ne
+                       || op == binary_op_t::lt || op == binary_op_t::le
+                       || op == binary_op_t::gt || op == binary_op_t::ge);
+        if (is_cmp) {
+            type_t* el = lt->vec.elem->unq;
+            type_t* me = el->size == 1u ? m_tu.types.uchar_ty()
+                       : el->size == 2u ? m_tu.types.ushort_ty()
+                       : el->size == 4u ? m_tu.types.uint_ty()
+                                        : m_tu.types.ulong_ty();
+            res_ty = m_tu.types.vector_of(me, lt->vec.count, lt->vec.is_neon);
+        } else {
+            res_ty = lt->unq;
+        }
+        expr_t* e     = make_expr(expr_kind_t::binary, sp, res_ty);
+        e->op         = static_cast<u8>(op);
+        e->binary.lhs = lhs;
+        e->binary.rhs = rhs;
+        return e;
+    }
 
     switch (op) {
     case binary_op_t::mul:
@@ -2313,7 +2368,8 @@ expr_t* sema_t::check_ternary(expr_t* cond, expr_t* then_ex, expr_t* else_ex, sp
     return e;
 }
 
-expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t sp) {
+expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t sp,
+                           bool phase1_adl_only) {
     if (callee == nullptr || callee->type->is_error())
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
 
@@ -2436,6 +2492,86 @@ expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t
             }
             if (sv == "__builtin_launder" && args.size() == 1u)
                 return args[0];
+            if (sv.starts_with("__xf_neon_") && !args.empty()) {
+                type_t* rt = m_tu.types.void_ty();
+                auto vec_for_bytes = [&](type_t* elem, u32 total_bytes, bool is_neon) -> type_t* {
+                    if (elem == nullptr || elem->size == 0u || (total_bytes % elem->size) != 0u)
+                        return m_tu.types.error_ty();
+                    return m_tu.types.vector_of(elem->unq, static_cast<u32>(total_bytes / elem->size), is_neon);
+                };
+                if (sv == "__xf_neon_load64" || sv == "__xf_neon_load128") {
+                    type_t* pt = m_tu.types.decay(args[0]->type);
+                    type_t* el = pt->is_pointer() ? pt->pointee->unq : m_tu.types.uchar_ty();
+                    rt = vec_for_bytes(el, sv == "__xf_neon_load128" ? 16u : 8u, true);
+                } else if (sv == "__xf_neon_store") {
+                    rt = m_tu.types.void_ty();
+                } else if (sv == "__xf_neon_dup64" || sv == "__xf_neon_dup128") {
+                    type_t* el = args[0]->type->non_ref()->unq;
+                    rt = vec_for_bytes(el, sv == "__xf_neon_dup128" ? 16u : 8u, true);
+                } else if (sv == "__xf_neon_unary" && args.size() >= 2u) {
+                    type_t* vt  = args[1]->type->non_ref()->unq;
+                    auto    sop = eval_const_int(args[0]);
+                    if (vt->is_vector() && sop.valid && sop.val == 45 /* simd_op_t::paddl */) {
+                        type_t* el = vt->vec.elem->unq;
+                        type_t* we = el->size == 1u ? (el->is_signed() ? m_tu.types.short_ty() : m_tu.types.ushort_ty())
+                                   : el->size == 2u ? (el->is_signed() ? m_tu.types.int_ty() : m_tu.types.uint_ty())
+                                                    : (el->is_signed() ? m_tu.types.long_ty() : m_tu.types.ulong_ty());
+                        rt = m_tu.types.vector_of(we, vt->vec.count / 2u, vt->vec.is_neon);
+                    } else {
+                        rt = vt;
+                    }
+                } else if (sv == "__xf_neon_bin" && args.size() >= 3u) {
+                    type_t* vt  = args[1]->type->non_ref()->unq;
+                    auto    sop = eval_const_int(args[0]);
+                    bool    is_cmp = sop.valid && sop.val >= 11 && sop.val <= 16; // ceq..tst
+                    if (vt->is_vector() && is_cmp) {
+                        type_t* el = vt->vec.elem->unq;
+                        type_t* ue = el->size == 1u ? m_tu.types.uchar_ty()
+                                   : el->size == 2u ? m_tu.types.ushort_ty()
+                                   : el->size == 4u ? m_tu.types.uint_ty()
+                                                    : m_tu.types.ulong_ty();
+                        rt = m_tu.types.vector_of(ue, vt->vec.count, vt->vec.is_neon);
+                    } else {
+                        rt = vt;
+                    }
+                } else if (sv == "__xf_neon_tern" && args.size() >= 4u) {
+                    rt = args[2]->type->non_ref()->unq;
+                } else if (sv == "__xf_neon_shift" && args.size() >= 3u) {
+                    type_t* vt  = args[1]->type->non_ref()->unq;
+                    auto    sop = eval_const_int(args[0]);
+                    if (vt->is_vector() && sop.valid && sop.val == 25 /* simd_op_t::shrn_n */) {
+                        type_t* el = vt->vec.elem->unq;
+                        type_t* ne = el->size == 2u ? (el->is_signed() ? m_tu.types.schar_ty() : m_tu.types.uchar_ty())
+                                   : el->size == 4u ? (el->is_signed() ? m_tu.types.short_ty() : m_tu.types.ushort_ty())
+                                                    : (el->is_signed() ? m_tu.types.int_ty() : m_tu.types.uint_ty());
+                        rt = m_tu.types.vector_of(ne, vt->vec.count, vt->vec.is_neon);
+                    } else {
+                        rt = vt;
+                    }
+                } else if (sv == "__xf_neon_ext" && args.size() >= 3u) {
+                    rt = args[0]->type->non_ref()->unq;
+                } else if (sv == "__xf_neon_combine" && args.size() >= 2u) {
+                    type_t* vt = args[0]->type->non_ref()->unq;
+                    rt = vt->is_vector() ? m_tu.types.vector_of(vt->vec.elem, vt->vec.count * 2u, vt->vec.is_neon) : vt;
+                } else if ((sv == "__xf_neon_low" || sv == "__xf_neon_high") && args.size() >= 1u) {
+                    type_t* vt = args[0]->type->non_ref()->unq;
+                    rt = vt->is_vector() ? m_tu.types.vector_of(vt->vec.elem, vt->vec.count / 2u, vt->vec.is_neon) : vt;
+                } else if (sv == "__xf_neon_get_lane" && args.size() >= 2u) {
+                    type_t* vt = args[0]->type->non_ref()->unq;
+                    rt = vt->is_vector() ? vt->vec.elem : m_tu.types.ulong_ty();
+                } else if (sv == "__xf_neon_set_lane" && args.size() >= 3u) {
+                    rt = args[1]->type->non_ref()->unq;
+                } else if (sv == "__xf_neon_reduce" && args.size() >= 2u) {
+                    type_t* vt = args[1]->type->non_ref()->unq;
+                    rt = vt->is_vector() ? vt->vec.elem : m_tu.types.uint_ty();
+                }
+                expr_t* e      = make_expr(expr_kind_t::call, sp, rt);
+                e->aux         = static_cast<u32>(args.size());
+                e->call.callee = callee;
+                e->call.args   = m_tu.ast_arena.alloc_array<expr_t*>(args.size());
+                std::memcpy(e->call.args, args.data(), args.size() * sizeof(expr_t*));
+                return e;
+            }
             if ((sv == "__atomic_load_n" || sv == "__atomic_add_fetch" || sv == "__atomic_sub_fetch"
                  || sv == "__atomic_and_fetch" || sv == "__atomic_or_fetch" || sv == "__atomic_xor_fetch"
                  || sv == "__atomic_fetch_add" || sv == "__atomic_fetch_sub"
@@ -2460,7 +2596,7 @@ expr_t* sema_t::check_call(expr_t* callee, std::span<expr_t* const> args, span_t
                 cands.push_back(c);
         }
         if ((callee->flags & ef_qualified) == 0 && head->name != sym_invalid)
-            collect_adl_candidates(head->name, args, cands, adl_tmpls);
+            collect_adl_candidates(head->name, args, cands, adl_tmpls, phase1_adl_only);
 
         if (cands.size() > 1u || (cands.size() == 1u && cands[0]->fn.default_args != nullptr)) {
             overload_res_t r = resolve_overload(cands, args);
@@ -2581,7 +2717,9 @@ expr_t* sema_t::check_subscript(expr_t* base, expr_t* index, span_t sp) {
     type_t* it = m_tu.types.decay(index->type);
 
     type_t* elem_ty = nullptr;
-    if (bt->is_pointer() && it->is_integer()) {
+    if (bt->is_vector() && it->is_integer()) {
+        elem_ty = bt->vec.elem;
+    } else if (bt->is_pointer() && it->is_integer()) {
         elem_ty = bt->pointee;
     } else if (it->is_pointer() && bt->is_integer()) {
         elem_ty = it->pointee;

@@ -68,6 +68,7 @@ enum class type_kind_t : u8 {
     rvalue_ref_ty,
     member_ptr_ty,
     array_ty,
+    vector_ty,
     func_ty,
     record_ty,
     enum_ty,
@@ -315,6 +316,12 @@ struct type_t {
         u64     count;
     };
 
+    struct vec_data_t {
+        type_t* elem;
+        u32     count;
+        bool    is_neon;
+    };
+
     struct fn_data_t {
         type_t*  ret;
         type_t** params;
@@ -329,6 +336,7 @@ struct type_t {
     union {
         type_t*        pointee;
         arr_data_t     arr;
+        vec_data_t     vec;
         fn_data_t      fn;
         mptr_data_t    mptr;
         record_decl_t* record;
@@ -362,6 +370,7 @@ struct type_t {
     bool is_member_func_ptr() const noexcept { return is_member_ptr() && mptr.member != nullptr && mptr.member->is_func(); }
     bool is_member_data_ptr() const noexcept { return is_member_ptr() && mptr.member != nullptr && !mptr.member->is_func(); }
     bool is_array() const noexcept { return kind == type_kind_t::array_ty; }
+    bool is_vector() const noexcept { return kind == type_kind_t::vector_ty; }
     bool is_func() const noexcept { return kind == type_kind_t::func_ty; }
     bool is_record() const noexcept { return kind == type_kind_t::record_ty; }
     bool is_enum() const noexcept { return kind == type_kind_t::enum_ty; }
@@ -475,6 +484,7 @@ public:
     type_t* rref_of(type_t* referent);
     type_t* member_ptr_of(record_decl_t* cls, type_t* member_ty);
     type_t* array_of(type_t* elem, u64 count, bool has_size, bool is_vla = false);
+    type_t* vector_of(type_t* elem, u32 count, bool is_neon = false);
     type_t* func_of(type_t* ret, std::span<type_t* const> params,
                     bool is_variadic, bool is_knr = false, u16 extra_flags = tyf_none);
 
@@ -610,6 +620,7 @@ private:
     std::size_t          m_func_count = 0u;
     std::vector<type_t*> m_array_table;
     std::size_t          m_array_count = 0u;
+    std::vector<type_t*> m_vector_table;
     std::unordered_map<const type_t*, type_t*> m_frozen_ptr_overlay;
     std::unordered_map<const type_t*, type_t*> m_frozen_lref_overlay;
     std::unordered_map<const type_t*, type_t*> m_frozen_rref_overlay;

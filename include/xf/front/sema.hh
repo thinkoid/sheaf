@@ -99,6 +99,10 @@ struct parser_syms_t {
     sym_id_t s___packed__         = sym_invalid;
     sym_id_t s_aligned            = sym_invalid;
     sym_id_t s___aligned__        = sym_invalid;
+    sym_id_t s_vector_size        = sym_invalid;
+    sym_id_t s___vector_size__    = sym_invalid;
+    sym_id_t s_neon_vector_type   = sym_invalid;
+    sym_id_t s___neon_vector_type__ = sym_invalid;
     sym_id_t s_override           = sym_invalid;
     sym_id_t s_final              = sym_invalid;
     sym_id_t s_std                = sym_invalid;
@@ -619,10 +623,22 @@ public:
             return true;
         return d->decl_seq <= m_phase1_max_seq || d->decl_seq >= m_phase1_inst_start;
     }
-    void collect_adl_candidates(sym_id_t                 name,
-                                std::span<expr_t* const> args,
-                                std::vector<decl_t*>&    out_funcs,
-                                std::vector<template_decl_t*>& out_tmpls) const;
+    void collect_adl_candidates(sym_id_t                       name,
+                                std::span<expr_t* const>       args,
+                                std::vector<decl_t*>&          out_funcs,
+                                std::vector<template_decl_t*>& out_tmpls,
+                                bool                           phase1_only = false) const;
+    bool is_tmpl_dep_sym(sym_id_t sym) const noexcept {
+        if (sym == sym_invalid || sym >= m_ord_head.size())
+            return false;
+        if (const binding_t* b = m_ord_head[sym]) {
+            if (b->is_tmpl_dep)
+                return true;
+            if (b->decl != nullptr && (b->decl->flags & decl_flag_tmpl_dep) != 0u)
+                return true;
+        }
+        return false;
+    }
 
     // Stage E2: Frozen CoW Sema snapshot mount/capture & template CoW overlays.
     void mount_snapshot(const sema_snapshot_t& snap);
@@ -1080,7 +1096,8 @@ public:
     expr_t* check_binary(binary_op_t op, expr_t* lhs, expr_t* rhs, span_t sp);
     expr_t* check_assign(assign_op_t op, expr_t* lhs, expr_t* rhs, span_t sp);
     expr_t* check_ternary(expr_t* cond, expr_t* then_ex, expr_t* else_ex, span_t sp);
-    expr_t* check_call(expr_t* callee, std::span<expr_t* const> args, span_t sp);
+    expr_t* check_call(expr_t* callee, std::span<expr_t* const> args, span_t sp,
+                       bool phase1_adl_only = false);
     expr_t* check_subscript(expr_t* base, expr_t* index, span_t sp);
     expr_t* check_member(expr_t* base, sym_id_t field_name, bool is_arrow, span_t sp);
     expr_t* check_member_ptr_op(expr_t* base, expr_t* mptr, bool is_arrow, span_t sp);
@@ -1090,7 +1107,8 @@ public:
     expr_t* check_typeid(type_t* target_ty, expr_t* operand, span_t sp);
     expr_t* check_new(type_t* alloc_ty, expr_t* arr_len, expr_t* placement,
                       std::span<expr_t* const> args, expr_t* init_ex,
-                      bool is_array, bool global_scope, span_t sp);
+                      bool is_array, bool global_scope, span_t sp,
+                      bool is_braced = false);
     expr_t* check_delete(expr_t* operand, bool is_array, span_t sp);
     expr_t* check_throw(expr_t* operand, span_t sp);
     expr_t* check_sizeof_type(type_t* target, span_t sp);
@@ -1114,6 +1132,7 @@ private:
         sym_id_t   sym           = sym_invalid;
         u32        depth         = 0;
         bool       is_tag        = false;
+        bool       is_tmpl_dep   = false;
         u16        tx_depth      = 0;
         decl_t*    decl          = nullptr;
         binding_t* prev_sym      = nullptr;

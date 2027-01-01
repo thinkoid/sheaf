@@ -1021,6 +1021,12 @@ void lowerer_t::write_const_at(u32 gid, u64 off, type_t* ty, const expr_t* init)
 
     if (init->kind == expr_kind_t::init_list || init->kind == expr_kind_t::compound_lit) {
         u32 count = init->aux;
+        if (ty->is_vector()) {
+            u64 elem_sz = ty->vec.elem->size;
+            for (u32 i = 0; i < count && i < ty->vec.count; ++i)
+                write_const_at(gid, off + static_cast<u64>(i) * elem_sz, ty->vec.elem, init->init_list.items[i]);
+            return;
+        }
         if (ty->is_array()) {
             u64 elem_sz = ty->arr.elem->size;
             u64 cur_idx = 0u;
@@ -1582,6 +1588,23 @@ lowerer_t::lval_t lowerer_t::lower_lval(const expr_t* e) {
     case expr_kind_t::subscript: {
         const expr_t* lhs     = e->binary.lhs;
         const expr_t* rhs     = e->binary.rhs;
+        if (lhs->type->non_ref()->unq->is_vector()) {
+            const type_t* vt = lhs->type->non_ref()->unq;
+            const type_t* et = vt->vec.elem->unq;
+            u32 base_p = lhs->is_glvalue()
+                             ? lower_lval(lhs).addr
+                             : [&]() {
+                                   u32 slot = emit_entry_alloca(vt->size, vt->align);
+                                   emit_store(lower_expr(lhs), slot, vt->align);
+                                   return slot;
+                               }();
+            u32 idx_v  = lower_expr(rhs);
+            u32 idx64  = emit_cast(idx_v, rhs->type, m_tu.types.long_ty());
+            u32 byte_o = emit_binop(op_t::mul, val_ty_t::i64, idx64,
+                                    emit_const_int(val_ty_t::i64, std::max<u64>(1u, et->size)));
+            u32 elem_p = emit_gep_bytes(base_p, byte_o);
+            return lval_t{elem_p, m_tu.types.resolve_type(e->type), nullptr, false};
+        }
         bool          lhs_ptr = lhs->type->is_pointer() || lhs->type->is_array();
         const expr_t* ptr_e   = lhs_ptr ? lhs : rhs;
         const expr_t* idx_e   = lhs_ptr ? rhs : lhs;
@@ -1821,6 +1844,15 @@ void lowerer_t::lower_local_init(u32 dst_ptr, type_t* ty, const expr_t* init) {
                     emit_const_int(val_ty_t::i64, std::max<u64>(1u, ty->size)), ty->align);
 
         u32 count = init->aux;
+        if (ty->is_vector()) {
+            u64 elem_sz = ty->vec.elem->size;
+            for (u32 i = 0; i < count && i < ty->vec.count; ++i) {
+                const expr_t* item = init->init_list.items[i];
+                u32 ep = emit_gep_bytes(dst_ptr, emit_const_int(val_ty_t::i64, static_cast<u64>(i) * elem_sz));
+                lower_local_init(ep, ty->vec.elem, item);
+            }
+            return;
+        }
         if (ty->is_array()) {
             u64 elem_sz = ty->arr.elem->size;
             u64 cur_idx = 0u;
@@ -2107,6 +2139,133 @@ u32 lowerer_t::lower_builtin_call(std::string_view name, const expr_t* e) {
         add_op(ins, ptr);
         emit(std::move(ins));
         return emit_const_int(val_ty_t::i32, 0u);
+    }
+
+    if (name.starts_with("__xf_neon_") && argc >= 1u) {
+        auto lane_of = [](const type_t* el) -> simd_lane_t {
+            if (el == nullptr)
+                return simd_lane_t::u8;
+            el = el->non_ref()->unq;
+            if (el->is_floating())
+                return el->size >= 8u ? simd_lane_t::f64 : simd_lane_t::f32;
+            bool sg = el->is_signed();
+            if (el->size == 1u) return sg ? simd_lane_t::s8 : simd_lane_t::u8;
+            if (el->size == 2u) return sg ? simd_lane_t::s16 : simd_lane_t::u16;
+            if (el->size == 4u) return sg ? simd_lane_t::s32 : simd_lane_t::u32;
+            return sg ? simd_lane_t::s64 : simd_lane_t::u64;
+        };
+        auto eval_u16 = [&](const expr_t* ex) -> u16 {
+            u64    uv = 0u;
+            double fv = 0.0;
+            bool   fp = false;
+            if (eval_const_scalar(ex, uv, fv, fp) && !fp)
+                return static_cast<u16>(uv);
+            return 0u;
+        };
+        auto emit_simd_op = [&](simd_op_t sop, simd_lane_t ln, val_ty_t rty,
+                                std::initializer_list<u32> ops_in, u16 imm = 0u) -> u32 {
+            inst_t ins;
+            ins.op = op_t::simd;
+            ins.ty = rty;
+            ins.set_simd(sop, ln, imm);
+            for (u32 ov : ops_in)
+                add_op(ins, ov);
+            return emit(std::move(ins));
+        };
+
+        if (name == "__xf_neon_load64" || name == "__xf_neon_load128") {
+            val_ty_t vt  = (name == "__xf_neon_load128") ? val_ty_t::v128 : val_ty_t::v64;
+            u32      ptr = lower_expr(args[0]);
+            return emit_load(vt, ptr, 1u);
+        }
+        if (name == "__xf_neon_store" && argc >= 2u) {
+            u32 ptr = lower_expr(args[0]);
+            u32 val = lower_expr(args[1]);
+            emit_store(val, ptr, 1u);
+            return emit_const_int(val_ty_t::i32, 0u);
+        }
+        if (name == "__xf_neon_dup64" || name == "__xf_neon_dup128") {
+            val_ty_t    vt = (name == "__xf_neon_dup128") ? val_ty_t::v128 : val_ty_t::v64;
+            simd_lane_t ln = lane_of(args[0]->type);
+            u32         sv = lower_expr(args[0]);
+            return emit_simd_op(simd_op_t::dup, ln, vt, {sv});
+        }
+        if (name == "__xf_neon_unary" && argc >= 2u) {
+            auto        sop = static_cast<simd_op_t>(eval_u16(args[0]));
+            const type_t* vt = args[1]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[1]);
+            return emit_simd_op(sop, ln, lower_scalar_type(e->type), {av});
+        }
+        if (name == "__xf_neon_bin" && argc >= 3u) {
+            auto        sop = static_cast<simd_op_t>(eval_u16(args[0]));
+            const type_t* vt = args[1]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[1]);
+            u32         bv  = lower_expr(args[2]);
+            return emit_simd_op(sop, ln, lower_scalar_type(e->type), {av, bv});
+        }
+        if (name == "__xf_neon_tern" && argc >= 4u) {
+            auto        sop = static_cast<simd_op_t>(eval_u16(args[0]));
+            const type_t* vt = args[2]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[1]);
+            u32         bv  = lower_expr(args[2]);
+            u32         cv  = lower_expr(args[3]);
+            return emit_simd_op(sop, ln, lower_scalar_type(e->type), {av, bv, cv});
+        }
+        if (name == "__xf_neon_shift" && argc >= 3u) {
+            auto        sop = static_cast<simd_op_t>(eval_u16(args[0]));
+            const type_t* vt = args[1]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[1]);
+            u16         sh  = eval_u16(args[2]);
+            return emit_simd_op(sop, ln, lower_scalar_type(e->type), {av}, sh);
+        }
+        if (name == "__xf_neon_ext" && argc >= 3u) {
+            const type_t* vt = args[0]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[0]);
+            u32         bv  = lower_expr(args[1]);
+            u16         imm = eval_u16(args[2]);
+            return emit_simd_op(simd_op_t::ext, ln, lower_scalar_type(e->type), {av, bv}, imm);
+        }
+        if (name == "__xf_neon_combine" && argc >= 2u) {
+            const type_t* vt = args[0]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         lo  = lower_expr(args[0]);
+            u32         hi  = lower_expr(args[1]);
+            return emit_simd_op(simd_op_t::combine, ln, val_ty_t::v128, {lo, hi});
+        }
+        if (name == "__xf_neon_low" || name == "__xf_neon_high") {
+            const type_t* vt = args[0]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[0]);
+            return emit_simd_op(name == "__xf_neon_low" ? simd_op_t::get_low : simd_op_t::get_high,
+                                ln, val_ty_t::v64, {av});
+        }
+        if (name == "__xf_neon_get_lane" && argc >= 2u) {
+            const type_t* vt = args[0]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[0]);
+            u16         idx = eval_u16(args[1]);
+            return emit_simd_op(simd_op_t::get_lane, ln, lower_scalar_type(e->type), {av}, idx);
+        }
+        if (name == "__xf_neon_set_lane" && argc >= 3u) {
+            const type_t* vt = args[1]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         sv  = lower_expr(args[0]);
+            u32         av  = lower_expr(args[1]);
+            u16         idx = eval_u16(args[2]);
+            return emit_simd_op(simd_op_t::set_lane, ln, lower_scalar_type(e->type), {av, sv}, idx);
+        }
+        if (name == "__xf_neon_reduce" && argc >= 2u) {
+            auto        sop = static_cast<simd_op_t>(eval_u16(args[0]));
+            const type_t* vt = args[1]->type->non_ref()->unq;
+            simd_lane_t ln  = lane_of(vt->is_vector() ? vt->vec.elem : vt);
+            u32         av  = lower_expr(args[1]);
+            return emit_simd_op(sop, ln, lower_scalar_type(e->type), {av});
+        }
     }
 
     if (name == "__atomic_load_n" && argc >= 1u) {
@@ -2760,7 +2919,8 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
         && callee->ref.decl->parent_rec == nullptr
         && m_tu.fn_body(callee->ref.decl) == nullptr) {
         std::string_view cname = m_interner.view(callee->ref.decl->name);
-        if (cname.starts_with("__builtin_") || cname.starts_with("__atomic_")) {
+        if (cname.starts_with("__builtin_") || cname.starts_with("__atomic_")
+            || cname.starts_with("__xf_neon_")) {
             u32 res = lower_builtin_call(cname, e);
             if (res != invalid_id)
                 return res;
@@ -2865,7 +3025,12 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         return emit_const_int(val_ty_t::i8, e->uval != 0u ? 1u : 0u);
 
     case expr_kind_t::bit_cast_ex: {
-        u32 slot = emit_entry_alloca(std::max<u64>(8u, std::max(e->type->size, e->cast.operand->type->size)), 8u);
+        const type_t* dt = m_tu.types.resolve_type_unqual(e->type);
+        const type_t* st = m_tu.types.resolve_type_unqual(e->cast.operand->type->non_ref());
+        if (dt->is_vector() && st->is_vector() && lower_scalar_type(dt) == lower_scalar_type(st))
+            return lower_expr(e->cast.operand);
+        u32 aln  = std::max<u32>(8u, std::max(dt->align, st->align));
+        u32 slot = emit_entry_alloca(std::max<u64>(8u, std::max(dt->size, st->size)), aln);
         u32 sv   = lower_expr(e->cast.operand);
         store_lval(lval_t{slot, e->cast.operand->type->non_ref(), nullptr, false}, sv, e->cast.operand->type);
         return load_lval(lval_t{slot, e->type, nullptr, false});
@@ -3010,6 +3175,22 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         }
 
         u32 v = lower_expr(e->unary.operand);
+        if (e->type != nullptr && e->type->unq->is_vector()) {
+            const type_t* el = e->type->unq->vec.elem->unq;
+            simd_lane_t   ln = el->is_floating() ? (el->size >= 8u ? simd_lane_t::f64 : simd_lane_t::f32)
+                             : (el->size == 1u ? (el->is_signed() ? simd_lane_t::s8 : simd_lane_t::u8)
+                             :  el->size == 2u ? (el->is_signed() ? simd_lane_t::s16 : simd_lane_t::u16)
+                             :  el->size == 4u ? (el->is_signed() ? simd_lane_t::s32 : simd_lane_t::u32)
+                                               : (el->is_signed() ? simd_lane_t::s64 : simd_lane_t::u64));
+            if (op == unary_op_t::plus)
+                return v;
+            inst_t ins;
+            ins.op = op_t::simd;
+            ins.ty = lower_scalar_type(e->type);
+            ins.set_simd(op == unary_op_t::bit_not ? simd_op_t::not_op : simd_op_t::neg, ln);
+            add_op(ins, v);
+            return emit(std::move(ins));
+        }
         if (op == unary_op_t::plus)
             return emit_cast(v, e->unary.operand->type, e->type);
 
@@ -3129,6 +3310,49 @@ u32 lowerer_t::lower_expr(const expr_t* e) {
         type_t* rt = m_tu.types.decay(e->binary.rhs->type);
         u32     lv = lower_expr(e->binary.lhs);
         u32     rv = lower_expr(e->binary.rhs);
+
+        if (lt->is_vector() && rt->is_vector()) {
+            const type_t* el = lt->vec.elem->unq;
+            simd_lane_t   ln = el->is_floating() ? (el->size >= 8u ? simd_lane_t::f64 : simd_lane_t::f32)
+                             : (el->size == 1u ? (el->is_signed() ? simd_lane_t::s8 : simd_lane_t::u8)
+                             :  el->size == 2u ? (el->is_signed() ? simd_lane_t::s16 : simd_lane_t::u16)
+                             :  el->size == 4u ? (el->is_signed() ? simd_lane_t::s32 : simd_lane_t::u32)
+                                               : (el->is_signed() ? simd_lane_t::s64 : simd_lane_t::u64));
+            simd_op_t sop = simd_op_t::add;
+            bool      inv = false;
+            switch (op) {
+            case binary_op_t::add:     sop = simd_op_t::add;    break;
+            case binary_op_t::sub:     sop = simd_op_t::sub;    break;
+            case binary_op_t::mul:     sop = simd_op_t::mul;    break;
+            case binary_op_t::div:     sop = simd_op_t::div;    break;
+            case binary_op_t::bit_and: sop = simd_op_t::and_op; break;
+            case binary_op_t::bit_or:  sop = simd_op_t::or_op;  break;
+            case binary_op_t::bit_xor: sop = simd_op_t::xor_op; break;
+            case binary_op_t::eq:      sop = simd_op_t::ceq;    break;
+            case binary_op_t::ne:      sop = simd_op_t::ceq; inv = true; break;
+            case binary_op_t::gt:      sop = simd_op_t::cgt;    break;
+            case binary_op_t::ge:      sop = simd_op_t::cge;    break;
+            case binary_op_t::lt:      sop = simd_op_t::clt;    break;
+            case binary_op_t::le:      sop = simd_op_t::cle;    break;
+            default:                   break;
+            }
+            inst_t ins;
+            ins.op = op_t::simd;
+            ins.ty = lower_scalar_type(e->type);
+            ins.set_simd(sop, ln);
+            add_op(ins, lv);
+            add_op(ins, rv);
+            u32 res = emit(std::move(ins));
+            if (inv) {
+                inst_t ni;
+                ni.op = op_t::simd;
+                ni.ty = lower_scalar_type(e->type);
+                ni.set_simd(simd_op_t::not_op, ln);
+                add_op(ni, res);
+                res = emit(std::move(ni));
+            }
+            return res;
+        }
 
         if (op == binary_op_t::add && (lt->is_pointer() || rt->is_pointer())) {
             bool    lp     = lt->is_pointer();

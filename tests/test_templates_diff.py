@@ -158,6 +158,30 @@ constexpr int two_phase_call(T x) {
 
 constexpr int phase_target(int) { return 99; }
 
+// 6b. ISO C++ [temp.dep.res]: non-dependent call must NOT pick up post-definition ADL overload.
+namespace adl_late {
+    struct Box {};
+    constexpr int pre_fn(Box) { return 10; }
+}
+constexpr int late_e1(const adl_late::Box&) { return 1; }
+
+template <class T>
+constexpr int nondep_adl_call() {
+    return late_e1(adl_late::Box{}) + pre_fn(adl_late::Box{});
+}
+
+template <class T>
+constexpr int dep_adl_call() {
+    return late_e1(T{});
+}
+
+namespace adl_late {
+    constexpr int late_e1(Box&&) { return 2; }
+}
+
+static_assert(nondep_adl_call<int>() == 11);
+static_assert(dep_adl_call<adl_late::Box>() == 2);
+
 // 7. C++20 concepts, requires-expressions, DNF normalization, and subsumption.
 template <class T>
 concept Integral = __is_integral(T);
@@ -267,8 +291,10 @@ int main() {
            sum_right(2, 4, 6, 8), sum_left_init(5, 6), sub_left(20, 7, 3), sub_right(20, 7, 3));
     printf("ctad=%d,%d,%ld sfinae=%d,%d\n",
            d.first, d.second, w.val, classify(1), classify(1.5));
-    printf("adl=%d,%d concept=%d,%d\n",
-           two_phase_call(tg), hidden_score(tg), pick_concept(9u), pick_concept(-9));
+    printf("adl=%d,%d,%d,%d concept=%d,%d\n",
+           two_phase_call(tg), hidden_score(tg),
+           nondep_adl_call<int>(), dep_adl_call<adl_late::Box>(),
+           pick_concept(9u), pick_concept(-9));
     printf("cxx23=%d,%d,%d,%d,%d,%d,%d,%u\n",
            ce_branch(), ce_neg_branch(), sm(6, 7), sb.compute(5),
            gr[1, 0], gl(3, 4), dc, bits);

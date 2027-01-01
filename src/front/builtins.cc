@@ -17,7 +17,7 @@ bool is_trivially_copyable_type(const type_t* ty) noexcept {
         return false;
     while (ty->is_array())
         ty = ty->arr.elem;
-    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr())
+    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr() || ty->is_vector())
         return true;
     if (ty->is_record() && ty->record != nullptr)
         return ty->record->is_trivially_copyable;
@@ -35,7 +35,7 @@ bool is_trivially_destructible_type(const type_t* ty) noexcept {
         return false;
     while (ty->is_array())
         ty = ty->arr.elem;
-    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr())
+    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr() || ty->is_vector())
         return true;
     if (ty->is_record() && ty->record != nullptr)
         return ty->record->is_trivially_destructible
@@ -54,7 +54,7 @@ bool is_destructible_type(const type_t* ty) noexcept {
         return false;
     while (ty->is_array())
         ty = ty->arr.elem;
-    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr())
+    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr() || ty->is_vector())
         return true;
     if (ty->is_record() && ty->record != nullptr)
         return ty->record->is_complete
@@ -79,7 +79,7 @@ bool is_trivial_type(const type_t* ty) noexcept {
         return false;
     while (ty->is_array())
         ty = ty->arr.elem;
-    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr())
+    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr() || ty->is_vector())
         return true;
     if (ty->is_record() && ty->record != nullptr)
         return ty->record->is_trivial;
@@ -91,7 +91,7 @@ bool is_standard_layout_type(const type_t* ty) noexcept {
         return false;
     while (ty->is_array())
         ty = ty->arr.elem;
-    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr())
+    if (ty->is_scalar() || ty->is_enum() || ty->is_nullptr() || ty->is_member_ptr() || ty->is_vector())
         return true;
     if (ty->is_record() && ty->record != nullptr)
         return ty->record->is_standard_layout;

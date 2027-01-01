@@ -504,6 +504,45 @@ void test_friend_func_redefinition() {
     )cpp");
 }
 
+void test_two_phase_non_dependent_adl() {
+    parse_res_t p;
+    bool        ok = p.parse(R"cpp(
+        namespace adl2 {
+            struct S {};
+            constexpr int pre_adl(S) { return 10; }
+        }
+        constexpr int e1(const adl2::S&) { return 1; }
+
+        template <typename T>
+        constexpr int call_nondep() {
+            adl2::S local{};
+            return e1(adl2::S{}) + e1(local) + pre_adl(adl2::S{});
+        }
+
+        template <typename T>
+        constexpr int call_dep_arg(T&& x) {
+            return e1(static_cast<T&&>(x));
+        }
+
+        template <typename T>
+        constexpr int call_dep_local() {
+            T local{};
+            return e1(static_cast<T&&>(local));
+        }
+
+        namespace adl2 {
+            constexpr int e1(S&&) { return 2; }
+        }
+
+        static_assert(call_nondep<int>() == 12);
+        static_assert(call_dep_arg(adl2::S{}) == 2);
+        static_assert(call_dep_local<adl2::S>() == 2);
+    )cpp");
+    if (!ok)
+        std::cerr << p.err_stream.str() << "\n";
+    assert(ok);
+}
+
 } // namespace
 
 int main() {
@@ -516,6 +555,7 @@ int main() {
     test_compiler_builtins();
     test_extern_template_suppression();
     test_friend_func_redefinition();
+    test_two_phase_non_dependent_adl();
     std::cout << "test_templates: all assertions passed\n";
     return 0;
 }

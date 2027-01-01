@@ -22,6 +22,7 @@ std::string_view ty_name(val_ty_t t) noexcept {
     case val_ty_t::ptr:     return "ptr";
     case val_ty_t::f32:     return "f32";
     case val_ty_t::f64:     return "f64";
+    case val_ty_t::v64:     return "v64";
     case val_ty_t::v128:    return "v128";
     case val_ty_t::v256:    return "v256";
     }
@@ -40,6 +41,7 @@ bool parse_ty_name(std::string_view s, val_ty_t& out) noexcept {
     if (s == "ptr")  { out = val_ty_t::ptr;     return true; }
     if (s == "f32")  { out = val_ty_t::f32;     return true; }
     if (s == "f64")  { out = val_ty_t::f64;     return true; }
+    if (s == "v64")  { out = val_ty_t::v64;     return true; }
     if (s == "v128") { out = val_ty_t::v128;    return true; }
     if (s == "v256") { out = val_ty_t::v256;    return true; }
 
@@ -118,6 +120,7 @@ std::string_view op_name(op_t op) noexcept {
     case op_t::va_copy:      return "va_copy";
     case op_t::va_end:       return "va_end";
     case op_t::va_arg:       return "va_arg";
+    case op_t::simd:         return "simd";
     case op_t::select:       return "select";
     case op_t::phi:          return "phi";
     case op_t::call:         return "call";
@@ -173,7 +176,8 @@ bool parse_op_name(std::string_view s, op_t& out) noexcept {
         {"atomic_cas", op_t::atomic_cas},     {"fence", op_t::fence},
         {"trap", op_t::trap},                 {"va_start", op_t::va_start},
         {"va_copy", op_t::va_copy},           {"va_end", op_t::va_end},
-        {"va_arg", op_t::va_arg},             {"select", op_t::select},
+        {"va_arg", op_t::va_arg},             {"simd", op_t::simd},
+        {"select", op_t::select},
         {"phi", op_t::phi},                   {"call", op_t::call},
         {"invoke", op_t::invoke},             {"landingpad", op_t::landingpad},
         {"eh_selector", op_t::eh_selector},   {"eh_typeid", op_t::eh_typeid},

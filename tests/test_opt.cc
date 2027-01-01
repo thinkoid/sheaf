@@ -635,6 +635,202 @@ void test_linkonce_odr_dead_strip_and_invoke_inline() {
     assert(invokes_ext);
 }
 
+void test_phase86_loop_opts() {
+    // 1. Alias-aware LICM load hoisting + LSR (24B stride) + bottom-tested loop rotation + xor(icmp, 1) fold.
+    {
+        module_t mod;
+        abi_sig_t sig;
+        sig.ret.kind      = abi_kind_t::direct;
+        sig.ret.direct_ty = val_ty_t::i64;
+        abi_arg_t a_ptr; a_ptr.kind = abi_kind_t::direct; a_ptr.direct_ty = val_ty_t::ptr;
+        abi_arg_t a_i64; a_i64.kind = abi_kind_t::direct; a_i64.direct_ty = val_ty_t::i64;
+        sig.params.push_back(a_ptr);
+        sig.params.push_back(a_i64);
+        sig.fixed_params = 2u;
+
+        // External init function so `slot` alloca cannot be mem2reg'd, forcing LICM to hoist `load(slot)`!
+        func_t ext;
+        ext.name           = "ext_init_ptr";
+        ext.is_declaration = true;
+        abi_sig_t esig;
+        esig.ret.kind = abi_kind_t::ignore;
+        abi_arg_t ep; ep.kind = abi_kind_t::direct; ep.direct_ty = val_ty_t::ptr;
+        esig.params.push_back(ep);
+        esig.fixed_params = 1u;
+        ext.sig = esig;
+        u32 ext_fid = mod.add_func(std::move(ext));
+
+        func_t fn;
+        fn.name = "loop_hoist_lsr_rotate";
+        fn.sig  = sig;
+
+        u32 b_ent  = fn.add_block("entry");
+        u32 b_hdr  = fn.add_block("hdr");
+        u32 b_body = fn.add_block("body");
+        u32 b_ret  = fn.add_block("early_ret");
+        u32 b_exit = fn.add_block("exit");
+
+        inst_t p0; p0.op = op_t::param; p0.ty = val_ty_t::ptr; p0.target_id = 0u;
+        u32 vp = fn.append_inst(b_ent, p0);
+        inst_t p1; p1.op = op_t::param; p1.ty = val_ty_t::i64; p1.target_id = 1u;
+        u32 vn = fn.append_inst(b_ent, p1);
+        inst_t slot; slot.op = op_t::alloca_op; slot.ty = val_ty_t::ptr; slot.set_imm_u64(8u); slot.align = 8u;
+        u32 vslot = fn.append_inst(b_ent, slot);
+        inst_t st_init; st_init.op = op_t::store; st_init.set_inline_ops(vp, vslot);
+        fn.append_inst(b_ent, st_init);
+        inst_t cl_init; cl_init.op = op_t::call; cl_init.ty = val_ty_t::void_ty; cl_init.target_id = ext_fid;
+        cl_init.add_inline_op(vslot);
+        fn.append_inst(b_ent, cl_init);
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i64; c0.set_imm_u64(0u);
+        u32 v0 = fn.append_inst(b_ent, c0);
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i64; c1.set_imm_u64(1u);
+        u32 v1 = fn.append_inst(b_ent, c1);
+        inst_t c24; c24.op = op_t::const_int; c24.ty = val_ty_t::i64; c24.set_imm_u64(24u);
+        u32 v24 = fn.append_inst(b_ent, c24);
+        inst_t c42; c42.op = op_t::const_int; c42.ty = val_ty_t::i64; c42.set_imm_u64(42u);
+        u32 v42 = fn.append_inst(b_ent, c42);
+        inst_t t1; t1.op = op_t::const_int; t1.ty = val_ty_t::i1; t1.set_imm_u64(1u);
+        u32 vt1 = fn.append_inst(b_ent, t1);
+        inst_t br_h; br_h.op = op_t::br; br_h.set_bbs(b_hdr, invalid_id);
+        fn.append_inst(b_ent, br_h);
+
+        inst_t phi_i; phi_i.op = op_t::phi; phi_i.ty = val_ty_t::i64;
+        u32 vi = fn.append_inst(b_hdr, phi_i);
+        inst_t phi_s; phi_s.op = op_t::phi; phi_s.ty = val_ty_t::i64;
+        u32 vs = fn.append_inst(b_hdr, phi_s);
+        // Use xor(icmp_uge(i, n), 1) to verify inversion -> icmp_ult + rotation.
+        inst_t ge; ge.op = op_t::icmp_uge; ge.ty = val_ty_t::i1; ge.set_inline_ops(vi, vn);
+        u32 vge = fn.append_inst(b_hdr, ge);
+        inst_t neg; neg.op = op_t::xor_op; neg.ty = val_ty_t::i1; neg.set_inline_ops(vge, vt1);
+        u32 vcond = fn.append_inst(b_hdr, neg);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_body, b_exit); cbr.add_inline_op(vcond);
+        fn.append_inst(b_hdr, cbr);
+
+        // Body: invariant load `*vslot` (in-bounds alloca, read-only loop) + 24B-strided load + early return using `vi`.
+        inst_t arr_ld; arr_ld.op = op_t::load; arr_ld.ty = val_ty_t::ptr; arr_ld.add_inline_op(vslot);
+        u32 varr = fn.append_inst(b_body, arr_ld);
+        inst_t mul24; mul24.op = op_t::mul; mul24.ty = val_ty_t::i64; mul24.set_inline_ops(vi, v24);
+        u32 voff = fn.append_inst(b_body, mul24);
+        inst_t gep; gep.op = op_t::gep_bytes; gep.ty = val_ty_t::ptr; gep.set_inline_ops(varr, voff);
+        u32 vep = fn.append_inst(b_body, gep);
+        inst_t eld; eld.op = op_t::load; eld.ty = val_ty_t::i64; eld.add_inline_op(vep);
+        u32 ve = fn.append_inst(b_body, eld);
+        inst_t eq42; eq42.op = op_t::icmp_eq; eq42.ty = val_ty_t::i1; eq42.set_inline_ops(ve, v42);
+        u32 veq = fn.append_inst(b_body, eq42);
+        u32 b_latch = fn.add_block("latch");
+        inst_t cbr2; cbr2.op = op_t::cond_br; cbr2.set_bbs(b_ret, b_latch); cbr2.add_inline_op(veq);
+        fn.append_inst(b_body, cbr2);
+
+        // Early return uses header phi `vi` directly (must stay valid after loop rotation!).
+        inst_t eret; eret.op = op_t::ret; eret.add_inline_op(vi);
+        fn.append_inst(b_ret, eret);
+
+        inst_t ns; ns.op = op_t::add; ns.ty = val_ty_t::i64; ns.set_inline_ops(vs, ve);
+        u32 vns = fn.append_inst(b_latch, ns);
+        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i64; ni.set_inline_ops(vi, v1);
+        u32 vni = fn.append_inst(b_latch, ni);
+        inst_t br_back; br_back.op = op_t::br; br_back.set_bbs(b_hdr, invalid_id);
+        fn.append_inst(b_latch, br_back);
+
+        inst_t xret; xret.op = op_t::ret; xret.add_inline_op(vs);
+        fn.append_inst(b_exit, xret);
+
+        fn.set_phi_in(fn.insts[vi], {phi_incoming_t{b_ent, v0}, phi_incoming_t{b_latch, vni}});
+        fn.set_phi_in(fn.insts[vs], {phi_incoming_t{b_ent, v0}, phi_incoming_t{b_latch, vns}});
+
+        u32 fid = mod.add_func(std::move(fn));
+        check_verified(mod, "phase86_loop_before");
+        opt_options_t oo;
+        oo.opt_level = 2u;
+        optimize_module(mod, oo);
+        check_verified(mod, "phase86_loop_after");
+
+        // Verify: xor_op was folded to icmp_ult, mul(i, 24) was strength-reduced by LSR,
+        // and entry block now terminates in cond_br (loop rotated to bottom-tested!).
+        const func_t& opt_fn = mod.funcs[fid];
+        assert(opt_fn.insts[opt_fn.blocks[0].insts.back()].op == op_t::cond_br);
+        for (const inst_t& ins : opt_fn.insts) {
+            assert(ins.op != op_t::xor_op);
+            assert(ins.op != op_t::mul);
+        }
+    }
+
+    // 2. Alias rejection: a potentially aliasing store inside the loop MUST block load hoisting.
+    {
+        module_t mod;
+        abi_sig_t sig;
+        sig.ret.kind      = abi_kind_t::direct;
+        sig.ret.direct_ty = val_ty_t::i64;
+        abi_arg_t a_ptr; a_ptr.kind = abi_kind_t::direct; a_ptr.direct_ty = val_ty_t::ptr;
+        abi_arg_t a_i64; a_i64.kind = abi_kind_t::direct; a_i64.direct_ty = val_ty_t::i64;
+        sig.params.push_back(a_ptr);
+        sig.params.push_back(a_ptr);
+        sig.params.push_back(a_i64);
+        sig.fixed_params = 3u;
+
+        func_t fn;
+        fn.name = "loop_aliasing_store_blocks_licm";
+        fn.sig  = sig;
+
+        u32 b_ent  = fn.add_block("entry");
+        u32 b_hdr  = fn.add_block("hdr");
+        u32 b_body = fn.add_block("body");
+        u32 b_exit = fn.add_block("exit");
+
+        inst_t p0; p0.op = op_t::param; p0.ty = val_ty_t::ptr; p0.target_id = 0u;
+        u32 va = fn.append_inst(b_ent, p0);
+        inst_t p1; p1.op = op_t::param; p1.ty = val_ty_t::ptr; p1.target_id = 1u;
+        u32 vb = fn.append_inst(b_ent, p1);
+        inst_t p2; p2.op = op_t::param; p2.ty = val_ty_t::i64; p2.target_id = 2u;
+        u32 vn = fn.append_inst(b_ent, p2);
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i64; c0.set_imm_u64(0u);
+        u32 v0 = fn.append_inst(b_ent, c0);
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i64; c1.set_imm_u64(1u);
+        u32 v1 = fn.append_inst(b_ent, c1);
+        inst_t br_h; br_h.op = op_t::br; br_h.set_bbs(b_hdr, invalid_id);
+        fn.append_inst(b_ent, br_h);
+
+        inst_t phi_i; phi_i.op = op_t::phi; phi_i.ty = val_ty_t::i64;
+        u32 vi = fn.append_inst(b_hdr, phi_i);
+        inst_t phi_s; phi_s.op = op_t::phi; phi_s.ty = val_ty_t::i64;
+        u32 vs = fn.append_inst(b_hdr, phi_s);
+        inst_t lt; lt.op = op_t::icmp_ult; lt.ty = val_ty_t::i1; lt.set_inline_ops(vi, vn);
+        u32 vlt = fn.append_inst(b_hdr, lt);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_body, b_exit); cbr.add_inline_op(vlt);
+        fn.append_inst(b_hdr, cbr);
+
+        // Store to `vb` may alias `va` (two unknown ptr params) -> load from `va` MUST stay in loop!
+        inst_t st; st.op = op_t::store; st.set_inline_ops(vi, vb);
+        fn.append_inst(b_body, st);
+        inst_t ld; ld.op = op_t::load; ld.ty = val_ty_t::i64; ld.add_inline_op(va);
+        u32 vld = fn.append_inst(b_body, ld);
+        inst_t ns; ns.op = op_t::add; ns.ty = val_ty_t::i64; ns.set_inline_ops(vs, vld);
+        u32 vns = fn.append_inst(b_body, ns);
+        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i64; ni.set_inline_ops(vi, v1);
+        u32 vni = fn.append_inst(b_body, ni);
+        inst_t br_b; br_b.op = op_t::br; br_b.set_bbs(b_hdr, invalid_id);
+        fn.append_inst(b_body, br_b);
+
+        inst_t rt; rt.op = op_t::ret; rt.add_inline_op(vs);
+        fn.append_inst(b_exit, rt);
+
+        fn.set_phi_in(fn.insts[vi], {phi_incoming_t{b_ent, v0}, phi_incoming_t{b_body, vni}});
+        fn.set_phi_in(fn.insts[vs], {phi_incoming_t{b_ent, v0}, phi_incoming_t{b_body, vns}});
+
+        u32 fid = mod.add_func(std::move(fn));
+        check_verified(mod, "phase86_alias_before");
+        opt_options_t oo;
+        oo.opt_level = 2u;
+        optimize_module(mod, oo);
+        check_verified(mod, "phase86_alias_after");
+
+        // Load from `va` must NOT be in entry block (must stay in the loop body).
+        const func_t& opt_fn = mod.funcs[fid];
+        for (u32 iid : opt_fn.blocks[0].insts)
+            assert(opt_fn.insts[iid].op != op_t::load);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -645,6 +841,7 @@ int main() {
     test_tail_rec_elim();
     test_reg_pressure_licm_and_gvn();
     test_linkonce_odr_dead_strip_and_invoke_inline();
+    test_phase86_loop_opts();
     std::cout << "test_opt: OK\n";
 
     return 0;

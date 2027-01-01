@@ -56,6 +56,7 @@ enum class val_ty_t : u8 {
     ptr,
     f32,
     f64,
+    v64,
     v128,
     v256,
 };
@@ -69,6 +70,10 @@ inline constexpr bool is_float_ty(val_ty_t t) noexcept {
     return t == val_ty_t::f32 || t == val_ty_t::f64;
 }
 
+inline constexpr bool is_vec_ty(val_ty_t t) noexcept {
+    return t == val_ty_t::v64 || t == val_ty_t::v128 || t == val_ty_t::v256;
+}
+
 inline constexpr u32 val_ty_bytes(val_ty_t t) noexcept {
     switch (t) {
     case val_ty_t::i1:
@@ -78,7 +83,8 @@ inline constexpr u32 val_ty_bytes(val_ty_t t) noexcept {
     case val_ty_t::f32:  return 4u;
     case val_ty_t::i64:
     case val_ty_t::ptr:
-    case val_ty_t::f64:  return 8u;
+    case val_ty_t::f64:
+    case val_ty_t::v64:  return 8u;
     case val_ty_t::i128:
     case val_ty_t::v128: return 16u;
     case val_ty_t::v256: return 32u;
@@ -126,6 +132,68 @@ enum class rmw_op_t : u8 {
     and_op,
     or_op,
     xor_op,
+};
+
+enum class simd_op_t : u8 {
+    dup = 0,
+    add,
+    sub,
+    mul,
+    div,
+    and_op,
+    or_op,
+    xor_op,
+    bic,
+    not_op,
+    bsl,
+    ceq,
+    cgt,
+    cge,
+    clt,
+    cle,
+    tst,
+    min_op,
+    max_op,
+    abs,
+    neg,
+    sqrt,
+    fma,
+    shl_n,
+    shr_n,
+    shrn_n,
+    zip1,
+    zip2,
+    uzp1,
+    uzp2,
+    trn1,
+    trn2,
+    ext,
+    rev16,
+    rev32,
+    rev64,
+    combine,
+    get_low,
+    get_high,
+    get_lane,
+    set_lane,
+    addv,
+    maxv,
+    minv,
+    padd,
+    paddl,
+};
+
+enum class simd_lane_t : u8 {
+    u8 = 0,
+    s8,
+    u16,
+    s16,
+    u32,
+    s32,
+    u64,
+    s64,
+    f32,
+    f64,
 };
 
 enum class abi_kind_t : u8 {
@@ -242,6 +310,7 @@ enum class op_t : u8 {
     va_arg,
 
     // Select, SSA phi, calls, Itanium EH, and CFG terminators.
+    simd,
     select,
     phi,
     call,
@@ -363,6 +432,15 @@ struct inst_t {
     }
     void set_rmw(rmw_op_t r) noexcept {
         payload = (payload & ~0xFF00ULL) | (static_cast<u64>(r) << 8);
+    }
+
+    simd_op_t   simd_op() const noexcept { return static_cast<simd_op_t>(payload & 0xFFu); }
+    simd_lane_t simd_lane() const noexcept { return static_cast<simd_lane_t>((payload >> 8) & 0xFFu); }
+    u16         simd_imm() const noexcept { return static_cast<u16>((payload >> 16) & 0xFFFFu); }
+    void        set_simd(simd_op_t sop, simd_lane_t lane, u16 imm = 0u) noexcept {
+        payload = static_cast<u64>(sop)
+                | (static_cast<u64>(lane) << 8)
+                | (static_cast<u64>(imm) << 16);
     }
 
     u32  extra_off() const noexcept { return sig_id; }

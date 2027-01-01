@@ -28,6 +28,7 @@ inline constexpr u8 k_xzr = 31u;
 
 inline constexpr u8 k_v16 = 16u;
 inline constexpr u8 k_v17 = 17u;
+inline constexpr u8 k_v18 = 18u;
 
 // AArch64 condition codes.
 enum a64_cond_t : u8 {
@@ -76,6 +77,14 @@ struct a64_abi_layout_t {
     bool                         has_sret  = false;
 };
 
+inline constexpr bool is_simd_reg_ty(val_ty_t t) noexcept {
+    return t == val_ty_t::f32 || t == val_ty_t::f64 || t == val_ty_t::v64;
+}
+
+inline constexpr bool is_fp_or_vec_ty(val_ty_t t) noexcept {
+    return is_simd_reg_ty(t) || t == val_ty_t::v128;
+}
+
 u32 round_up(u32 v, u32 a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
 }
@@ -114,14 +123,16 @@ a64_abi_layout_t layout_a64_sig(const abi_sig_t& sig, const std::vector<val_ty_t
                 pl.stack_off = nsaa;
                 nsaa += 16u;
             }
-        } else if (is_float_ty(vt)) {
+        } else if (is_fp_or_vec_ty(vt)) {
             if (nsrn < 8u) {
                 pl.kind = a64_param_loc_t::kind_t::fp_reg;
                 pl.reg0 = static_cast<u8>(nsrn++);
             } else {
+                if (vt == val_ty_t::v128)
+                    nsaa = round_up(nsaa, 16u);
                 pl.kind      = a64_param_loc_t::kind_t::stack;
                 pl.stack_off = nsaa;
-                nsaa += 8u;
+                nsaa += (vt == val_ty_t::v128) ? 16u : 8u;
             }
         } else {
             if (ngrn < 8u) {
@@ -149,7 +160,7 @@ a64_abi_layout_t layout_a64_sig(const abi_sig_t& sig, const std::vector<val_ty_t
             pl.byte_size = std::max(pa.size, coerce_byte_size(pa));
             pl.count     = static_cast<u8>(pa.coerce_tys.size());
             pl.elem_ty   = pa.coerce_tys.empty() ? val_ty_t::i64 : pa.coerce_tys[0];
-            if (!pa.coerce_tys.empty() && is_float_ty(pa.coerce_tys[0])) {
+            if (!pa.coerce_tys.empty() && is_fp_or_vec_ty(pa.coerce_tys[0])) {
                 if (nsrn + pl.count <= 8u) {
                     pl.kind = a64_param_loc_t::kind_t::coerce_fp;
                     pl.reg0 = static_cast<u8>(nsrn);
@@ -217,7 +228,7 @@ public:
         reg_bank_config_t cfg;
         cfg.gp_caller     = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
         cfg.gp_callee     = {19, 20, 21, 22, 23, 24, 25, 26, 27, 28};
-        cfg.fp_caller     = {0, 1, 2, 3, 4, 5, 6, 7, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+        cfg.fp_caller     = {0, 1, 2, 3, 4, 5, 6, 7, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
         cfg.fp_callee     = {8, 9, 10, 11, 12, 13, 14, 15};
         cfg.gp_ret0       = 0u;
         cfg.fp_ret0       = 0u;
@@ -247,12 +258,26 @@ public:
         // 3b. Pre-compute O(1) instruction use counts & foldable alloca+const GEPs.
         build_use_info();
 
-        // 4. Emit basic blocks in RPO layout order.
+        // 3c. Identify empty trampoline blocks (e.g. coalesced critical-edge phi splits)
+        //     that contain only an unconditional `br` and require zero phi copy instructions.
+        build_empty_trampolines();
+
+        // 4. Emit basic blocks in RPO layout order, skipping bypassed empty trampolines.
         m_block_offsets.assign(m_fn.blocks.size(), invalid_id);
-        for (std::size_t idx = 0u; idx < m_ra.block_order.size(); ++idx) {
-            u32 b      = m_ra.block_order[idx];
-            u32 next_b = (idx + 1u < m_ra.block_order.size()) ? m_ra.block_order[idx + 1u] : invalid_id;
+        std::vector<u32> emit_order;
+        emit_order.reserve(m_ra.block_order.size());
+        for (u32 b : m_ra.block_order) {
+            if (m_block_alias[b] == b)
+                emit_order.push_back(b);
+        }
+        for (std::size_t idx = 0u; idx < emit_order.size(); ++idx) {
+            u32 b      = emit_order[idx];
+            u32 next_b = (idx + 1u < emit_order.size()) ? emit_order[idx + 1u] : invalid_id;
             emit_block(b, next_b);
+        }
+        for (u32 b = 0u; b < m_block_alias.size(); ++b) {
+            if (m_block_alias[b] != b)
+                m_block_offsets[b] = m_block_offsets[m_block_alias[b]];
         }
 
         // 4b. Emit function-end PC-relative jump tables for dense switches.
@@ -574,6 +599,10 @@ private:
         emit32(0x1a9f07e0u | ((static_cast<u32>(cc) ^ 1u) << 12) | rd);
     }
 
+    void e_csetm(u8 rd, a64_cond_t cc) {
+        emit32(0xda9f03e0u | ((static_cast<u32>(cc) ^ 1u) << 12) | rd);
+    }
+
     void e_csel(u8 rd, u8 rn, u8 rm, a64_cond_t cc, bool is64 = true) {
         u32 sf = is64 ? 1u : 0u;
         emit32((sf << 31) | 0x1a800000u | (static_cast<u32>(rm) << 16)
@@ -679,37 +708,34 @@ private:
         e_fmov_gp_to_fp(rd, k_x16, is_d);
     }
 
-    // Register-indexed memory loads/stores: [base, idx] / [base, Widx, sxtw] / [base, idx, lsl #log2(bytes)].
-    void e_ldr_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
-        u32 sz     = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
-        u32 option = idx_sxtw ? 6u : 3u;
-        u32 s_bit  = (scaled && bytes > 1u) ? 1u : 0u;
+    // Register-indexed memory loads/stores: [base, idx] / [base, Widx, uxtw/sxtw] / [base, idx, lsl #log2(bytes)].
+    // ext_opt: 3 = LSL (64-bit), 2 = UXTW (unsigned 32-bit), 6 = SXTW (signed 32-bit).
+    void e_ldr_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, u32 ext_opt, bool scaled) {
+        u32 sz    = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
+        u32 s_bit = (scaled && bytes > 1u) ? 1u : 0u;
         emit32((sz << 30) | 0x38600800u | (static_cast<u32>(idx) << 16)
-               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+               | (ext_opt << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
     }
 
-    void e_str_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
-        u32 sz     = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
-        u32 option = idx_sxtw ? 6u : 3u;
-        u32 s_bit  = (scaled && bytes > 1u) ? 1u : 0u;
+    void e_str_gp_reg(u8 rt, u8 base, u8 idx, u32 bytes, u32 ext_opt, bool scaled) {
+        u32 sz    = (bytes == 1u) ? 0u : (bytes == 2u ? 1u : (bytes == 4u ? 2u : 3u));
+        u32 s_bit = (scaled && bytes > 1u) ? 1u : 0u;
         emit32((sz << 30) | 0x38200800u | (static_cast<u32>(idx) << 16)
-               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+               | (ext_opt << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
     }
 
-    void e_ldr_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+    void e_ldr_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, u32 ext_opt, bool scaled) {
         u32 base_op = (bytes == 4u) ? 0xbc600800u : 0xfc600800u;
-        u32 option  = idx_sxtw ? 6u : 3u;
         u32 s_bit   = scaled ? 1u : 0u;
         emit32(base_op | (static_cast<u32>(idx) << 16)
-               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+               | (ext_opt << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
     }
 
-    void e_str_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, bool idx_sxtw, bool scaled) {
+    void e_str_fp_reg(u8 rt, u8 base, u8 idx, u32 bytes, u32 ext_opt, bool scaled) {
         u32 base_op = (bytes == 4u) ? 0xbc200800u : 0xfc200800u;
-        u32 option  = idx_sxtw ? 6u : 3u;
         u32 s_bit   = scaled ? 1u : 0u;
         emit32(base_op | (static_cast<u32>(idx) << 16)
-               | (option << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
+               | (ext_opt << 13) | (s_bit << 12) | (static_cast<u32>(base) << 5) | rt);
     }
 
     // Memory loads/stores with arbitrary signed offset relative to base register.
@@ -887,26 +913,107 @@ private:
         u32          base_op   = 0x14000000u;
     };
 
+    u32 resolve_bb(u32 bb) const noexcept {
+        return (bb < m_block_alias.size()) ? m_block_alias[bb] : bb;
+    }
+
+    bool phi_copies_empty(u32 pred_bb, u32 target_bb) const noexcept {
+        for (u32 pid : m_fn.blocks[target_bb].insts) {
+            const inst_t& pins = m_fn.insts[pid];
+            if (pins.op != op_t::phi)
+                break;
+            const vreg_loc_t& dloc = m_ra.locs[pid];
+            if (dloc.kind == alloc_kind_t::none)
+                continue;
+            if (dloc.kind != alloc_kind_t::phys_reg && dloc.kind != alloc_kind_t::spill
+                && dloc.kind != alloc_kind_t::mem_wide) {
+                continue;
+            }
+            u32 src_id = invalid_id;
+            for (const phi_incoming_t& inc : m_fn.phi_in(pins)) {
+                if (inc.block_id == pred_bb) {
+                    src_id = inc.val_id;
+                    break;
+                }
+            }
+            if (src_id == invalid_id)
+                continue;
+            const vreg_loc_t& sloc = m_ra.locs[src_id];
+            if (dloc.kind != sloc.kind)
+                return false;
+            if (dloc.kind == alloc_kind_t::phys_reg && dloc.reg != sloc.reg)
+                return false;
+            if ((dloc.kind == alloc_kind_t::spill || dloc.kind == alloc_kind_t::mem_wide)
+                && dloc.stack_off != sloc.stack_off) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void build_empty_trampolines() {
+        std::size_t nb = m_fn.blocks.size();
+        m_block_alias.resize(nb);
+        for (u32 b = 0u; b < nb; ++b)
+            m_block_alias[b] = b;
+
+        std::vector<u8> is_lpad(nb, 0u);
+        for (u32 b : m_ra.block_order) {
+            if (!m_fn.blocks[b].insts.empty()) {
+                const inst_t& term = m_fn.insts[m_fn.blocks[b].insts.back()];
+                if (term.op == op_t::invoke && term.bb_false() < nb)
+                    is_lpad[term.bb_false()] = 1u;
+            }
+        }
+
+        for (u32 b : m_ra.block_order) {
+            if (b == 0u || is_lpad[b])
+                continue;
+            const block_t& blk = m_fn.blocks[b];
+            if (blk.insts.size() != 1u)
+                continue;
+            const inst_t& ins = m_fn.insts[blk.insts[0u]];
+            if (ins.op != op_t::br)
+                continue;
+            u32 tgt = ins.bb_true();
+            if (tgt == b || tgt >= nb)
+                continue;
+            if (phi_copies_empty(b, tgt))
+                m_block_alias[b] = tgt;
+        }
+
+        // Flatten chains of arbitrary length; break any pure cycle so every alias target is emitted.
+        for (u32 b = 0u; b < nb; ++b) {
+            u32 cur   = m_block_alias[b];
+            u32 steps = 0u;
+            while (m_block_alias[cur] != cur && steps < nb) {
+                cur = m_block_alias[cur];
+                ++steps;
+            }
+            m_block_alias[b] = (m_block_alias[cur] == cur) ? cur : b;
+        }
+    }
+
     void e_b_block(u32 target_bb) {
-        m_fixups.push_back(branch_fixup_t{cur_off(), target_bb, fixup_kind_t::b26, 0x14000000u});
+        m_fixups.push_back(branch_fixup_t{cur_off(), resolve_bb(target_bb), fixup_kind_t::b26, 0x14000000u});
         emit32(0x14000000u);
     }
 
     void e_bcond_block(a64_cond_t cc, u32 target_bb) {
         u32 op = 0x54000000u | static_cast<u32>(cc);
-        m_fixups.push_back(branch_fixup_t{cur_off(), target_bb, fixup_kind_t::b19, op});
+        m_fixups.push_back(branch_fixup_t{cur_off(), resolve_bb(target_bb), fixup_kind_t::b19, op});
         emit32(op);
     }
 
     void e_cbz_block(u8 rt, bool is_nz, bool is64, u32 target_bb) {
         u32 op = (is64 ? 0xb4000000u : 0x34000000u) | (is_nz ? 0x01000000u : 0u) | rt;
-        m_fixups.push_back(branch_fixup_t{cur_off(), target_bb, fixup_kind_t::b19, op});
+        m_fixups.push_back(branch_fixup_t{cur_off(), resolve_bb(target_bb), fixup_kind_t::b19, op});
         emit32(op);
     }
 
     void e_tbz_block(u8 rt, u32 bit, bool is_nz, u32 target_bb) {
         u32 op = (is_nz ? 0x37000000u : 0x36000000u) | ((bit >> 5) << 31) | ((bit & 31u) << 19) | rt;
-        m_fixups.push_back(branch_fixup_t{cur_off(), target_bb, fixup_kind_t::tbz14, op});
+        m_fixups.push_back(branch_fixup_t{cur_off(), resolve_bb(target_bb), fixup_kind_t::tbz14, op});
         emit32(op);
     }
 
@@ -948,9 +1055,9 @@ private:
             if (pa.kind == abi_kind_t::ignore)
                 continue;
             if (pa.kind == abi_kind_t::direct) {
-                if (pa.direct_ty == val_ty_t::i128)
+                if (pa.direct_ty == val_ty_t::i128 || pa.direct_ty == val_ty_t::v128)
                     return false;
-                if (is_float_ty(pa.direct_ty)) {
+                if (is_simd_reg_ty(pa.direct_ty)) {
                     if (nsrn >= 8u) return false;
                     ++nsrn;
                 } else {
@@ -1283,11 +1390,15 @@ private:
                 else if (loc.kind == alloc_kind_t::spill)
                     e_str_gp(pl.reg0, k_fp, m_spill_fp_base + loc.stack_off, 8u, k_x16);
             } else if (pl.kind == a64_param_loc_t::kind_t::fp_reg) {
-                bool is_d = (ins.ty == val_ty_t::f64);
-                if (loc.kind == alloc_kind_t::phys_reg)
-                    fp_moves.push_back(reg_move_t{loc.reg, pl.reg0, true, is_d});
-                else if (loc.kind == alloc_kind_t::spill)
-                    e_str_fp(pl.reg0, k_fp, m_spill_fp_base + loc.stack_off, is_d ? 8u : 4u, k_x16);
+                if (ins.ty == val_ty_t::v128 && loc.kind == alloc_kind_t::mem_wide) {
+                    e_str_fp(pl.reg0, k_fp, m_spill_fp_base + loc.stack_off, 16u, k_x16);
+                } else {
+                    bool is_d = (ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
+                    if (loc.kind == alloc_kind_t::phys_reg)
+                        fp_moves.push_back(reg_move_t{loc.reg, pl.reg0, true, is_d});
+                    else if (loc.kind == alloc_kind_t::spill)
+                        e_str_fp(pl.reg0, k_fp, m_spill_fp_base + loc.stack_off, is_d ? 8u : 4u, k_x16);
+                }
             } else if (pl.kind == a64_param_loc_t::kind_t::gp_pair && loc.kind == alloc_kind_t::mem_wide) {
                 e_str_gp(pl.reg0, k_fp, m_spill_fp_base + loc.stack_off, 8u, k_x16);
                 e_str_gp(static_cast<u8>(pl.reg0 + 1u), k_fp, m_spill_fp_base + loc.stack_off + 8u, 8u, k_x16);
@@ -1338,7 +1449,7 @@ private:
                     e_str_gp(k_x15, k_fp, m_spill_fp_base + loc.stack_off, 8u, k_x16);
                     e_ldr_gp(k_x15, k_fp, stk_fp_off + 8, 8u, k_x16);
                     e_str_gp(k_x15, k_fp, m_spill_fp_base + loc.stack_off + 8u, 8u, k_x16);
-                } else if (is_float_ty(ins.ty)) {
+                } else if (is_simd_reg_ty(ins.ty)) {
                     u32 sz  = val_ty_bytes(ins.ty);
                     u8  dst = (loc.kind == alloc_kind_t::phys_reg) ? loc.reg : k_v16;
                     e_ldr_fp(dst, k_fp, stk_fp_off, sz, k_x16);
@@ -1483,11 +1594,11 @@ private:
         }
     }
 
-    // Materialize a float/double value into an FP register.
+    // Materialize a float/double/v64 value into an FP register.
     u8 load_fp_val(u32 iid, u8 scratch) {
         const inst_t&     ins = m_fn.insts[iid];
         const vreg_loc_t& loc = m_ra.locs[iid];
-        bool              is_d = (ins.ty == val_ty_t::f64);
+        bool              is_d = (ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
 
         if (loc.kind == alloc_kind_t::phys_reg)
             return loc.reg;
@@ -1557,6 +1668,442 @@ private:
         if (loc.kind == alloc_kind_t::mem_wide) {
             e_str_gp(lo, k_fp, m_spill_fp_base + loc.stack_off, 8u, k_x17);
             e_str_gp(hi, k_fp, m_spill_fp_base + loc.stack_off + 8u, 8u, k_x17);
+        }
+    }
+
+    void load_v128(u32 iid, u8 qreg) {
+        const vreg_loc_t& loc = m_ra.locs[iid];
+        if (loc.kind == alloc_kind_t::mem_wide) {
+            e_ldr_fp(qreg, k_fp, m_spill_fp_base + loc.stack_off, 16u, k_x17);
+            return;
+        }
+        // EOR qreg.16b, qreg.16b, qreg.16b
+        emit32(0x6e201c00u | (static_cast<u32>(qreg) << 16) | (static_cast<u32>(qreg) << 5) | qreg);
+    }
+
+    void store_v128(u32 iid, u8 qreg) {
+        const vreg_loc_t& loc = m_ra.locs[iid];
+        if (loc.kind == alloc_kind_t::mem_wide)
+            e_str_fp(qreg, k_fp, m_spill_fp_base + loc.stack_off, 16u, k_x17);
+    }
+
+    u8 load_vec_op(u32 vid, u8 scratch) {
+        if (m_fn.insts[vid].ty == val_ty_t::v128) {
+            load_v128(vid, scratch);
+            return scratch;
+        }
+        return load_fp_val(vid, scratch);
+    }
+
+    void commit_vec_dst(u32 iid, u8 vreg) {
+        if (m_fn.insts[iid].ty == val_ty_t::v128)
+            store_v128(iid, vreg);
+        else
+            commit_fp_dst(iid, vreg, true);
+    }
+
+    void emit_simd_inst(u32 iid, const inst_t& ins) {
+        simd_op_t   sop  = ins.simd_op();
+        simd_lane_t lane = ins.simd_lane();
+        u16         imm  = ins.simd_imm();
+
+        u32  sz    = 0u;
+        bool is_fp = false;
+        bool is_u  = false;
+        switch (lane) {
+        case simd_lane_t::u8:  sz = 0u; is_u  = true; break;
+        case simd_lane_t::s8:  sz = 0u; break;
+        case simd_lane_t::u16: sz = 1u; is_u  = true; break;
+        case simd_lane_t::s16: sz = 1u; break;
+        case simd_lane_t::u32: sz = 2u; is_u  = true; break;
+        case simd_lane_t::s32: sz = 2u; break;
+        case simd_lane_t::u64: sz = 3u; is_u  = true; break;
+        case simd_lane_t::s64: sz = 3u; break;
+        case simd_lane_t::f32: sz = 2u; is_fp = true; break;
+        case simd_lane_t::f64: sz = 3u; is_fp = true; break;
+        }
+
+        val_ty_t vty   = is_vec_ty(ins.ty) ? ins.ty : m_fn.insts[m_fn.inst_op(ins, 0)].ty;
+        u32      q     = (vty == val_ty_t::v128) ? 1u : 0u;
+        u32      eff_q = (q == 0u && sz == 3u) ? 1u : q; // 1d ops execute cleanly as 2d in lane 0
+        u32      fp_sz = (lane == simd_lane_t::f64) ? 1u : 0u;
+
+        switch (sop) {
+        case simd_op_t::dup: {
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 imm5 = 1u << sz;
+            if (is_fp) {
+                u8 s = load_fp_val(m_fn.inst_op(ins, 0), k_v17);
+                // DUP Vd.<T>, Vn.<Ts>[0]
+                emit32((eff_q << 30) | 0x0e000400u | (imm5 << 16) | (static_cast<u32>(s) << 5) | d);
+            } else {
+                u8 s = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+                // DUP Vd.<T>, Rn
+                emit32((eff_q << 30) | 0x0e000c00u | (imm5 << 16) | (static_cast<u32>(s) << 5) | d);
+            }
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::and_op:
+        case simd_op_t::bic:
+        case simd_op_t::or_op:
+        case simd_op_t::xor_op: {
+            u8  a  = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8  b  = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8  d  = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 op = (sop == simd_op_t::and_op) ? 0x0e201c00u
+                   : (sop == simd_op_t::bic)    ? 0x0e601c00u
+                   : (sop == simd_op_t::or_op)  ? 0x0ea01c00u
+                                                : 0x2e201c00u;
+            emit32((q << 30) | op | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::not_op: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            emit32((q << 30) | 0x2e205800u | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::bsl: {
+            u8 m = load_vec_op(m_fn.inst_op(ins, 0), k_v18);
+            u8 a = load_vec_op(m_fn.inst_op(ins, 1), k_v16);
+            u8 b = load_vec_op(m_fn.inst_op(ins, 2), k_v17);
+            if (m != k_v18) {
+                if (q != 0u) emit32(0x4ea01c00u | (static_cast<u32>(m) << 16) | (static_cast<u32>(m) << 5) | k_v18);
+                else         e_fmov_reg(k_v18, m, true);
+            }
+            emit32((q << 30) | 0x2e601c00u | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | k_v18);
+            commit_vec_dst(iid, k_v18);
+            return;
+        }
+
+        case simd_op_t::add:
+        case simd_op_t::sub:
+        case simd_op_t::mul:
+        case simd_op_t::div:
+        case simd_op_t::min_op:
+        case simd_op_t::max_op: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8 b = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            if (is_fp) {
+                u32 op = (sop == simd_op_t::add)    ? 0x0e20d400u
+                       : (sop == simd_op_t::sub)    ? 0x0ea0d400u
+                       : (sop == simd_op_t::mul)    ? 0x2e20dc00u
+                       : (sop == simd_op_t::div)    ? 0x2e20fc00u
+                       : (sop == simd_op_t::max_op) ? 0x0e20f400u
+                                                    : 0x0ea0f400u;
+                emit32((eff_q << 30) | op | (fp_sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            } else {
+                u32 op = (sop == simd_op_t::add)    ? 0x0e208400u
+                       : (sop == simd_op_t::sub)    ? 0x2e208400u
+                       : (sop == simd_op_t::mul)    ? 0x0e209c00u
+                       : (sop == simd_op_t::max_op) ? (is_u ? 0x2e206400u : 0x0e206400u)
+                                                    : (is_u ? 0x2e206c00u : 0x0e206c00u);
+                emit32((eff_q << 30) | op | (sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            }
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::fma: {
+            u8 acc = load_vec_op(m_fn.inst_op(ins, 0), k_v18);
+            u8 a   = load_vec_op(m_fn.inst_op(ins, 1), k_v16);
+            u8 b   = load_vec_op(m_fn.inst_op(ins, 2), k_v17);
+            if (acc != k_v18) {
+                if (q != 0u) emit32(0x4ea01c00u | (static_cast<u32>(acc) << 16) | (static_cast<u32>(acc) << 5) | k_v18);
+                else         e_fmov_reg(k_v18, acc, true);
+            }
+            if (is_fp)
+                emit32((eff_q << 30) | 0x0e20cc00u | (fp_sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | k_v18);
+            else
+                emit32((eff_q << 30) | 0x0e209400u | (sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | k_v18);
+            commit_vec_dst(iid, k_v18);
+            return;
+        }
+
+        case simd_op_t::abs:
+        case simd_op_t::neg:
+        case simd_op_t::sqrt: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            if (is_fp) {
+                u32 op = (sop == simd_op_t::abs)  ? 0x0ea0f800u
+                       : (sop == simd_op_t::neg)  ? 0x2ea0f800u
+                                                  : 0x2ea1f800u;
+                emit32((eff_q << 30) | op | (fp_sz << 22) | (static_cast<u32>(a) << 5) | d);
+            } else {
+                u32 op = (sop == simd_op_t::abs) ? 0x0e20b800u : 0x2e20b800u;
+                emit32((eff_q << 30) | op | (sz << 22) | (static_cast<u32>(a) << 5) | d);
+            }
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::ceq:
+        case simd_op_t::cgt:
+        case simd_op_t::cge:
+        case simd_op_t::clt:
+        case simd_op_t::cle:
+        case simd_op_t::tst: {
+            u8   a    = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8   b    = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8   d    = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            bool swap = (sop == simd_op_t::clt || sop == simd_op_t::cle);
+            u8   rn   = swap ? b : a;
+            u8   rm   = swap ? a : b;
+            if (is_fp) {
+                u32 op = (sop == simd_op_t::ceq) ? 0x0e20e400u
+                       : (sop == simd_op_t::cgt || sop == simd_op_t::clt) ? 0x2ea0e400u
+                                                                          : 0x2e20e400u;
+                emit32((eff_q << 30) | op | (fp_sz << 22) | (static_cast<u32>(rm) << 16) | (static_cast<u32>(rn) << 5) | d);
+            } else {
+                u32 op = (sop == simd_op_t::ceq) ? 0x2e208c00u
+                       : (sop == simd_op_t::tst) ? 0x0e208c00u
+                       : (sop == simd_op_t::cgt || sop == simd_op_t::clt)
+                             ? (is_u ? 0x2e203400u : 0x0e203400u)
+                             : (is_u ? 0x2e203c00u : 0x0e203c00u);
+                emit32((eff_q << 30) | op | (sz << 22) | (static_cast<u32>(rm) << 16) | (static_cast<u32>(rn) << 5) | d);
+            }
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::shl_n:
+        case simd_op_t::shr_n:
+        case simd_op_t::shrn_n: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            if (sop == simd_op_t::shl_n) {
+                u32 immh_b = (8u << sz) + static_cast<u32>(imm);
+                emit32((eff_q << 30) | 0x0f005400u | ((immh_b & 0x7fu) << 16) | (static_cast<u32>(a) << 5) | d);
+            } else if (sop == simd_op_t::shr_n) {
+                u32 immh_b = (16u << sz) - static_cast<u32>(imm);
+                u32 base   = is_u ? 0x2f000400u : 0x0f000400u;
+                emit32((eff_q << 30) | base | ((immh_b & 0x7fu) << 16) | (static_cast<u32>(a) << 5) | d);
+            } else {
+                u32 dst_sz = sz > 0u ? (sz - 1u) : 0u;
+                u32 immh_b = (16u << dst_sz) - static_cast<u32>(imm);
+                emit32(0x0f008400u | ((immh_b & 0x7fu) << 16) | (static_cast<u32>(a) << 5) | d);
+            }
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::zip1:
+        case simd_op_t::zip2:
+        case simd_op_t::uzp1:
+        case simd_op_t::uzp2:
+        case simd_op_t::trn1:
+        case simd_op_t::trn2: {
+            u8  a  = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8  b  = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8  d  = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 op = (sop == simd_op_t::zip1) ? 0x0e003800u
+                   : (sop == simd_op_t::zip2) ? 0x0e007800u
+                   : (sop == simd_op_t::uzp1) ? 0x0e001800u
+                   : (sop == simd_op_t::uzp2) ? 0x0e005800u
+                   : (sop == simd_op_t::trn1) ? 0x0e002800u
+                                              : 0x0e006800u;
+            emit32((q << 30) | op | (sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::ext: {
+            u8  a        = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8  b        = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8  d        = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 byte_imm = static_cast<u32>(imm) << sz;
+            emit32((q << 30) | 0x2e000000u | (static_cast<u32>(b) << 16)
+                   | ((byte_imm & 15u) << 11) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::rev16:
+        case simd_op_t::rev32:
+        case simd_op_t::rev64: {
+            u8  a  = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8  d  = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 op = (sop == simd_op_t::rev16) ? 0x0e201800u
+                   : (sop == simd_op_t::rev32) ? 0x2e200800u
+                                               : 0x0e200800u;
+            emit32((q << 30) | op | (sz << 22) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::combine: {
+            u8 lo = load_fp_val(m_fn.inst_op(ins, 0), k_v16);
+            u8 hi = load_fp_val(m_fn.inst_op(ins, 1), k_v17);
+            if (lo != k_v16)
+                e_fmov_reg(k_v16, lo, true);
+            // INS v16.d[1], hi.d[0]
+            emit32(0x6e180400u | (static_cast<u32>(hi) << 5) | k_v16);
+            store_v128(iid, k_v16);
+            return;
+        }
+
+        case simd_op_t::get_low: {
+            load_v128(m_fn.inst_op(ins, 0), k_v16);
+            u8 d = dst_fp_reg(iid, k_v16);
+            if (d != k_v16)
+                e_fmov_reg(d, k_v16, true);
+            commit_fp_dst(iid, d, true);
+            return;
+        }
+
+        case simd_op_t::get_high: {
+            load_v128(m_fn.inst_op(ins, 0), k_v16);
+            u8 d = dst_fp_reg(iid, k_v16);
+            // DUP Dd, v16.d[1]
+            emit32(0x5e180400u | (static_cast<u32>(k_v16) << 5) | d);
+            commit_fp_dst(iid, d, true);
+            return;
+        }
+
+        case simd_op_t::get_lane: {
+            u8  a    = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u32 imm5 = ((static_cast<u32>(imm) << (sz + 1u)) | (1u << sz)) & 0x1fu;
+            if (is_fp) {
+                u8 d = dst_fp_reg(iid, k_v17);
+                emit32(0x5e000400u | (imm5 << 16) | (static_cast<u32>(a) << 5) | d);
+                commit_fp_dst(iid, d, lane == simd_lane_t::f64);
+            } else {
+                u8  d   = dst_gp_reg(iid, k_x15);
+                u32 q64 = (sz == 3u) ? 1u : 0u;
+                // UMOV Wd/Xd, Vn.<Ts>[imm]
+                emit32((q64 << 30) | 0x0e003c00u | (imm5 << 16) | (static_cast<u32>(a) << 5) | d);
+                if (!is_u && sz < 3u) {
+                    if (sz == 0u)      e_sxtb_w(d, d);
+                    else if (sz == 1u) e_sxth_w(d, d);
+                }
+                commit_gp_dst(iid, d);
+            }
+            return;
+        }
+
+        case simd_op_t::set_lane: {
+            u8  a    = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u32 imm5 = ((static_cast<u32>(imm) << (sz + 1u)) | (1u << sz)) & 0x1fu;
+            if (a != k_v16) {
+                if (q != 0u) emit32(0x4ea01c00u | (static_cast<u32>(a) << 16) | (static_cast<u32>(a) << 5) | k_v16);
+                else         e_fmov_reg(k_v16, a, true);
+            }
+            if (is_fp) {
+                u8 sv = load_fp_val(m_fn.inst_op(ins, 1), k_v17);
+                // INS v16.<Ts>[imm], sv.<Ts>[0]
+                emit32(0x6e000400u | (imm5 << 16) | (static_cast<u32>(sv) << 5) | k_v16);
+            } else {
+                u8 sv = load_gp_val(m_fn.inst_op(ins, 1), k_x15);
+                // INS v16.<Ts>[imm], Rn
+                emit32(0x4e001c00u | (imm5 << 16) | (static_cast<u32>(sv) << 5) | k_v16);
+            }
+            commit_vec_dst(iid, k_v16);
+            return;
+        }
+
+        case simd_op_t::addv:
+        case simd_op_t::maxv:
+        case simd_op_t::minv: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            if (is_fp) {
+                // FP reductions: faddp/fmaxv/fminv
+                u8 d = dst_fp_reg(iid, k_v17);
+                if (sop == simd_op_t::addv) {
+                    if (lane == simd_lane_t::f64) {
+                        if (q != 0u)
+                            emit32(0x7e70d800u | (static_cast<u32>(a) << 5) | d); // faddp dd, vn.2d
+                        else if (d != a)
+                            e_fmov_reg(d, a, true);
+                    } else if (q != 0u) {
+                        emit32(0x6e20d400u | (static_cast<u32>(a) << 16) | (static_cast<u32>(a) << 5) | k_v17); // faddp v17.4s, vn.4s, vn.4s
+                        emit32(0x7e30d800u | (static_cast<u32>(k_v17) << 5) | d); // faddp sd, v17.2s
+                    } else {
+                        emit32(0x7e30d800u | (static_cast<u32>(a) << 5) | d); // faddp sd, vn.2s
+                    }
+                } else {
+                    bool is_max = (sop == simd_op_t::maxv);
+                    if (lane == simd_lane_t::f64) {
+                        if (q != 0u)
+                            emit32((is_max ? 0x7e70f800u : 0x7ef0f800u) | (static_cast<u32>(a) << 5) | d); // fmaxp/fminp dd, vn.2d
+                        else if (d != a)
+                            e_fmov_reg(d, a, true);
+                    } else if (q != 0u) {
+                        emit32((is_max ? 0x6e30f800u : 0x6eb0f800u) | (static_cast<u32>(a) << 5) | d); // fmaxv/fminv sd, vn.4s
+                    } else {
+                        emit32((is_max ? 0x7e30f800u : 0x7eb0f800u) | (static_cast<u32>(a) << 5) | d); // fmaxp/fminp sd, vn.2s
+                    }
+                }
+                commit_fp_dst(iid, d, lane == simd_lane_t::f64);
+                return;
+            }
+            u8 d = dst_gp_reg(iid, k_x15);
+            if (sz == 3u) {
+                if (q != 0u && sop == simd_op_t::addv) {
+                    emit32(0x5ef1b800u | (static_cast<u32>(a) << 5) | k_v17); // addp d17, vn.2d
+                    e_fmov_fp_to_gp(d, k_v17, true);
+                } else if (q != 0u) {
+                    // 2x i64 max/min via two lane extracts + cmp + csel.
+                    emit32(0x4e083c00u | (static_cast<u32>(a) << 5) | k_x15); // umov x15, vn.d[0]
+                    emit32(0x4e183c00u | (static_cast<u32>(a) << 5) | k_x16); // umov x16, vn.d[1]
+                    e_cmp_reg(k_x15, k_x16, true);
+                    a64_cond_t cc = (sop == simd_op_t::maxv) ? (is_u ? cc_hi : cc_gt) : (is_u ? cc_cc : cc_lt);
+                    e_csel(d, k_x15, k_x16, cc, true);
+                } else {
+                    e_fmov_fp_to_gp(d, a, true);
+                }
+                commit_gp_dst(iid, d);
+                return;
+            }
+            if (q == 0u && sz == 2u) {
+                // 2x i32 across-vector: use ADDP/SMAXP/UMAXP/SMINP/UMINP on 2s, then lane 0!
+                u32 op = (sop == simd_op_t::addv) ? 0x0ea0bc00u
+                       : (sop == simd_op_t::maxv) ? (is_u ? 0x2ea0a400u : 0x0ea0a400u)
+                                                  : (is_u ? 0x2ea0ac00u : 0x0ea0ac00u);
+                emit32(op | (static_cast<u32>(a) << 16) | (static_cast<u32>(a) << 5) | k_v17);
+            } else {
+                u32 op = (sop == simd_op_t::addv) ? 0x0e31b800u
+                       : (sop == simd_op_t::maxv) ? (is_u ? 0x2e30a800u : 0x0e30a800u)
+                                                  : (is_u ? 0x2e31a800u : 0x0e31a800u);
+                emit32((q << 30) | op | (sz << 22) | (static_cast<u32>(a) << 5) | k_v17);
+            }
+            u32 imm5 = 1u << sz;
+            emit32(0x0e003c00u | (imm5 << 16) | (static_cast<u32>(k_v17) << 5) | d); // umov wd, v17.<Ts>[0]
+            if (!is_u) {
+                if (sz == 0u)      e_sxtb_w(d, d);
+                else if (sz == 1u) e_sxth_w(d, d);
+            }
+            commit_gp_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::padd: {
+            u8 a = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8 b = load_vec_op(m_fn.inst_op(ins, 1), k_v17);
+            u8 d = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            if (is_fp)
+                emit32((eff_q << 30) | 0x2e20d400u | (fp_sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            else
+                emit32((eff_q << 30) | 0x0e20bc00u | (sz << 22) | (static_cast<u32>(b) << 16) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
+
+        case simd_op_t::paddl: {
+            u8  a  = load_vec_op(m_fn.inst_op(ins, 0), k_v16);
+            u8  d  = (ins.ty == val_ty_t::v128) ? k_v16 : dst_fp_reg(iid, k_v16);
+            u32 op = is_u ? 0x2e202800u : 0x0e202800u;
+            emit32((q << 30) | op | (sz << 22) | (static_cast<u32>(a) << 5) | d);
+            commit_vec_dst(iid, d);
+            return;
+        }
         }
     }
 
@@ -1631,8 +2178,8 @@ private:
             if (src_id == invalid_id)
                 continue;
 
-            bool    is_fp = is_float_ty(pins.ty);
-            bool    is_d  = (pins.ty == val_ty_t::f64);
+            bool    is_fp = is_simd_reg_ty(pins.ty);
+            bool    is_d  = (pins.ty == val_ty_t::f64 || pins.ty == val_ty_t::v64);
             pcopy_t c;
             c.dst_iid = pid;
             c.src_iid = src_id;
@@ -1697,6 +2244,12 @@ private:
                         load_i128(c.src_iid, k_x15, k_x16);
                     }
                     store_i128(c.dst_iid, k_x15, k_x16);
+                } else if (m_fn.insts[c.dst_iid].ty == val_ty_t::v128) {
+                    if (c.src_kind == loc_kind_t::tmp_mem)
+                        e_ldr_fp(k_v16, k_fp, m_abi_tmp_fp_off, 16u);
+                    else
+                        load_v128(c.src_iid, k_v16);
+                    store_v128(c.dst_iid, k_v16);
                 }
             }
         };
@@ -1814,8 +2367,11 @@ private:
         const vreg_loc_t& loc = m_ra.locs[ld_iid];
         if (loc.kind == alloc_kind_t::none && !ins.is_volatile())
             return;
-        if (is_float_ty(ins.ty)) {
-            bool is_d = (ins.ty == val_ty_t::f64);
+        if (ins.ty == val_ty_t::v128) {
+            e_ldr_fp(k_v16, base_reg, off, 16u, k_x17);
+            store_v128(ld_iid, k_v16);
+        } else if (is_simd_reg_ty(ins.ty)) {
+            bool is_d = (ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
             u8   d    = dst_fp_reg(ld_iid, k_v16);
             e_ldr_fp(d, base_reg, off, is_d ? 8u : 4u, k_x17);
             commit_fp_dst(ld_iid, d, is_d);
@@ -1831,14 +2387,23 @@ private:
 
     void emit_store_imm(u32 st_iid, u8 base_reg, i64 off) {
         const inst_t& ins = m_fn.insts[st_iid];
-        val_ty_t      vty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
-        if (is_float_ty(vty)) {
-            bool is_d = (vty == val_ty_t::f64);
-            u8   val  = load_fp_val(m_fn.inst_op(ins, 0), k_v16);
+        u32           vid = m_fn.inst_op(ins, 0);
+        const inst_t& vin = m_fn.insts[vid];
+        val_ty_t      vty = vin.ty;
+        if (vty == val_ty_t::v128) {
+            load_v128(vid, k_v16);
+            e_str_fp(k_v16, base_reg, off, 16u, k_x17);
+        } else if (is_simd_reg_ty(vty)) {
+            bool is_d = (vty == val_ty_t::f64 || vty == val_ty_t::v64);
+            u8   val  = load_fp_val(vid, k_v16);
             e_str_fp(val, base_reg, off, is_d ? 8u : 4u, k_x17);
         } else {
-            u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
-            u8  val = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            u32 sz = std::max<u32>(1u, val_ty_bytes(vty));
+            if (vin.op == op_t::const_null || (vin.op == op_t::const_int && vin.imm_u64() == 0u)) {
+                e_str_gp(k_xzr, base_reg, off, sz, k_x17);
+                return;
+            }
+            u8 val = load_gp_val(vid, k_x15);
             if (vty == val_ty_t::i1) {
                 e_and_bit0(k_x15, val);
                 val = k_x15;
@@ -1847,47 +2412,55 @@ private:
         }
     }
 
-    void emit_load_reg_idx(u32 ld_iid, u32 base_id, u32 idx_id, bool idx_sxtw, bool scaled) {
+    void emit_load_reg_idx(u32 ld_iid, u32 base_id, u32 idx_id, u32 ext_opt, bool scaled) {
         const inst_t&     ins = m_fn.insts[ld_iid];
         const vreg_loc_t& loc = m_ra.locs[ld_iid];
         if (loc.kind == alloc_kind_t::none && !ins.is_volatile())
             return;
         u8 base = load_gp_val(base_id, k_x16);
         u8 idx  = load_gp_val(idx_id, k_x17);
-        if (is_float_ty(ins.ty)) {
-            bool is_d = (ins.ty == val_ty_t::f64);
+        if (is_simd_reg_ty(ins.ty)) {
+            bool is_d = (ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
             u8   d    = dst_fp_reg(ld_iid, k_v16);
-            e_ldr_fp_reg(d, base, idx, is_d ? 8u : 4u, idx_sxtw, scaled);
+            e_ldr_fp_reg(d, base, idx, is_d ? 8u : 4u, ext_opt, scaled);
             commit_fp_dst(ld_iid, d, is_d);
         } else {
             u32 sz = std::max<u32>(1u, val_ty_bytes(ins.ty));
             u8  d  = dst_gp_reg(ld_iid, k_x15);
-            e_ldr_gp_reg(d, base, idx, sz, idx_sxtw, scaled);
+            e_ldr_gp_reg(d, base, idx, sz, ext_opt, scaled);
             if (ins.ty == val_ty_t::i1)
                 e_and_bit0(d, d);
             commit_gp_dst(ld_iid, d);
         }
     }
 
-    void emit_store_reg_idx(u32 st_iid, u32 base_id, u32 idx_id, bool idx_sxtw, bool scaled) {
+    void emit_store_reg_idx(u32 st_iid, u32 base_id, u32 idx_id, u32 ext_opt, bool scaled) {
         const inst_t& ins = m_fn.insts[st_iid];
-        val_ty_t      vty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
-        if (is_float_ty(vty)) {
-            bool is_d = (vty == val_ty_t::f64);
-            u8   val  = load_fp_val(m_fn.inst_op(ins, 0), k_v16);
+        u32           vid = m_fn.inst_op(ins, 0);
+        const inst_t& vin = m_fn.insts[vid];
+        val_ty_t      vty = vin.ty;
+        if (is_simd_reg_ty(vty)) {
+            bool is_d = (vty == val_ty_t::f64 || vty == val_ty_t::v64);
+            u8   val  = load_fp_val(vid, k_v16);
             u8   base = load_gp_val(base_id, k_x16);
             u8   idx  = load_gp_val(idx_id, k_x17);
-            e_str_fp_reg(val, base, idx, is_d ? 8u : 4u, idx_sxtw, scaled);
+            e_str_fp_reg(val, base, idx, is_d ? 8u : 4u, ext_opt, scaled);
         } else {
-            u32 sz  = std::max<u32>(1u, val_ty_bytes(vty));
-            u8  val = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            u32 sz = std::max<u32>(1u, val_ty_bytes(vty));
+            if (vin.op == op_t::const_null || (vin.op == op_t::const_int && vin.imm_u64() == 0u)) {
+                u8 base = load_gp_val(base_id, k_x16);
+                u8 idx  = load_gp_val(idx_id, k_x17);
+                e_str_gp_reg(k_xzr, base, idx, sz, ext_opt, scaled);
+                return;
+            }
+            u8 val = load_gp_val(vid, k_x15);
             if (vty == val_ty_t::i1) {
                 e_and_bit0(k_x15, val);
                 val = k_x15;
             }
             u8 base = load_gp_val(base_id, k_x16);
             u8 idx  = load_gp_val(idx_id, k_x17);
-            e_str_gp_reg(val, base, idx, sz, idx_sxtw, scaled);
+            e_str_gp_reg(val, base, idx, sz, ext_opt, scaled);
         }
     }
 
@@ -1929,6 +2502,72 @@ private:
             if (m_folded_alloca_gep[iid])
                 continue;
 
+            // Fuse 4-inst extended scaled addressing: zext/sext(i32->i64) + shl(ext, 1..3) + gep_bytes + load/store!
+            if (idx + 3u < b.insts.size()) {
+                const inst_t& ext = m_fn.insts[iid];
+                u32           sid = b.insts[idx + 1u];
+                u32           gid = b.insts[idx + 2u];
+                u32           mid = b.insts[idx + 3u];
+                const inst_t& sh  = m_fn.insts[sid];
+                const inst_t& gep = m_fn.insts[gid];
+                const inst_t& mem = m_fn.insts[mid];
+                if ((ext.op == op_t::zext || ext.op == op_t::sext) && ext.ty == val_ty_t::i64
+                    && m_fn.insts[m_fn.inst_op(ext, 0)].ty == val_ty_t::i32
+                    && is_single_use_in_func(iid)
+                    && sh.op == op_t::shl && sh.ty == val_ty_t::i64 && m_fn.inst_op(sh, 0) == iid
+                    && is_single_use_in_func(sid) && m_fn.insts[m_fn.inst_op(sh, 1)].op == op_t::const_int
+                    && gep.op == op_t::gep_bytes && m_fn.inst_op(gep, 1) == sid && is_single_use_in_func(gid)) {
+                    u64 sh_amt = m_fn.insts[m_fn.inst_op(sh, 1)].imm_u64();
+                    u32 eopt   = (ext.op == op_t::zext) ? 2u : 6u;
+                    if (sh_amt >= 1u && sh_amt <= 3u) {
+                        u32 scale_bytes = 1u << sh_amt;
+                        if (mem.op == op_t::load && m_fn.inst_op(mem, 0) == gid
+                            && mem.ty != val_ty_t::i128 && mem.ty != val_ty_t::v128
+                            && val_ty_bytes(mem.ty) == scale_bytes) {
+                            emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(ext, 0), eopt, true);
+                            idx += 3u;
+                            continue;
+                        }
+                        if (mem.op == op_t::store && m_fn.inst_op(mem, 1) == gid && m_fn.inst_op(mem, 0) != gid
+                            && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::i128
+                            && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::v128
+                            && val_ty_bytes(m_fn.insts[m_fn.inst_op(mem, 0)].ty) == scale_bytes) {
+                            emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(ext, 0), eopt, true);
+                            idx += 3u;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Fuse 3-inst extended unscaled addressing: zext/sext(i32->i64) + gep_bytes(base, ext) + load/store!
+            if (idx + 2u < b.insts.size()) {
+                const inst_t& ext = m_fn.insts[iid];
+                u32           gid = b.insts[idx + 1u];
+                u32           mid = b.insts[idx + 2u];
+                const inst_t& gep = m_fn.insts[gid];
+                const inst_t& mem = m_fn.insts[mid];
+                if ((ext.op == op_t::zext || ext.op == op_t::sext) && ext.ty == val_ty_t::i64
+                    && m_fn.insts[m_fn.inst_op(ext, 0)].ty == val_ty_t::i32
+                    && is_single_use_in_func(iid)
+                    && gep.op == op_t::gep_bytes && m_fn.inst_op(gep, 1) == iid && is_single_use_in_func(gid)) {
+                    u32 eopt = (ext.op == op_t::zext) ? 2u : 6u;
+                    if (mem.op == op_t::load && m_fn.inst_op(mem, 0) == gid
+                        && mem.ty != val_ty_t::i128 && mem.ty != val_ty_t::v128) {
+                        emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(ext, 0), eopt, false);
+                        idx += 2u;
+                        continue;
+                    }
+                    if (mem.op == op_t::store && m_fn.inst_op(mem, 1) == gid && m_fn.inst_op(mem, 0) != gid
+                        && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::i128
+                        && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::v128) {
+                        emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(ext, 0), eopt, false);
+                        idx += 2u;
+                        continue;
+                    }
+                }
+            }
+
             // Fuse 3-inst scaled indexed addressing: shl(i64, log2(sz)) + gep_bytes(base, shl) + load/store!
             if (idx + 2u < b.insts.size()) {
                 const inst_t& sh  = m_fn.insts[iid];
@@ -1942,16 +2581,18 @@ private:
                     u64 sh_amt = m_fn.insts[m_fn.inst_op(sh, 1)].imm_u64();
                     if (sh_amt >= 1u && sh_amt <= 3u) {
                         u32 scale_bytes = 1u << sh_amt;
-                        if (mem.op == op_t::load && m_fn.inst_op(mem, 0) == gid && mem.ty != val_ty_t::i128
+                        if (mem.op == op_t::load && m_fn.inst_op(mem, 0) == gid
+                            && mem.ty != val_ty_t::i128 && mem.ty != val_ty_t::v128
                             && val_ty_bytes(mem.ty) == scale_bytes) {
-                            emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(sh, 0), false, true);
+                            emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(sh, 0), 3u, true);
                             idx += 2u;
                             continue;
                         }
                         if (mem.op == op_t::store && m_fn.inst_op(mem, 1) == gid && m_fn.inst_op(mem, 0) != gid
                             && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::i128
+                            && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::v128
                             && val_ty_bytes(m_fn.insts[m_fn.inst_op(mem, 0)].ty) == scale_bytes) {
-                            emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(sh, 0), false, true);
+                            emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(sh, 0), 3u, true);
                             idx += 2u;
                             continue;
                         }
@@ -1965,9 +2606,11 @@ private:
                 u32           mid = b.insts[idx + 1u];
                 const inst_t& mem = m_fn.insts[mid];
                 if (gep.op == op_t::gep_bytes && is_single_use_in_func(iid)) {
-                    bool is_ld = (mem.op == op_t::load && m_fn.inst_op(mem, 0) == iid && mem.ty != val_ty_t::i128);
+                    bool is_ld = (mem.op == op_t::load && m_fn.inst_op(mem, 0) == iid
+                                  && mem.ty != val_ty_t::i128 && mem.ty != val_ty_t::v128);
                     bool is_st = (mem.op == op_t::store && m_fn.inst_op(mem, 1) == iid && m_fn.inst_op(mem, 0) != iid
-                                  && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::i128);
+                                  && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::i128
+                                  && m_fn.insts[m_fn.inst_op(mem, 0)].ty != val_ty_t::v128);
                     if (is_ld || is_st) {
                         const inst_t& oins = m_fn.insts[m_fn.inst_op(gep, 1)];
                         if (oins.op == op_t::const_int) {
@@ -1983,9 +2626,9 @@ private:
                             continue;
                         }
                         if (oins.ty == val_ty_t::i64 || oins.ty == val_ty_t::i32) {
-                            bool sxtw = (oins.ty == val_ty_t::i32);
-                            if (is_ld) emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(gep, 1), sxtw, false);
-                            else       emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(gep, 1), sxtw, false);
+                            u32 eopt = (oins.ty == val_ty_t::i32) ? 6u : 3u;
+                            if (is_ld) emit_load_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(gep, 1), eopt, false);
+                            else       emit_store_reg_idx(mid, m_fn.inst_op(gep, 0), m_fn.inst_op(gep, 1), eopt, false);
                             ++idx;
                             continue;
                         }
@@ -2013,13 +2656,15 @@ private:
                         u32  bit   = static_cast<u32>(std::countr_zero(mask));
                         u8   val   = load_gp_val(m_fn.inst_op(an, 0), k_x15);
                         bool is_nz = (cmp.op == op_t::icmp_ne);
-                        if (br.bb_false() == next_bb) {
-                            e_tbz_block(val, bit, is_nz, br.bb_true());
-                        } else if (br.bb_true() == next_bb) {
-                            e_tbz_block(val, bit, !is_nz, br.bb_false());
+                        u32 bt = resolve_bb(br.bb_true());
+                        u32 bf = resolve_bb(br.bb_false());
+                        if (bf == next_bb) {
+                            e_tbz_block(val, bit, is_nz, bt);
+                        } else if (bt == next_bb) {
+                            e_tbz_block(val, bit, !is_nz, bf);
                         } else {
-                            e_tbz_block(val, bit, is_nz, br.bb_true());
-                            e_b_block(br.bb_false());
+                            e_tbz_block(val, bit, is_nz, bt);
+                            e_b_block(bf);
                         }
                         break;
                     }
@@ -2265,19 +2910,53 @@ private:
         case op_t::icmp_ugt:
         case op_t::icmp_uge: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t oty    = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
-            bool     is64   = (oty == val_ty_t::i64 || oty == val_ty_t::ptr);
-            bool     is_sgn = (ins.op == op_t::icmp_slt || ins.op == op_t::icmp_sle
-                               || ins.op == op_t::icmp_sgt || ins.op == op_t::icmp_sge);
-            u8       lhs    = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
-            u8       rhs    = load_gp_val(m_fn.inst_op(ins, 1), k_x16);
-            if (oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16) {
-                normalize_int(k_x15, lhs, oty, is_sgn);
-                normalize_int(k_x16, rhs, oty, is_sgn);
-                lhs = k_x15;
-                rhs = k_x16;
+            const inst_t& lhs_ins = m_fn.insts[m_fn.inst_op(ins, 0)];
+            const inst_t& rhs_ins = m_fn.insts[m_fn.inst_op(ins, 1)];
+            val_ty_t      oty     = lhs_ins.ty;
+            bool          is64    = (oty == val_ty_t::i64 || oty == val_ty_t::ptr);
+            bool          is_sgn  = (ins.op == op_t::icmp_slt || ins.op == op_t::icmp_sle
+                                     || ins.op == op_t::icmp_sgt || ins.op == op_t::icmp_sge);
+            bool          sub_zext = (lhs_ins.op == op_t::load && oty != val_ty_t::i128 && !is_fp_or_vec_ty(oty))
+                                  || lhs_ins.op == op_t::zext
+                                  || (lhs_ins.op >= op_t::icmp_eq && lhs_ins.op <= op_t::fcmp_oge);
+            u8            lhs     = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            if ((oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16)
+                && rhs_ins.op == op_t::const_int && !is_sgn) {
+                u64 mask = (oty == val_ty_t::i1) ? 1u : (oty == val_ty_t::i8 ? 0xffu : 0xffffu);
+                u64 rv   = rhs_ins.imm_u64() & mask;
+                if (!sub_zext) {
+                    normalize_int(k_x15, lhs, oty, false);
+                    lhs = k_x15;
+                }
+                if (rv <= 4095u) {
+                    e_cmp_imm(lhs, static_cast<u32>(rv), false);
+                } else {
+                    e_load_imm64(k_x16, rv);
+                    e_cmp_reg(lhs, k_x16, false);
+                }
+            } else if ((oty == val_ty_t::i32 || oty == val_ty_t::i64 || oty == val_ty_t::ptr)
+                       && (rhs_ins.op == op_t::const_int || rhs_ins.op == op_t::const_null)) {
+                u64 rv = (rhs_ins.op == op_t::const_null) ? 0u
+                       : (is64 ? rhs_ins.imm_u64() : (rhs_ins.imm_u64() & 0xffffffffull));
+                i64 sv = is64 ? static_cast<i64>(rv) : static_cast<i64>(static_cast<i32>(rv));
+                if (rv <= 4095u) {
+                    e_cmp_imm(lhs, static_cast<u32>(rv), is64);
+                } else if (sv >= -4095 && sv <= -1) {
+                    e_cmn_imm(lhs, static_cast<u32>(-sv), is64);
+                } else {
+                    u8 rhs = load_gp_val(m_fn.inst_op(ins, 1), k_x16);
+                    e_cmp_reg(lhs, rhs, is64);
+                }
+            } else {
+                u8 rhs = load_gp_val(m_fn.inst_op(ins, 1), k_x16);
+                if (oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16) {
+                    normalize_int(k_x15, lhs, oty, is_sgn);
+                    normalize_int(k_x16, rhs, oty, is_sgn);
+                    lhs = k_x15;
+                    rhs = k_x16;
+                }
+                e_cmp_reg(lhs, rhs, is64);
             }
-            e_cmp_reg(lhs, rhs, is64);
             a64_cond_t cc = cc_eq;
             switch (ins.op) {
             case op_t::icmp_eq:  cc = cc_eq; break;
@@ -2350,15 +3029,23 @@ private:
 
         case op_t::zext: {
             if (loc.kind == alloc_kind_t::none) break;
-            val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
-            u8       src = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
-            u8       d   = dst_gp_reg(iid, k_x15);
-            switch (sty) {
-            case val_ty_t::i1:  e_and_bit0(d, src); break;
-            case val_ty_t::i8:  e_uxtb(d, src); break;
-            case val_ty_t::i16: e_uxth(d, src); break;
-            case val_ty_t::i32: e_mov_w(d, src); break; // Zero-extends W -> X.
-            default:            e_mov_x(d, src); break;
+            const inst_t& sins = m_fn.insts[m_fn.inst_op(ins, 0)];
+            val_ty_t      sty  = sins.ty;
+            u8            src  = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            u8            d    = dst_gp_reg(iid, k_x15);
+            // AArch64 ldrb/ldrh/ldr w and cset (icmp/fcmp) already zero-extend to full 64-bit register!
+            bool already_zext = (sins.op == op_t::load && sty != val_ty_t::i128 && !is_fp_or_vec_ty(sty))
+                             || (sins.op >= op_t::icmp_eq && sins.op <= op_t::fcmp_oge);
+            if (already_zext) {
+                e_mov_x(d, src);
+            } else {
+                switch (sty) {
+                case val_ty_t::i1:  e_and_bit0(d, src); break;
+                case val_ty_t::i8:  e_uxtb(d, src); break;
+                case val_ty_t::i16: e_uxth(d, src); break;
+                case val_ty_t::i32: e_mov_w(d, src); break; // Zero-extends W -> X.
+                default:            e_mov_x(d, src); break;
+                }
             }
             commit_gp_dst(iid, d);
             break;
@@ -2446,21 +3133,24 @@ private:
         case op_t::bitcast: {
             if (loc.kind == alloc_kind_t::none) break;
             val_ty_t sty = m_fn.insts[m_fn.inst_op(ins, 0)].ty;
-            if (is_float_ty(sty) && !is_float_ty(ins.ty)) {
+            if (sty == val_ty_t::v128 && ins.ty == val_ty_t::v128) {
+                load_v128(m_fn.inst_op(ins, 0), k_v16);
+                store_v128(iid, k_v16);
+            } else if (is_simd_reg_ty(sty) && !is_simd_reg_ty(ins.ty)) {
                 u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_v16);
                 u8 d   = dst_gp_reg(iid, k_x15);
-                e_fmov_fp_to_gp(d, src, sty == val_ty_t::f64);
+                e_fmov_fp_to_gp(d, src, sty == val_ty_t::f64 || sty == val_ty_t::v64);
                 commit_gp_dst(iid, d);
-            } else if (!is_float_ty(sty) && is_float_ty(ins.ty)) {
+            } else if (!is_simd_reg_ty(sty) && is_simd_reg_ty(ins.ty)) {
                 u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
                 u8 d   = dst_fp_reg(iid, k_v16);
-                e_fmov_gp_to_fp(d, src, ins.ty == val_ty_t::f64);
-                commit_fp_dst(iid, d, ins.ty == val_ty_t::f64);
-            } else if (is_float_ty(sty) && is_float_ty(ins.ty)) {
+                e_fmov_gp_to_fp(d, src, ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
+                commit_fp_dst(iid, d, ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
+            } else if (is_simd_reg_ty(sty) && is_simd_reg_ty(ins.ty)) {
                 u8 src = load_fp_val(m_fn.inst_op(ins, 0), k_v16);
                 u8 d   = dst_fp_reg(iid, k_v16);
-                e_fmov_reg(d, src, ins.ty == val_ty_t::f64);
-                commit_fp_dst(iid, d, ins.ty == val_ty_t::f64);
+                e_fmov_reg(d, src, ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
+                commit_fp_dst(iid, d, ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
             } else {
                 u8 src = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
                 u8 d   = dst_gp_reg(iid, k_x15);
@@ -2722,12 +3412,26 @@ private:
         case op_t::va_end:
             break;
 
+        case op_t::simd: {
+            if (loc.kind == alloc_kind_t::none) break;
+            emit_simd_inst(iid, ins);
+            break;
+        }
+
         case op_t::select: {
             if (loc.kind == alloc_kind_t::none) break;
             u8 cond = load_gp_val(m_fn.inst_op(ins, 0), k_x17);
             e_tst_bit0(cond);
-            if (is_float_ty(ins.ty)) {
-                bool is_d = (ins.ty == val_ty_t::f64);
+            if (ins.ty == val_ty_t::v128) {
+                load_v128(m_fn.inst_op(ins, 1), k_v16);
+                load_v128(m_fn.inst_op(ins, 2), k_v17);
+                // Build all-1s or all-0s 64-bit mask in x15, dup to v18.2d, then BSL v18.16b, v16.16b, v17.16b.
+                e_csetm(k_x15, cc_ne);
+                emit32(0x4e080c00u | (static_cast<u32>(k_x15) << 5) | k_v18); // dup v18.2d, x15
+                emit32(0x6e601c00u | (static_cast<u32>(k_v17) << 16) | (static_cast<u32>(k_v16) << 5) | k_v18);
+                store_v128(iid, k_v18);
+            } else if (is_simd_reg_ty(ins.ty)) {
+                bool is_d = (ins.ty == val_ty_t::f64 || ins.ty == val_ty_t::v64);
                 u8   tv   = load_fp_val(m_fn.inst_op(ins, 1), k_v16);
                 u8   fv   = load_fp_val(m_fn.inst_op(ins, 2), k_v17);
                 u8   d    = dst_fp_reg(iid, k_v16);
@@ -2757,30 +3461,32 @@ private:
 
         case op_t::br:
             emit_phi_copies(bi, ins.bb_true());
-            if (ins.bb_true() != next_bb)
+            if (resolve_bb(ins.bb_true()) != next_bb)
                 e_b_block(ins.bb_true());
             break;
 
         case op_t::cond_br: {
-            u8 cond = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            u8  cond = load_gp_val(m_fn.inst_op(ins, 0), k_x15);
+            u32 bt   = resolve_bb(ins.bb_true());
+            u32 bf   = resolve_bb(ins.bb_false());
             if (m_fn.insts.size() <= 2000u) {
-                if (ins.bb_false() == next_bb) {
-                    e_tbz_block(cond, 0u, true, ins.bb_true());
-                } else if (ins.bb_true() == next_bb) {
-                    e_tbz_block(cond, 0u, false, ins.bb_false());
+                if (bf == next_bb) {
+                    e_tbz_block(cond, 0u, true, bt);
+                } else if (bt == next_bb) {
+                    e_tbz_block(cond, 0u, false, bf);
                 } else {
-                    e_tbz_block(cond, 0u, true, ins.bb_true());
-                    e_b_block(ins.bb_false());
+                    e_tbz_block(cond, 0u, true, bt);
+                    e_b_block(bf);
                 }
             } else {
                 e_tst_bit0(cond);
-                if (ins.bb_false() == next_bb) {
-                    e_bcond_block(cc_ne, ins.bb_true());
-                } else if (ins.bb_true() == next_bb) {
-                    e_bcond_block(cc_eq, ins.bb_false());
+                if (bf == next_bb) {
+                    e_bcond_block(cc_ne, bt);
+                } else if (bt == next_bb) {
+                    e_bcond_block(cc_eq, bf);
                 } else {
-                    e_bcond_block(cc_ne, ins.bb_true());
-                    e_b_block(ins.bb_false());
+                    e_bcond_block(cc_ne, bt);
+                    e_b_block(bf);
                 }
             }
             break;
@@ -2850,7 +3556,7 @@ private:
                 }
                 e_bcond_block(cc_eq, sc.block_id);
             }
-            if (ins.bb_true() != next_bb)
+            if (resolve_bb(ins.bb_true()) != next_bb)
                 e_b_block(ins.bb_true());
             break;
         }
@@ -2873,33 +3579,60 @@ private:
     }
 
     void emit_fused_icmp_br(const inst_t& cmp, const inst_t& br, u32 next_bb) {
-        val_ty_t      oty     = m_fn.insts[m_fn.inst_op(cmp, 0)].ty;
+        const inst_t& lhs_ins = m_fn.insts[m_fn.inst_op(cmp, 0)];
+        val_ty_t      oty     = lhs_ins.ty;
         bool          is64    = (oty == val_ty_t::i64 || oty == val_ty_t::ptr);
         bool          is_sgn  = (cmp.op == op_t::icmp_slt || cmp.op == op_t::icmp_sle
                                  || cmp.op == op_t::icmp_sgt || cmp.op == op_t::icmp_sge);
         u8            lhs     = load_gp_val(m_fn.inst_op(cmp, 0), k_x15);
         const inst_t& rhs_ins = m_fn.insts[m_fn.inst_op(cmp, 1)];
+        bool          sub_zext = (lhs_ins.op == op_t::load && oty != val_ty_t::i128 && !is_fp_or_vec_ty(oty))
+                              || lhs_ins.op == op_t::zext
+                              || (lhs_ins.op >= op_t::icmp_eq && lhs_ins.op <= op_t::fcmp_oge);
 
-        // Fast path: eq/ne against 0 or null -> single cbz/cbnz!
+        // Fast path: eq/ne against 0 or null -> single cbz/cbnz (including sub-word i1/i8/i16!).
         if ((cmp.op == op_t::icmp_eq || cmp.op == op_t::icmp_ne)
-            && (oty == val_ty_t::i32 || oty == val_ty_t::i64 || oty == val_ty_t::ptr)
             && (rhs_ins.op == op_t::const_null
                 || (rhs_ins.op == op_t::const_int
-                    && (is64 ? rhs_ins.imm_u64() == 0u : (rhs_ins.imm_u64() & 0xffffffffull) == 0u)))) {
+                    && ((oty == val_ty_t::i1 && (rhs_ins.imm_u64() & 1u) == 0u)
+                        || (oty == val_ty_t::i8 && (rhs_ins.imm_u64() & 0xffu) == 0u)
+                        || (oty == val_ty_t::i16 && (rhs_ins.imm_u64() & 0xffffu) == 0u)
+                        || (oty == val_ty_t::i32 && (rhs_ins.imm_u64() & 0xffffffffull) == 0u)
+                        || ((oty == val_ty_t::i64 || oty == val_ty_t::ptr) && rhs_ins.imm_u64() == 0u))))) {
+            if ((oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16) && !sub_zext) {
+                normalize_int(k_x15, lhs, oty, false);
+                lhs = k_x15;
+            }
             bool is_nz = (cmp.op == op_t::icmp_ne);
-            if (br.bb_false() == next_bb) {
-                e_cbz_block(lhs, is_nz, is64, br.bb_true());
-            } else if (br.bb_true() == next_bb) {
-                e_cbz_block(lhs, !is_nz, is64, br.bb_false());
+            u32  bt    = resolve_bb(br.bb_true());
+            u32  bf    = resolve_bb(br.bb_false());
+            if (bf == next_bb) {
+                e_cbz_block(lhs, is_nz, is64, bt);
+            } else if (bt == next_bb) {
+                e_cbz_block(lhs, !is_nz, is64, bf);
             } else {
-                e_cbz_block(lhs, is_nz, is64, br.bb_true());
-                e_b_block(br.bb_false());
+                e_cbz_block(lhs, is_nz, is64, bt);
+                e_b_block(bf);
             }
             return;
         }
 
-        if ((oty == val_ty_t::i32 || oty == val_ty_t::i64 || oty == val_ty_t::ptr)
-            && rhs_ins.op == op_t::const_int) {
+        if ((oty == val_ty_t::i1 || oty == val_ty_t::i8 || oty == val_ty_t::i16)
+            && rhs_ins.op == op_t::const_int && !is_sgn) {
+            u64 mask = (oty == val_ty_t::i1) ? 1u : (oty == val_ty_t::i8 ? 0xffu : 0xffffu);
+            u64 rv   = rhs_ins.imm_u64() & mask;
+            if (!sub_zext) {
+                normalize_int(k_x15, lhs, oty, false);
+                lhs = k_x15;
+            }
+            if (rv <= 4095u) {
+                e_cmp_imm(lhs, static_cast<u32>(rv), false);
+            } else {
+                e_load_imm64(k_x16, rv);
+                e_cmp_reg(lhs, k_x16, false);
+            }
+        } else if ((oty == val_ty_t::i32 || oty == val_ty_t::i64 || oty == val_ty_t::ptr)
+                   && rhs_ins.op == op_t::const_int) {
             u64 rv = is64 ? rhs_ins.imm_u64() : (rhs_ins.imm_u64() & 0xffffffffull);
             i64 sv = is64 ? static_cast<i64>(rv) : static_cast<i64>(static_cast<i32>(rv));
             if (rv <= 4095u) {
@@ -2934,13 +3667,15 @@ private:
         case op_t::icmp_uge: cc = cc_cs; break;
         default: break;
         }
-        if (br.bb_false() == next_bb) {
-            e_bcond_block(cc, br.bb_true());
-        } else if (br.bb_true() == next_bb) {
-            e_bcond_block(static_cast<a64_cond_t>(static_cast<u8>(cc) ^ 1u), br.bb_false());
+        u32 bt = resolve_bb(br.bb_true());
+        u32 bf = resolve_bb(br.bb_false());
+        if (bf == next_bb) {
+            e_bcond_block(cc, bt);
+        } else if (bt == next_bb) {
+            e_bcond_block(static_cast<a64_cond_t>(static_cast<u8>(cc) ^ 1u), bf);
         } else {
-            e_bcond_block(cc, br.bb_true());
-            e_b_block(br.bb_false());
+            e_bcond_block(cc, bt);
+            e_b_block(bf);
         }
     }
 
@@ -3289,7 +4024,10 @@ private:
                 load_i128(vid, k_x15, k_x16);
                 e_str_gp(k_x15, k_sp, static_cast<i64>(pl.stack_off), 8u, k_x17);
                 e_str_gp(k_x16, k_sp, static_cast<i64>(pl.stack_off + 8u), 8u, k_x17);
-            } else if (is_float_ty(pl.elem_ty)) {
+            } else if (pl.elem_ty == val_ty_t::v128) {
+                load_v128(vid, k_v16);
+                e_str_fp(k_v16, k_sp, static_cast<i64>(pl.stack_off), 16u, k_x17);
+            } else if (is_simd_reg_ty(pl.elem_ty)) {
                 u8 r = load_fp_val(vid, k_v16);
                 e_str_fp(r, k_sp, static_cast<i64>(pl.stack_off), val_ty_bytes(pl.elem_ty), k_x17);
             } else {
@@ -3362,11 +4100,15 @@ private:
                 else
                     deferred_gp_loads.push_back(i);
             } else if (pl.kind == a64_param_loc_t::kind_t::fp_reg) {
-                bool is_d = (pl.elem_ty == val_ty_t::f64);
-                if (vl.kind == alloc_kind_t::phys_reg)
-                    fp_reg_assigns.push_back(reg_assign_t{pl.reg0, vl.reg, is_d});
-                else
+                if (pl.elem_ty == val_ty_t::v128) {
                     deferred_fp_loads.push_back(i);
+                } else {
+                    bool is_d = (pl.elem_ty == val_ty_t::f64 || pl.elem_ty == val_ty_t::v64);
+                    if (vl.kind == alloc_kind_t::phys_reg)
+                        fp_reg_assigns.push_back(reg_assign_t{pl.reg0, vl.reg, is_d});
+                    else
+                        deferred_fp_loads.push_back(i);
+                }
             } else if (pl.kind == a64_param_loc_t::kind_t::gp_pair) {
                 deferred_gp_loads.push_back(i);
             }
@@ -3401,9 +4143,13 @@ private:
         for (std::size_t i : deferred_fp_loads) {
             const a64_param_loc_t& pl  = cl.params[i];
             u32                    vid = arg_val_ids[i];
-            bool                   is_d = (pl.elem_ty == val_ty_t::f64);
-            u8                     r    = load_fp_val(vid, pl.reg0);
-            if (r != pl.reg0) e_fmov_reg(pl.reg0, r, is_d);
+            if (pl.elem_ty == val_ty_t::v128) {
+                load_v128(vid, pl.reg0);
+            } else {
+                bool is_d = (pl.elem_ty == val_ty_t::f64 || pl.elem_ty == val_ty_t::v64);
+                u8   r    = load_fp_val(vid, pl.reg0);
+                if (r != pl.reg0) e_fmov_reg(pl.reg0, r, is_d);
+            }
         }
 
         // Load staged coerce structs into their target GP/FP registers (careful not to read past abi.size!).
@@ -3474,15 +4220,17 @@ private:
         if (csig.ret.kind == abi_kind_t::direct) {
             if (csig.ret.direct_ty == val_ty_t::i128) {
                 store_i128(iid, 0u, 1u);
-            } else if (is_float_ty(csig.ret.direct_ty)) {
-                commit_fp_dst(iid, 0u, csig.ret.direct_ty == val_ty_t::f64);
+            } else if (csig.ret.direct_ty == val_ty_t::v128) {
+                store_v128(iid, 0u);
+            } else if (is_simd_reg_ty(csig.ret.direct_ty)) {
+                commit_fp_dst(iid, 0u, csig.ret.direct_ty == val_ty_t::f64 || csig.ret.direct_ty == val_ty_t::v64);
             } else {
                 commit_gp_dst(iid, 0u);
             }
         } else if (csig.ret.kind == abi_kind_t::coerce && ret_dst_id != invalid_id) {
             e_ldr_gp(k_x15, k_fp, m_abi_tmp_fp_off + 184, 8u);
             u8 dst = k_x15;
-            if (!csig.ret.coerce_tys.empty() && is_float_ty(csig.ret.coerce_tys[0])) {
+            if (!csig.ret.coerce_tys.empty() && is_fp_or_vec_ty(csig.ret.coerce_tys[0])) {
                 u32 esz = val_ty_bytes(csig.ret.coerce_tys[0]);
                 for (std::size_t k = 0u; k < csig.ret.coerce_tys.size(); ++k)
                     e_str_fp(static_cast<u8>(k), dst, static_cast<i64>(k * esz), esz, k_x17);
@@ -3515,7 +4263,7 @@ private:
 
         if (is_inv) {
             emit_phi_copies(bi, ins.bb_true());
-            if (ins.bb_true() != next_bb)
+            if (resolve_bb(ins.bb_true()) != next_bb)
                 e_b_block(ins.bb_true());
         }
     }
@@ -3596,9 +4344,11 @@ private:
         if (ret.kind == abi_kind_t::direct && ins.op_count() != 0u) {
             if (ret.direct_ty == val_ty_t::i128) {
                 load_i128(m_fn.inst_op(ins, 0), 0u, 1u);
-            } else if (is_float_ty(ret.direct_ty)) {
+            } else if (ret.direct_ty == val_ty_t::v128) {
+                load_v128(m_fn.inst_op(ins, 0), 0u);
+            } else if (is_simd_reg_ty(ret.direct_ty)) {
                 u8 r = load_fp_val(m_fn.inst_op(ins, 0), 0u);
-                if (r != 0u) e_fmov_reg(0u, r, ret.direct_ty == val_ty_t::f64);
+                if (r != 0u) e_fmov_reg(0u, r, ret.direct_ty == val_ty_t::f64 || ret.direct_ty == val_ty_t::v64);
             } else {
                 u8 r = load_gp_val(m_fn.inst_op(ins, 0), 0u);
                 if (r != 0u) e_mov_x(0u, r);
@@ -3611,7 +4361,7 @@ private:
                 e_mov_x(k_x15, src);
                 src = k_x15;
             }
-            if (!ret.coerce_tys.empty() && is_float_ty(ret.coerce_tys[0])) {
+            if (!ret.coerce_tys.empty() && is_fp_or_vec_ty(ret.coerce_tys[0])) {
                 u32 esz = val_ty_bytes(ret.coerce_tys[0]);
                 for (std::size_t k = 0u; k < ret.coerce_tys.size(); ++k)
                     e_ldr_fp(static_cast<u8>(k), src, static_cast<i64>(k * esz), esz, k_x17);
@@ -3729,6 +4479,7 @@ private:
 
     std::vector<u32>            m_use_count;
     std::vector<u8>             m_folded_alloca_gep;
+    std::vector<u32>            m_block_alias;
     std::vector<u32>            m_block_offsets;
     std::vector<branch_fixup_t> m_fixups;
     std::vector<jump_table_t>   m_jump_tables;

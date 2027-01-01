@@ -1,4 +1,5 @@
 #include "xf/lex/pp.hh"
+#include "xf/lex/builtin_arm_neon.hh"
 
 #include <algorithm>
 #include <cassert>
@@ -755,6 +756,9 @@ void preprocessor_t::seed_predefined_macros() {
     define_object("__ARM_ARCH_ISA_A64", "1");
     define_object("__ARM_PCS_AAPCS64", "1");
     define_object("__ARM_ALIGN_MAX_STACK_PWR", "4");
+    define_object("__ARM_NEON", "1");
+    define_object("__ARM_NEON_FP", "0xE");
+    define_object("__ARM_FP", "0xE");
 #elif defined(__x86_64__)
     define_object("__x86_64__", "1");
 #endif
@@ -2100,6 +2104,38 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
     if (m_include_depth >= 200u) {
         m_diag.fatal(span_t{err_off, err_off + 1u}, "#include nested too deeply");
         return;
+    }
+
+    // Built-in clean-room AArch64 <arm_neon.h> (self-contained, independent of host Clang resource headers).
+    if (angled && !is_next && hname == "arm_neon.h") {
+        sym_id_t neon_sym = m_interner.find("__ARM_NEON");
+        if (neon_sym != sym_invalid && is_defined(neon_sym)) {
+            static constexpr std::string_view k_vpath = "<builtin>/arm_neon.h";
+            if (m_pragma_once.contains(std::string(k_vpath))) {
+                ++m_guard_skips;
+                return;
+            }
+            m_pragma_once.insert(std::string(k_vpath));
+            file_id_t     vfid = m_sm.add_buffer(std::string(k_vpath), std::string(k_builtin_arm_neon_h));
+            lex_options_t lopts;
+            lopts.link_brackets = false;
+            lopts.emit_eof      = false;
+            lopts.cpp_mode      = m_cfg.cpp_mode;
+            lex_result_t  lex   = lex_buffer(m_sm.content(vfid), m_sm.base_offset(vfid), m_interner, &m_diag, lopts);
+            active_file_t child;
+            child.file_id        = vfid;
+            child.canonical_path = std::string(k_vpath);
+            bool prev_sys        = m_in_system_header;
+            m_in_system_header   = true;
+            ++m_include_depth;
+            process_token_stream(lex.tokens, child, out);
+            --m_include_depth;
+            clear_child_emitted_depth();
+            m_in_system_header = prev_sys;
+            if (!prev_sys)
+                record_prefix_step(hash_str(k_vpath) ^ 0x9e3779b97f4a7c15ULL, out.size());
+            return;
+        }
     }
 
     resolved_header_t rh = resolve_header(hname, angled, is_next, ctx);

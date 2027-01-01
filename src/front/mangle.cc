@@ -616,6 +616,9 @@ public:
             return inc_a == inc_b && (inc_a || a->arr.count == b->arr.count)
                 && same_mangle_type(a->arr.elem, b->arr.elem);
         }
+        case type_kind_t::vector_ty:
+            return a->vec.count == b->vec.count && a->vec.is_neon == b->vec.is_neon
+                && same_mangle_type(a->vec.elem, b->vec.elem);
         case type_kind_t::record_ty: {
             const record_decl_t* ra = (a->record != nullptr && a->record->frozen_orig != nullptr)
                                           ? a->record->frozen_orig
@@ -750,6 +753,36 @@ public:
                 append_u64(m_out, ty->arr.count);
             m_out.push_back('_');
             encode_type(ty->arr.elem);
+            if (m_record_subs)
+                add_type_sub(ty);
+            return;
+        }
+
+        case type_kind_t::vector_ty: {
+            if (m_record_subs && emit_type_sub(ty))
+                return;
+            if (ty->vec.is_neon && ty->vec.elem != nullptr) {
+                // AAPCS64 C++ ABI §3.1 vendor-extended SIMD vector names (e.g. `12__Uint8x16_t`).
+                const type_t* el = ty->vec.elem->unq;
+                std::string   nm = "__";
+                if (el->is_floating()) {
+                    nm += "Float";
+                } else if (el->is_signed()) {
+                    nm += "Int";
+                } else {
+                    nm += "Uint";
+                }
+                append_u64(nm, el->size * 8u);
+                nm.push_back('x');
+                append_u64(nm, ty->vec.count);
+                nm += "_t";
+                append_source_name(m_out, nm);
+            } else {
+                m_out += "Dv";
+                append_u64(m_out, ty->vec.count);
+                m_out.push_back('_');
+                encode_type(ty->vec.elem);
+            }
             if (m_record_subs)
                 add_type_sub(ty);
             return;

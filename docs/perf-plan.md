@@ -418,4 +418,37 @@ byte-identical linked `xf` binary).
 | `-c -O2` (`-j0` warm `--odr-cache-dir`) | — | — | **`783.1 ms`** / **`7.57 s`** (`1,086 MB`) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`10.45x` wall / `10.61x` CPU** | **`19.61x` wall / `20.55x` CPU** |
 | `-c -O2` (`-j1 .xfi`, snap) | `8.417 s` / `11.19 s` | `5.981 s` / `7.10 s` | **`4.854 s`** / **`6.98 s`** (`311 MB`) | `80.31 s` CPU | `155.55 s` CPU | **`11.51x` CPU** | **`22.29x` CPU** |
 | Self-hosted `stage2/xf -j0 -O2` | `4.156 s` / `34.99 s` | `2.193 s` / `23.84 s` | **`1.815 s`** / **`20.30 s`** (`0/33` diffs) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`4.51x` wall / `3.96x` CPU** | **`8.46x` wall / `7.66x` CPU** |
+
+### 5.6 Phase 8 Item 6 Results (Native `-O2` Loop Codegen Parity)
+
+Verified under GCC 16.2.1 (`debugoptimized`, 24/24 tests, 0 warnings), Clang
+23.1.7 (`address,undefined` + `XF_VERIFY_MEMO=1` + `mprotect(PROT_READ)` +
+`-Dwerror=true`, 24/24 tests + full 33-TU `sheaf` `-fsyntax-only` and `-c -O2`
+clean), 5-way 33-TU `-O2` determinism (`0/33` `.o` diffs across `-j1
+--no-odr-cache --no-sema-snapshot == -j0 == -j1` snapshot `== --odr-cache-dir`
+cold/warm `== --daemon`), cross-target `--target=x86_64 -O2` (`33/33` `.o` in
+`824.4 ms` wall / `8.64 s` CPU), and full 3-stage AArch64 `-O2` self-hosting
+(`0/33` `.o` diffs and byte-identical `5.18 MB` linked `xf` binary).
+
+#### Implemented Changes
+- **SSA Loop & Boolean Passes (`src/ir/opt.cc`)**:
+  - Added alias-aware load hoisting to `run_licm` (`trace_ptr_origin`, `compute_alloca_escaped`, `ptrs_may_alias` handling read-only loops, disjoint constant offsets, distinct allocas/globals, and non-escaping allocas, with speculative fault-safety guards).
+  - Added `run_lsr` (pointer induction-variable strength reduction for non-foldable struct strides `mul(iv, C)` with `C not in {1,2,4,8}` and `shl(iv, 4..12)`, capped at 3 per call-free loop with `< 8` header phis).
+  - Added `run_loop_rotate` (bottom-tested loop rotation cutting top-tested loops from 2 branches/iter to 1 branch/iter, with SSA dominance-preserving handling for early-exit uses dominated by `body` vs normal-exit merge phis).
+  - Added `run_sink_addr_ops` (sinks single-use `zext`/`sext(i32->i64)` + `shl(1..3)` + `gep_bytes` immediately before their sole `load`/`store` in the same block) and `xor(icmp, 1)` / `icmp_eq(zext(i1), 0)` inversion in `run_const_and_copy_prop`.
+- **Linear-Scan Liveness & AArch64 Codegen (`src/backend/regalloc.cc`, `src/backend/a64_codegen.cc`)**:
+  - Replaced coarse RPO interval-overlap `crosses_call` with exact per-call backward liveness inside blocks containing calls, eliminating false callee-save pressure from cold calls in disjoint branches; visited `bb_false` before `bb_true` in RPO DFS so hot loop bodies fall through after headers.
+  - Added AArch64 zero-register stores (`strb/strh/str wzr/xzr`), 32-bit `uxtw`/`sxtw` indexed addressing fusion (3-inst and 4-inst chains), redundant `zext` elision after zero-extending `load`/`icmp`/`fcmp`, sub-word `cbz`/immediate `cmp` for both fused and unfused `icmp`, and empty critical-edge trampoline bypass (`build_empty_trampolines`) so coalesced rotated loop latches branch back with a single conditional `b.cc`.
+
+#### Controlled Native `-O2` Kernel & Self-Build Comparison (AArch64, Bit-for-Bit Checksums)
+
+| Kernel / Workload | Pre-Item-6 (`3c21055`) | Post-Item-6 (`xf-native -O2`) | `xf-llvm -O2` | `clang++ -O2` | Ratio vs Clang |
+|---|---:|---:|---:|---:|---|
+| `fib(38)` | `128.1 ms` (`1.20x`) | **`129.31 ms`** | `106.48 ms` | `106.63 ms` | **`1.21x`** |
+| `sieve(2M)` (`std::vector<uint8_t>`) | `6.72 ms` (`3.84x`) | **`2.96 ms`** | `1.74 ms` | `1.69 ms` | **`1.75x`** (`-56%` vs `3c21055`) |
+| `qsort(200k)` | `13.39 ms` (`1.23x`) | **`12.44 ms`** | `10.39 ms` | `10.69 ms` | **`1.16x`** |
+| `nbody(400k)` (`-ffp-contract=off -fno-math-errno`) | `22.35 ms` (`1.13x`) | **`22.46 ms`** | `19.50 ms` | `19.11 ms` | **`1.18x`** |
+| `switch(20M)` | `44.82 ms` (`1.37x`) | **`41.08 ms`** | `33.36 ms` | `33.36 ms` | **`1.23x`** |
+| `build/xf -j0 -O2` (33 TUs, cold med/min) | `1,958 ms` / `12.39 s` | **`763.7 ms`** (`760.1` min) / **`8.06 s`** (`10.33 MB` `.o`) | — | `8,183 ms` / `80.31 s` | **`10.71x` wall / `9.96x` CPU** (`10.72x` warm CPU) |
+| `stage2/xf -j0 -O2` (33 TUs, self-hosted) | `4,156 ms` / `34.99 s` (`7.87 MB`) | **`1,800 ms`** (`1,701` min) / **`19.61 s`** (**`5.18 MB`** bin) | — | `8,183 ms` / `80.31 s` | **`4.55x` wall / `4.10x` CPU** (`-11.3%` bin vs pre-Item-6) |
 | 1-TU `main.cc -c -O2` (`.xfi`) | `846.8 ms` / `0.95 s` | `606.8 ms` / `0.75 s` | **`535.0 ms`** (`498.8` min) / **`0.67 s`** (`203 MB`) | `6,050 ms` / `5.68 s` | `7,304 ms` / `7.13 s` | **`11.31x` wall / `8.48x` CPU** | **`13.65x` wall / `10.64x` CPU** |

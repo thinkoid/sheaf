@@ -45,7 +45,10 @@ inline u8 added_qual_count(u8 dst_q, u8 src_q) noexcept {
 }
 
 type_t* initializer_list_elem(const record_decl_t* rec, sema_t* sema) noexcept {
-    if (rec == nullptr || sema == nullptr || rec->name == sym_invalid
+    if (rec == nullptr || sema == nullptr)
+        return nullptr;
+    rec = sema->types().resolve_record(const_cast<record_decl_t*>(rec));
+    if (rec == nullptr || rec->name == sym_invalid
         || rec->tmpl_info == nullptr || rec->tmpl_info->arg_count != 1u) {
         return nullptr;
     }
@@ -1542,7 +1545,8 @@ bool sema_t::is_concept_name(sym_id_t name) const noexcept {
 void sema_t::collect_adl_candidates(sym_id_t                       name,
                                     std::span<expr_t* const>       args,
                                     std::vector<decl_t*>&          out_funcs,
-                                    std::vector<template_decl_t*>& out_tmpls) const {
+                                    std::vector<template_decl_t*>& out_tmpls,
+                                    bool                           phase1_only) const {
     if (!cpp_mode() || name == sym_invalid)
         return;
 
@@ -1629,6 +1633,8 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
     auto add_fn_unique = [&](decl_t* fn, std::size_t dedup_end) {
         if (fn == nullptr || fn->kind != decl_kind_t::func_decl)
             return;
+        if (phase1_only && !visible_in_phase1(fn))
+            return;
         // Fast pass: pointer identity check (avoids O(N^2) signature comparisons when unqualified lookup
         // already inserted the exact same namespace overload chain).
         for (std::size_t i = 0u; i < dedup_end; ++i) {
@@ -1655,6 +1661,10 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
     auto add_tmpl_unique = [&](template_decl_t* t) {
         if (t == nullptr || t->kind != tmpl_kind_t::func_tmpl)
             return;
+        if (phase1_only && m_phase1_max_seq != 0u
+            && t->decl_seq > m_phase1_max_seq && t->decl_seq < m_phase1_inst_start) {
+            return;
+        }
         for (template_decl_t* e : out_tmpls) {
             if (e == t)
                 return;
@@ -2817,6 +2827,7 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
     b->sym           = name;
     b->depth         = m_depth;
     b->is_tag        = (target->kind == decl_kind_t::record_decl || target->kind == decl_kind_t::enum_decl);
+    b->is_tmpl_dep   = m_in_tmpl_bind_scope;
     b->decl          = target;
     if (b->is_tag) {
         b->prev_sym = m_tag_head[name];
@@ -5499,7 +5510,8 @@ expr_t* sema_t::check_new(type_t*                  alloc_ty,
                           expr_t*                  init_ex,
                           bool                     is_array,
                           bool                     global_scope,
-                          span_t                   sp) {
+                          span_t                   sp,
+                          bool                     is_braced) {
     if (alloc_ty == nullptr || alloc_ty->is_error())
         return make_expr(expr_kind_t::error_ex, sp, m_tu.types.error_ty());
 
@@ -5547,7 +5559,43 @@ expr_t* sema_t::check_new(type_t*                  alloc_ty,
                 }
             }
             if (!aggr_ok) {
-                nd->ctor = resolve_constructor(rec, args, sp, true);
+                // ISO C++ [over.match.list]/1: braced `new T{a, b, ...}` prefers `std::initializer_list<E>` ctors.
+                if (is_braced && rec->has_user_ctor && !args.empty()) {
+                    std::vector<decl_t*> il_ctors;
+                    for (u32 i = 0; i < rec->method_count; ++i) {
+                        decl_t* m = rec->methods[i];
+                        if (!m->is_ctor() || m->is_deleted() || m->type == nullptr || !m->type->is_func())
+                            continue;
+                        if (m->type->fn.param_count >= 1u && m->type->fn.params[0] != nullptr) {
+                            bool rest_defaulted = true;
+                            for (u32 pi = 1u; pi < m->type->fn.param_count; ++pi) {
+                                if (m->fn.default_args == nullptr || m->fn.default_args[pi] == nullptr) {
+                                    rest_defaulted = false;
+                                    break;
+                                }
+                            }
+                            type_t* p0 = m->type->fn.params[0]->non_ref();
+                            if (rest_defaulted && p0->is_record() && p0->record != nullptr
+                                && initializer_list_elem(p0->record, this) != nullptr) {
+                                il_ctors.push_back(m);
+                            }
+                        }
+                    }
+                    if (!il_ctors.empty()) {
+                        expr_t* il          = make_expr(expr_kind_t::init_list, sp, m_tu.types.void_ty());
+                        il->aux             = static_cast<u32>(args.size());
+                        il->init_list.items = m_tu.ast_arena.alloc_array<expr_t*>(args.size());
+                        std::memcpy(il->init_list.items, args.data(), args.size() * sizeof(expr_t*));
+                        expr_t*        single[1] = {il};
+                        overload_res_t ri        = resolve_overload(il_ctors, single);
+                        if (ri.best != nullptr) {
+                            type_t* il_ty  = ri.best->type->fn.params[0]->non_ref();
+                            expr_t* il_arg = implicit_convert(il, il_ty, sp);
+                            full_args.assign(1u, il_arg);
+                        }
+                    }
+                }
+                nd->ctor = resolve_constructor(rec, full_args, sp, true);
                 if (nd->ctor != nullptr) {
                     type_t* fn_ty = nd->ctor->type;
                     while (full_args.size() < fn_ty->fn.param_count && nd->ctor->fn.default_args != nullptr) {
