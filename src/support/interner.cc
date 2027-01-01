@@ -225,9 +225,16 @@ interner_image_t interner_t::export_image() const {
 
     std::size_t slot_cap  = next_pow2(static_cast<std::size_t>(total) * 2u);
     u32         slot_mask = static_cast<u32>(slot_cap - 1u);
-    img.slots.assign(slot_cap, 0u);
+    u32         rehash_from = 1u;
+    if (m_base.count > 0u && m_base.slots != nullptr
+        && slot_cap == static_cast<std::size_t>(m_base.slot_mask) + 1u) {
+        img.slots.assign(m_base.slots, m_base.slots + slot_cap);
+        rehash_from = m_base.count + 1u;
+    } else {
+        img.slots.assign(slot_cap, 0u);
+    }
 
-    for (u32 id = 1; id <= total; ++id) {
+    for (u32 id = rehash_from; id <= total; ++id) {
         u32 start = img.offsets[id - 1u];
         u32 len   = img.offsets[id] - start - 1u;
         u64 h     = hash_bytes(img.blob.data() + start, len);

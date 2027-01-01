@@ -192,6 +192,33 @@ static int run_eh_cases() {
     return acc;
 }
 
+// 6. Tail recursion (direct + associative accumulator) and empty countable loops.
+__attribute__((noinline)) static int fib_rec(int n) {
+    if (n <= 1) return n;
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+__attribute__((noinline)) static int64_t fact_tail(int n, int64_t acc) {
+    if (n <= 1) return acc;
+    return fact_tail(n - 1, acc * n);
+}
+
+__attribute__((noinline)) static int64_t fact_assoc(int n) {
+    if (n <= 1) return 1;
+    return static_cast<int64_t>(n) * fact_assoc(n - 1);
+}
+
+__attribute__((noinline)) static int gcd_tail(int a, int b) {
+    if (b == 0) return a;
+    return gcd_tail(b, a % b);
+}
+
+__attribute__((noinline)) static int empty_loops(int n, int* b, int* e) {
+    for (int i = 0; i < n; ++i) {}
+    for (int* p = b; p != e; ++p) {}
+    return n + static_cast<int>(e - b);
+}
+
 int main() {
     printf("hp: %lld\n", (long long)high_pressure_and_swap(17, 11));
     test_i128();
@@ -225,6 +252,14 @@ int main() {
     std::variant<int, std::string> var = std::string("native_backend_ok_long_payload");
     std::optional<int> opt = 42;
     printf("std: %s var=%zu opt=%d\n", oss.str().c_str(), std::get<std::string>(var).size(), *opt);
+
+    int arr4[4] = {1, 2, 3, 4};
+    printf("opt: fib=%d ft=%lld fa=%lld gcd=%d el=%d\n",
+           fib_rec(22),
+           (long long)fact_tail(18, 1),
+           (long long)fact_assoc(18),
+           gcd_tail(1071, 462),
+           empty_loops(100000, arr4, arr4 + 4));
     return 0;
 }
 """
@@ -268,6 +303,33 @@ extern int run_cross_a();
 SmallPair make_pair_b(int64_t x, int64_t y) { return SmallPair{x * 2, y * 3}; }
 Hfa3 scale_hfa_b(Hfa3 h, double s) { return Hfa3{h.x * s, h.y * s, h.z * s}; }
 void throw_from_b(int v) { throw ErrObj(v + 100); }
+
+// 6. Tail recursion (direct + associative accumulator) and empty countable loops.
+__attribute__((noinline)) static int fib_rec(int n) {
+    if (n <= 1) return n;
+    return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+__attribute__((noinline)) static int64_t fact_tail(int n, int64_t acc) {
+    if (n <= 1) return acc;
+    return fact_tail(n - 1, acc * n);
+}
+
+__attribute__((noinline)) static int64_t fact_assoc(int n) {
+    if (n <= 1) return 1;
+    return static_cast<int64_t>(n) * fact_assoc(n - 1);
+}
+
+__attribute__((noinline)) static int gcd_tail(int a, int b) {
+    if (b == 0) return a;
+    return gcd_tail(b, a % b);
+}
+
+__attribute__((noinline)) static int empty_loops(int n, int* b, int* e) {
+    for (int i = 0; i < n; ++i) {}
+    for (int* p = b; p != e; ++p) {}
+    return n + static_cast<int>(e - b);
+}
 
 int main() {
     SmallPair p = make_pair_a(5, 6);

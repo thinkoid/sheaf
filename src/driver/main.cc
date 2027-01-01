@@ -340,7 +340,7 @@ struct shared_sema_cache_t {
     std::atomic<xf::u64>                                                    hits{0u};
     std::atomic<xf::u64>                                                    misses{0u};
     std::atomic<xf::u64>                                                    bailouts{0u};
-    static constexpr std::size_t                                            max_snaps = 24u;
+    static constexpr std::size_t                                            max_snaps = 64u;
 };
 
 struct daemon_state_t {
@@ -1146,7 +1146,8 @@ int run_compile(const std::vector<std::string>& args,
         pt.start(self_rusage_who);
         std::unique_ptr<xf::tu_t>  tu_ptr;
         xf::interner_t             post_interner;
-        std::vector<xf::token_t>   suff_toks;
+        thread_local std::vector<xf::token_t>   suff_toks;
+        thread_local std::vector<xf::sym_id_t>  sym_remap;
         xf::interner_t*            active_interner = &interner;
         std::shared_ptr<const xf::sema_snapshot_t> mounted_snap;
         bool                       parsed_via_snap = false;
@@ -1240,7 +1241,7 @@ int run_compile(const std::vector<std::string>& args,
             if (mounted_snap != nullptr && mounted_snap->valid && mounted_snap->prefix_tok_count < toks.size()) {
                 post_interner.attach_base(mounted_snap->interner_img.view());
                 xf::u32 base_lim = interner.base_size();
-                std::vector<xf::sym_id_t> sym_remap(interner.size() + 1u, xf::sym_invalid);
+                sym_remap.assign(interner.size() + 1u, xf::sym_invalid);
                 std::size_t suff_len = toks.size() - mounted_snap->prefix_tok_count;
                 suff_toks.resize(suff_len);
                 for (std::size_t k = 0u; k < suff_len; ++k) {
@@ -1256,7 +1257,6 @@ int run_compile(const std::vector<std::string>& args,
                     }
                     suff_toks[k] = t;
                 }
-                xf::link_snapshot_brackets(suff_toks);
 
                 std::ostringstream snap_err;
                 xf::diag_engine_t  snap_diag(tu_sm, &snap_err);

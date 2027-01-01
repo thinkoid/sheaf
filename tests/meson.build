@@ -180,7 +180,8 @@ test(
     args: [
         files('test_phase7_sharing_and_selfhost.py'),
         '--xf', xf_exe.full_path(),
+        '--xf-img', xf_img_exe.full_path(),
         '--src-root', meson.project_source_root(),
     ],
-    depends: [xf_exe],
+    depends: [xf_exe, xf_img_exe],
 )

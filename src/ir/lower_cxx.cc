@@ -1057,6 +1057,7 @@ void lowerer_t::emit_temp_cleanups() {
 }
 
 void lowerer_t::push_obj_cleanup(u32 obj_ptr, record_decl_t* rec, bool eh_only, bool is_temp) {
+    rec = m_tu.types.resolve_record(rec);
     if (rec == nullptr || rec->is_trivially_destructible || rec->dtor == nullptr)
         return;
 
@@ -1286,8 +1287,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 add_op(ci, bptr);
                 add_op(ci, sb);
                 emit_call_or_invoke(std::move(ci));
-            } else if (vb->default_ctor != nullptr) {
-                lower_construct_at(bptr, vb->default_ctor, {}, true);
+            } else if (decl_t* vdc = m_tu.record_default_ctor(vb); vdc != nullptr) {
+                lower_construct_at(bptr, vdc, {}, true);
             }
             emit_temp_cleanups();
             push_obj_cleanup(bptr, vb, true);
@@ -1347,8 +1348,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 u64 copy_sz = (!b->is_union && b->dsize > 0u) ? b->dsize : b->size;
                 emit_memcpy(bptr, sb, emit_const_int(val_ty_t::i64, copy_sz), b->align);
             }
-        } else if (b->default_ctor != nullptr) {
-            lower_construct_at(bptr, b->default_ctor, {}, true, sub_vtt);
+        } else if (decl_t* bdc = m_tu.record_default_ctor(b); bdc != nullptr) {
+            lower_construct_at(bptr, bdc, {}, true, sub_vtt);
         }
         emit_temp_cleanups();
         push_obj_cleanup(bptr, b, true);
@@ -1459,10 +1460,14 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
             }
         } else if (f.default_init != nullptr) {
             lower_field_init(fptr, f, f.default_init);
-        } else if (!rec->is_union && f.type->is_record() && f.type->record != nullptr
-                   && f.type->record->default_ctor != nullptr && !f.type->record->is_trivial) {
-            lower_construct_at(fptr, f.type->record->default_ctor, {});
-            emit_temp_cleanups();
+        } else if (!rec->is_union && f.type->is_record() && f.type->record != nullptr) {
+            record_decl_t* frec = m_tu.types.resolve_record(f.type->record);
+            if (!frec->is_trivial) {
+                if (decl_t* fdc = m_tu.record_default_ctor(frec); fdc != nullptr) {
+                    lower_construct_at(fptr, fdc, {});
+                    emit_temp_cleanups();
+                }
+            }
         }
 
         if (f.type->is_record() && f.type->record != nullptr)
@@ -1604,17 +1609,19 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
     if (!rec->is_union) {
         for (u32 fi = rec->field_count; fi > 0u; --fi) {
             const field_t& f = rec->fields[fi - 1u];
-            if (f.type->is_record() && f.type->record != nullptr
-                && !f.type->record->is_trivially_destructible && f.type->record->dtor != nullptr) {
-                u32    fp  = f.byte_offset == 0u ? m_this_val
-                                                 : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
-                u32    df  = ensure_dtor(f.type->record->dtor, dtor_kind_t::complete);
-                inst_t ci;
-                ci.op        = op_t::call;
-                ci.ty        = val_ty_t::void_ty;
-                ci.target_id = df;
-                add_op(ci, fp);
-                emit(std::move(ci));
+            if (f.type->is_record() && f.type->record != nullptr) {
+                record_decl_t* frec = m_tu.types.resolve_record(f.type->record);
+                if (!frec->is_trivially_destructible && frec->dtor != nullptr) {
+                    u32    fp  = f.byte_offset == 0u ? m_this_val
+                                                     : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
+                    u32    df  = ensure_dtor(frec->dtor, dtor_kind_t::complete);
+                    inst_t ci;
+                    ci.op        = op_t::call;
+                    ci.ty        = val_ty_t::void_ty;
+                    ci.target_id = df;
+                    add_op(ci, fp);
+                    emit(std::move(ci));
+                }
             }
         }
     }
@@ -1822,7 +1829,7 @@ u32 lowerer_t::try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::
     if (rname == "vector" && rec->size == 24u && rec->align == 8u && rec->tmpl_info->arg_count >= 1u
         && rec->tmpl_info->args[0].kind == tmpl_arg_kind_t::type_arg
         && rec->tmpl_info->args[0].type != nullptr) {
-        const type_t* elem_ty = rec->tmpl_info->args[0].type->unq;
+        const type_t* elem_ty = m_tu.types.resolve_type_unqual(rec->tmpl_info->args[0].type->unq);
         if (elem_ty->is_bool() || elem_ty->size == 0u)
             return invalid_id;
         if (rec->tmpl_info->arg_count >= 2u) {
@@ -1879,7 +1886,7 @@ u32 lowerer_t::try_lower_std_container_fast(const expr_t* e, u32 this_ptr, std::
         && rec->tmpl_info->args[0].kind == tmpl_arg_kind_t::type_arg
         && rec->tmpl_info->args[0].type != nullptr
         && rec->tmpl_info->args[1].kind == tmpl_arg_kind_t::value_arg) {
-        const type_t* elem_ty = rec->tmpl_info->args[0].type->unq;
+        const type_t* elem_ty = m_tu.types.resolve_type_unqual(rec->tmpl_info->args[0].type->unq);
         if (elem_ty->size == 0u)
             return invalid_id;
         u64  elem_sz    = elem_ty->size;
@@ -2015,7 +2022,7 @@ u32 lowerer_t::lower_member_call(const expr_t* e, u32 ret_slot_override) {
             const expr_t* arg = e->mcall.args[i];
             if (i + sig_off < sig.params.size()) {
                 const abi_arg_t& pa  = sig.params[i + sig_off];
-                type_t*          pty = m->type->fn.params[i];
+                type_t*          pty = m_tu.types.resolve_type(m_tu.fn_type(m)->fn.params[i]);
                 if (pty->is_reference()) {
                     arg_vals.push_back(lower_ref_init_addr(arg, pty));
                 } else if (pa.kind == abi_kind_t::direct) {

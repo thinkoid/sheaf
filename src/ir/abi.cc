@@ -14,11 +14,13 @@ struct hfa_info_t {
     bool     valid   = true;
 };
 
-void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
+void collect_hfa(const type_t* ty, hfa_info_t& info, const type_system_t* ts) noexcept {
     if (!info.valid || ty == nullptr) {
         info.valid = false;
         return;
     }
+    if (ts != nullptr)
+        ty = ts->resolve_type_unqual(ty);
 
     switch (ty->kind) {
     case type_kind_t::float_ty:
@@ -40,11 +42,11 @@ void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
             return;
         }
         for (u64 i = 0; i < ty->arr.count && info.valid; ++i)
-            collect_hfa(ty->arr.elem, info);
+            collect_hfa(ty->arr.elem, info, ts);
         return;
 
     case type_kind_t::record_ty: {
-        const record_decl_t* rec = ty->record;
+        const record_decl_t* rec = ts != nullptr ? ts->resolve_record(ty->record) : ty->record;
         if (rec == nullptr || !rec->is_complete || rec->is_packed || rec->is_polymorphic || rec->has_virtual_bases) {
             info.valid = false;
             return;
@@ -58,7 +60,7 @@ void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
             for (u32 i = 0; i < rec->field_count && info.valid; ++i) {
                 hfa_info_t sub;
                 sub.elem_ty = info.elem_ty;
-                collect_hfa(rec->fields[i].type, sub);
+                collect_hfa(rec->fields[i].type, sub, ts);
                 if (!sub.valid) {
                     info.valid = false;
                     return;
@@ -73,14 +75,14 @@ void collect_hfa(const type_t* ty, hfa_info_t& info) noexcept {
         }
         for (u32 i = 0; i < rec->base_count && info.valid; ++i) {
             if (rec->bases[i].base != nullptr && !rec->bases[i].base->is_empty)
-                collect_hfa(rec->bases[i].base->self_type, info);
+                collect_hfa(rec->bases[i].base->self_type, info, ts);
         }
         for (u32 i = 0; i < rec->field_count && info.valid; ++i) {
             if (rec->fields[i].is_bitfield) {
                 info.valid = false;
                 return;
             }
-            collect_hfa(rec->fields[i].type, info);
+            collect_hfa(rec->fields[i].type, info, ts);
         }
         return;
     }
@@ -106,9 +108,11 @@ sysv_cls_t merge_sysv(sysv_cls_t a, sysv_cls_t b) noexcept {
     return sysv_int;
 }
 
-void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2]) noexcept {
+void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2], const type_system_t* ts) noexcept {
     if (ty == nullptr)
         return;
+    if (ts != nullptr)
+        ty = ts->resolve_type_unqual(ty);
 
     switch (ty->kind) {
     case type_kind_t::float_ty:
@@ -119,18 +123,20 @@ void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2]) noexcep
         return;
     }
 
-    case type_kind_t::array_ty:
+    case type_kind_t::array_ty: {
+        const type_t* elem = ts != nullptr ? ts->resolve_type_unqual(ty->arr.elem) : ty->arr.elem;
         for (u64 i = 0; i < ty->arr.count; ++i)
-            classify_sysv_eb(ty->arr.elem, base_off + i * ty->arr.elem->size, cls);
+            classify_sysv_eb(elem, base_off + i * elem->size, cls, ts);
         return;
+    }
 
     case type_kind_t::record_ty: {
-        const record_decl_t* rec = ty->record;
+        const record_decl_t* rec = ts != nullptr ? ts->resolve_record(ty->record) : ty->record;
         if (rec == nullptr)
             return;
         for (u32 i = 0; i < rec->base_count; ++i) {
             if (!rec->bases[i].is_virtual && rec->bases[i].base != nullptr && !rec->bases[i].base->is_empty)
-                classify_sysv_eb(rec->bases[i].base->self_type, base_off + rec->bases[i].offset, cls);
+                classify_sysv_eb(rec->bases[i].base->self_type, base_off + rec->bases[i].offset, cls, ts);
         }
         for (u32 i = 0; i < rec->field_count; ++i) {
             const field_t& f = rec->fields[i];
@@ -139,7 +145,7 @@ void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2]) noexcep
                 if (eb < 2u)
                     cls[eb] = merge_sysv(cls[eb], sysv_int);
             } else {
-                classify_sysv_eb(f.type, base_off + f.byte_offset, cls);
+                classify_sysv_eb(f.type, base_off + f.byte_offset, cls, ts);
             }
         }
         return;
@@ -154,7 +160,7 @@ void classify_sysv_eb(const type_t* ty, u64 base_off, sysv_cls_t cls[2]) noexcep
     }
 }
 
-abi_arg_t classify_record_aarch64(const type_t* ty, bool is_return) {
+abi_arg_t classify_record_aarch64(const type_t* ty, bool is_return, const type_system_t* ts) {
     abi_arg_t a;
     a.size  = static_cast<u32>(ty->size);
     a.align = std::max<u32>(1u, ty->align);
@@ -166,7 +172,7 @@ abi_arg_t classify_record_aarch64(const type_t* ty, bool is_return) {
 
     // Check AAPCS64 HFA first (up to 4 floats or 4 doubles = up to 32 bytes).
     hfa_info_t hfa;
-    collect_hfa(ty, hfa);
+    collect_hfa(ty, hfa, ts);
     if (hfa.valid && hfa.count >= 1u && hfa.count <= 4u
         && static_cast<u64>(hfa.count) * val_ty_bytes(hfa.elem_ty) == ty->size) {
         a.kind = abi_kind_t::coerce;
@@ -188,7 +194,7 @@ abi_arg_t classify_record_aarch64(const type_t* ty, bool is_return) {
     return a;
 }
 
-abi_arg_t classify_record_x86_64(const type_t* ty, bool is_return) {
+abi_arg_t classify_record_x86_64(const type_t* ty, bool is_return, const type_system_t* ts) {
     abi_arg_t a;
     a.size  = static_cast<u32>(ty->size);
     a.align = std::max<u32>(1u, ty->align);
@@ -204,7 +210,7 @@ abi_arg_t classify_record_x86_64(const type_t* ty, bool is_return) {
     }
 
     sysv_cls_t cls[2] = {sysv_none, sysv_none};
-    classify_sysv_eb(ty, 0u, cls);
+    classify_sysv_eb(ty, 0u, cls, ts);
 
     a.kind = abi_kind_t::coerce;
 
@@ -270,15 +276,18 @@ val_ty_t lower_scalar_type(const type_t* ty) noexcept {
     }
 }
 
-abi_arg_t classify_abi_type(const type_t* ty,
-                            target_spec_t target,
-                            bool          is_return,
-                            bool          char_is_signed) {
+abi_arg_t classify_abi_type(const type_t*        ty,
+                            target_spec_t        target,
+                            bool                 is_return,
+                            bool                 char_is_signed,
+                            const type_system_t* ts) {
     abi_arg_t a;
     if (ty == nullptr || ty->is_void() || ty->is_error()) {
         a.kind = abi_kind_t::ignore;
         return a;
     }
+    if (ts != nullptr)
+        ty = ts->resolve_type_unqual(ty);
 
     if (ty->is_record()) {
         // Itanium C++ ABI §3.1.1 & §3.1.4: non-trivial records are always passed/returned indirectly.
@@ -289,9 +298,9 @@ abi_arg_t classify_abi_type(const type_t* ty,
             return a;
         }
         if (target.arch == arch_t::aarch64)
-            return classify_record_aarch64(ty, is_return);
+            return classify_record_aarch64(ty, is_return, ts);
 
-        return classify_record_x86_64(ty, is_return);
+        return classify_record_x86_64(ty, is_return, ts);
     }
 
     if (ty->is_member_func_ptr()) {
@@ -329,19 +338,20 @@ abi_arg_t classify_abi_type(const type_t* ty,
     return a;
 }
 
-abi_sig_t classify_func_sig(const type_t* fn_ty,
-                            target_spec_t target,
-                            bool          char_is_signed) {
+abi_sig_t classify_func_sig(const type_t*        fn_ty,
+                            target_spec_t        target,
+                            bool                 char_is_signed,
+                            const type_system_t* ts) {
     abi_sig_t sig;
     if (fn_ty == nullptr || !fn_ty->is_func())
         return sig;
 
-    sig.ret         = classify_abi_type(fn_ty->fn.ret, target, true, char_is_signed);
+    sig.ret         = classify_abi_type(fn_ty->fn.ret, target, true, char_is_signed, ts);
     sig.is_variadic = (fn_ty->flags & tyf_variadic) != 0;
 
     sig.params.reserve(fn_ty->fn.param_count);
     for (u32 i = 0; i < fn_ty->fn.param_count; ++i)
-        sig.params.push_back(classify_abi_type(fn_ty->fn.params[i], target, false, char_is_signed));
+        sig.params.push_back(classify_abi_type(fn_ty->fn.params[i], target, false, char_is_signed, ts));
 
     sig.fixed_params = static_cast<u32>(sig.params.size());
 

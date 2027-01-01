@@ -583,6 +583,61 @@ public:
         return "T:" + tmp.take();
     }
 
+    static bool same_mangle_type(const type_t* a, const type_t* b) noexcept {
+        if (a == b)
+            return true;
+        if (a == nullptr || b == nullptr || a->kind != b->kind || a->quals != b->quals)
+            return false;
+        switch (a->kind) {
+        case type_kind_t::pointer_ty:
+        case type_kind_t::lvalue_ref_ty:
+        case type_kind_t::rvalue_ref_ty:
+            return same_mangle_type(a->pointee, b->pointee);
+        case type_kind_t::array_ty:
+            return ((a->flags & tyf_incomplete_array) == (b->flags & tyf_incomplete_array))
+                && a->arr.count == b->arr.count && same_mangle_type(a->arr.elem, b->arr.elem);
+        case type_kind_t::record_ty: {
+            const record_decl_t* ra = (a->record != nullptr && a->record->frozen_orig != nullptr)
+                                          ? a->record->frozen_orig
+                                          : a->record;
+            const record_decl_t* rb = (b->record != nullptr && b->record->frozen_orig != nullptr)
+                                          ? b->record->frozen_orig
+                                          : b->record;
+            return ra == rb;
+        }
+        case type_kind_t::enum_ty: {
+            const enum_decl_t* ea = (a->enm != nullptr && a->enm->frozen_orig != nullptr)
+                                        ? a->enm->frozen_orig
+                                        : a->enm;
+            const enum_decl_t* eb = (b->enm != nullptr && b->enm->frozen_orig != nullptr)
+                                        ? b->enm->frozen_orig
+                                        : b->enm;
+            return ea == eb;
+        }
+        case type_kind_t::member_ptr_ty: {
+            const record_decl_t* ca = (a->mptr.cls != nullptr && a->mptr.cls->frozen_orig != nullptr)
+                                          ? a->mptr.cls->frozen_orig
+                                          : a->mptr.cls;
+            const record_decl_t* cb = (b->mptr.cls != nullptr && b->mptr.cls->frozen_orig != nullptr)
+                                          ? b->mptr.cls->frozen_orig
+                                          : b->mptr.cls;
+            return ca == cb && same_mangle_type(a->mptr.member, b->mptr.member);
+        }
+        case type_kind_t::func_ty:
+            if (a->fn.param_count != b->fn.param_count
+                || a->flags != b->flags || !same_mangle_type(a->fn.ret, b->fn.ret)) {
+                return false;
+            }
+            for (u32 i = 0u; i < a->fn.param_count; ++i) {
+                if (!same_mangle_type(a->fn.params[i], b->fn.params[i]))
+                    return false;
+            }
+            return true;
+        default:
+            return true;
+        }
+    }
+
     void encode_type(const type_t* ty) {
         if (ty == nullptr) {
             m_out.push_back('v');
@@ -593,7 +648,7 @@ public:
             for (u32 k = 0u; k < m_fn_tparams->arg_count && k < 32u; ++k) {
                 if ((m_fn_tparam_mask & (1u << k)) != 0u
                     && m_fn_tparams->args[k].kind == tmpl_arg_kind_t::type_arg
-                    && m_fn_tparams->args[k].type == ty) {
+                    && same_mangle_type(m_fn_tparams->args[k].type, ty)) {
                     std::string tk = "TP:" + std::to_string(k);
                     if (emit_sub(tk))
                         return;

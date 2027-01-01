@@ -337,6 +337,7 @@ public:
     bool in_std_fast_verify() const noexcept { return m_in_std_fast_verify; }
     void set_in_std_fast_verify(bool on) noexcept { m_in_std_fast_verify = on; }
     void set_odr_probe(odr_probe_t probe) noexcept { m_odr_probe = probe; }
+    bool has_odr_probe() const noexcept { return m_odr_probe.contains != nullptr; }
 
     void mark_template_name(sym_id_t s) {
         if (s == sym_invalid)
@@ -839,9 +840,9 @@ public:
         out.swap(m_pending_func_tmpls);
         return out;
     }
-    bool try_odr_skip_func(decl_t* d);
-    void materialize_odr_cached(decl_t* d);
-    void ensure_record_complete(record_decl_t* rec, span_t sp = {}) const;
+    bool           try_odr_skip_func(decl_t* d);
+    void           materialize_odr_cached(decl_t* d);
+    record_decl_t* ensure_record_complete(record_decl_t* rec, span_t sp = {}) const;
 
     // Synthesize defaulted C++20 `operator==` and `operator<=>`.
     void synthesize_defaulted_comparisons(record_decl_t* rec);

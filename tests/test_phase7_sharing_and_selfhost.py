@@ -21,11 +21,15 @@ def run(cmd, env=None, cwd=None, check=True):
     return res
 
 
-def parse_odr_stats(text):
+def parse_stats(text, prefix):
     stats = {}
-    for k, v in re.findall(r"(odr_[a-z_]+)=(\d+)", text):
+    for k, v in re.findall(rf"({prefix}[a-z_]+)=(\d+)", text):
         stats[k] = int(v)
     return stats
+
+
+def parse_odr_stats(text):
+    return parse_stats(text, "odr_")
 
 
 def test_persistent_odr_and_daemon(xf: str, tmp: Path):
@@ -222,9 +226,137 @@ def test_selfhost_determinism(xf: str, src_root: Path, tmp: Path):
         assert (d1 / name).read_bytes() == (d2 / name).read_bytes(), f"non-deterministic object for {name}"
 
 
+def test_sema_snapshot_cow(xf: str, xf_img: str, tmp: Path):
+    """Verify frozen CoW sema_snapshot_t in batch and warm daemon modes with 0 bailouts and 0 diffs."""
+    # Build a libc++ .xfi image so sema snapshots activate.
+    if not os.path.isdir("/usr/include/c++/v1"):
+        return
+    xfi = tmp / "mini_std.xfi"
+    run([xf_img, "--stdlib-dir", "/usr/include/c++/v1", "-o", str(xfi)])
+
+    # Shared header exercising:
+    #  - forward-declared class completed in consumer TU (frozen incomplete record CoW)
+    #  - class template instantiated incomplete in snapshot, completed in consumer TU
+    #  - default-arg `{}` init_list on a frozen function (must clone, not mutate frozen AST)
+    #  - frozen overload chain (`using ::ceil;` / namespace overload extension)
+    hdr = tmp / "shared_hdr.hh"
+    hdr.write_text(
+        "#pragma once\n"
+        "#include <cmath>\n"
+        "#include <string>\n"
+        "#include <vector>\n"
+        "namespace demo {\n"
+        "struct Fwd;\n"
+        "enum class Color : int;\n"
+        "struct Span { int lo = 0; int hi = 0; };\n"
+        "inline int use_span(Span s = {}) { return s.lo + s.hi; }\n"
+        "template <typename T> struct Box { T* ptr = nullptr; int tag = 0; };\n"
+        "struct Holder {\n"
+        "    std::vector<Fwd*> items;\n"
+        "    Box<Fwd>* box = nullptr;\n"
+        "    std::string label;\n"
+        "};\n"
+        "int helper_fn(int x);\n"
+        "}\n"
+    )
+
+    tu_a = tmp / "snap_a.cc"
+    tu_b = tmp / "snap_b.cc"
+    tu_c = tmp / "snap_c.cc"
+    tu_a.write_text(
+        "#include \"shared_hdr.hh\"\n"
+        "namespace demo {\n"
+        "using ::ceil;\n"
+        "enum class Color : int { red = 3, blue = 7 };\n"
+        "struct Fwd { int a; int b; int sum() const { return a + b; } };\n"
+        "int helper_fn(int x) {\n"
+        "    Holder h;\n"
+        "    Fwd f{x, static_cast<int>(Color::blue)};\n"
+        "    h.items.push_back(&f);\n"
+        "    Box<Fwd> b{&f, use_span()};\n"
+        "    h.box = &b;\n"
+        "    return h.items[0]->sum() + h.box->tag + static_cast<int>(ceil(1.2));\n"
+        "}\n"
+        "}\n"
+    )
+    tu_b.write_text(
+        "#include \"shared_hdr.hh\"\n"
+        "namespace demo {\n"
+        "using ::ceil;\n"
+        "enum class Color : int { red = 3, blue = 7 };\n"
+        "struct Fwd { int a; int b; int sum() const { return a + b; } };\n"
+        "int run_b(int x) {\n"
+        "    Fwd f{x + 1, static_cast<int>(Color::red)};\n"
+        "    std::vector<Fwd> vf;\n"
+        "    vf.push_back(f);\n"
+        "    return helper_fn(x) + vf[0].sum() + use_span() + static_cast<int>(ceil(2.3));\n"
+        "}\n"
+        "}\n"
+    )
+    tu_c.write_text(
+        "#include \"shared_hdr.hh\"\n"
+        "namespace demo {\n"
+        "int run_c(int x) { return helper_fn(x) + use_span(); }\n"
+        "}\n"
+    )
+
+    d_off = tmp / "snap_off"
+    d_j1 = tmp / "snap_j1"
+    d_j0 = tmp / "snap_j0"
+    d_dm = tmp / "snap_dm"
+    for d in (d_off, d_j1, d_j0, d_dm):
+        d.mkdir()
+
+    tus = [str(tu_a), str(tu_b), str(tu_c)]
+    common = ["-std=c++23", "-stdlib=libc++", "-O0", f"-I{tmp}", "--image", str(xfi)]
+    run([xf, "-c", "--no-sema-snapshot", "-j1", f"--out-dir={d_off}"] + common + tus)
+    r_j1 = run([xf, "-c", "-j1", "--pp-stats", f"--out-dir={d_j1}"] + common + tus)
+    st_j1 = parse_stats(r_j1.stdout.strip().splitlines()[-1], "sema_snap_")
+    assert st_j1.get("sema_snap_hits", 0) >= 1, f"expected batch snapshot hit, got {st_j1}"
+    assert st_j1.get("sema_snap_bailouts", 0) == 0, f"unexpected batch snapshot bailout: {st_j1}"
+
+    run([xf, "-c", "-j0", f"--out-dir={d_j0}"] + common + tus)
+
+    for name in ("snap_a.o", "snap_b.o", "snap_c.o"):
+        ref = (d_off / name).read_bytes()
+        assert (d_j1 / name).read_bytes() == ref, f"batch -j1 snapshot .o mismatch for {name}"
+        assert (d_j0 / name).read_bytes() == ref, f"batch -j0 snapshot .o mismatch for {name}"
+
+    # Warm daemon mode (all_includes snapshots): cold + warm passes must have 0 bailouts and 0 diffs.
+    sock = tmp / "snap_daemon.sock"
+    daemon = subprocess.Popen([xf, "--daemon", str(sock)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            if sock.exists():
+                break
+            time.sleep(0.02)
+        assert sock.exists(), "snapshot daemon socket was not created"
+
+        last_st = {}
+        for _pass in range(2):
+            for tu in (tu_a, tu_b, tu_c):
+                out_o = d_dm / (tu.stem + ".o")
+                rd = run([xf, f"--use-daemon={sock}", "-c", "--pp-stats", str(tu), "-o", str(out_o)] + common)
+                last_st = parse_stats(rd.stdout.strip().splitlines()[-1], "sema_snap_")
+        assert last_st.get("sema_snap_hits", 0) >= 2, f"expected warm daemon snapshot hits, got {last_st}"
+        assert last_st.get("sema_snap_bailouts", 0) == 0, f"unexpected daemon snapshot bailout: {last_st}"
+
+        for name in ("snap_a.o", "snap_b.o", "snap_c.o"):
+            assert (d_dm / name).read_bytes() == (d_off / name).read_bytes(), f"daemon snapshot .o mismatch for {name}"
+
+        run([xf, "--daemon-stop", str(sock)])
+        daemon.wait(timeout=5)
+        assert daemon.returncode == 0
+    finally:
+        if daemon.poll() is None:
+            daemon.kill()
+            daemon.wait()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--xf", required=True)
+    ap.add_argument("--xf-img", required=True)
     ap.add_argument("--src-root", required=True)
     args = ap.parse_args()
 
@@ -233,8 +365,9 @@ def main():
         test_persistent_odr_and_daemon(args.xf, tmp)
         test_stdlib_fast_paths(args.xf, tmp)
         test_selfhost_determinism(args.xf, Path(args.src_root), tmp)
+        test_sema_snapshot_cow(args.xf, args.xf_img, tmp)
 
-    print("phase7 sharing, fast-paths, and self-host determinism: OK")
+    print("phase7 sharing, fast-paths, sema snapshots, and self-host determinism: OK")
     return 0
 
 

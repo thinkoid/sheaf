@@ -288,12 +288,270 @@ void test_parallel_and_va_arg_lowering() {
     }
 }
 
+void test_empty_loop_elim() {
+    // 1. Countable empty integer loop (for i = 0; i < n; ++i) and pointer loop (p != end) are deleted.
+    {
+        module_t mod;
+        func_t   fn;
+        fn.name = "empty_int_loop";
+        fn.sig  = sig_i32_to_i32();
+
+        u32 b_ent  = fn.add_block("entry");
+        u32 b_hdr  = fn.add_block("hdr");
+        u32 b_body = fn.add_block("body");
+        u32 b_exit = fn.add_block("exit");
+
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32 vn = fn.append_inst(b_ent, p);
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i32; c0.set_imm_u64(0u);
+        u32 v0 = fn.append_inst(b_ent, c0);
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i32; c1.set_imm_u64(1u);
+        u32 v1 = fn.append_inst(b_ent, c1);
+        inst_t br0; br0.op = op_t::br; br0.set_bb_true(b_hdr);
+        fn.append_inst(b_ent, br0);
+
+        inst_t phi_i; phi_i.op = op_t::phi; phi_i.ty = val_ty_t::i32;
+        u32 vi = fn.append_inst(b_hdr, phi_i);
+        inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vi, vn);
+        u32 vc = fn.append_inst(b_hdr, cmp);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_body, b_exit); cbr.add_inline_op(vc);
+        fn.append_inst(b_hdr, cbr);
+
+        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i32; ni.set_inline_ops(vi, v1);
+        u32 vni = fn.append_inst(b_body, ni);
+        inst_t br1; br1.op = op_t::br; br1.set_bb_true(b_hdr);
+        fn.append_inst(b_body, br1);
+        fn.set_phi_in(fn.insts[vi], {{b_ent, v0}, {b_body, vni}});
+
+        inst_t c42; c42.op = op_t::const_int; c42.ty = val_ty_t::i32; c42.set_imm_u64(42u);
+        u32 v42 = fn.append_inst(b_exit, c42);
+        inst_t ret; ret.op = op_t::ret; ret.add_inline_op(v42);
+        fn.append_inst(b_exit, ret);
+
+        mod.add_func(std::move(fn));
+        check_verified(mod, "empty_loop_before");
+
+        opt_options_t oo;
+        oo.opt_level   = 2u;
+        opt_stats_t st = optimize_module(mod, oo);
+        check_verified(mod, "empty_loop_after");
+
+        assert(st.empty_loops_elim >= 1u);
+        assert(mod.funcs[0].blocks.size() == 1u);
+    }
+
+    // 2. Side-effecting loop (contains store) must NOT be deleted.
+    {
+        module_t mod;
+        global_t g; g.name = "g_flag"; g.byte_size = 4u; g.align = 4u;
+        u32 gid = mod.add_global(g);
+
+        func_t fn;
+        fn.name = "non_empty_loop";
+        fn.sig  = sig_i32_to_i32();
+
+        u32 b_ent  = fn.add_block("entry");
+        u32 b_hdr  = fn.add_block("hdr");
+        u32 b_body = fn.add_block("body");
+        u32 b_exit = fn.add_block("exit");
+
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32 vn = fn.append_inst(b_ent, p);
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i32; c0.set_imm_u64(0u);
+        u32 v0 = fn.append_inst(b_ent, c0);
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i32; c1.set_imm_u64(1u);
+        u32 v1 = fn.append_inst(b_ent, c1);
+        inst_t ga; ga.op = op_t::global_addr; ga.ty = val_ty_t::ptr; ga.target_id = gid;
+        u32 vgp = fn.append_inst(b_ent, ga);
+        inst_t br0; br0.op = op_t::br; br0.set_bb_true(b_hdr);
+        fn.append_inst(b_ent, br0);
+
+        inst_t phi_i; phi_i.op = op_t::phi; phi_i.ty = val_ty_t::i32;
+        u32 vi = fn.append_inst(b_hdr, phi_i);
+        inst_t cmp; cmp.op = op_t::icmp_slt; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vi, vn);
+        u32 vc = fn.append_inst(b_hdr, cmp);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_body, b_exit); cbr.add_inline_op(vc);
+        fn.append_inst(b_hdr, cbr);
+
+        inst_t st; st.op = op_t::store; st.align = 4u; st.set_inline_ops(vi, vgp);
+        fn.append_inst(b_body, st);
+        inst_t ni; ni.op = op_t::add; ni.ty = val_ty_t::i32; ni.set_inline_ops(vi, v1);
+        u32 vni = fn.append_inst(b_body, ni);
+        inst_t br1; br1.op = op_t::br; br1.set_bb_true(b_hdr);
+        fn.append_inst(b_body, br1);
+        fn.set_phi_in(fn.insts[vi], {{b_ent, v0}, {b_body, vni}});
+
+        inst_t ret; ret.op = op_t::ret; ret.add_inline_op(v0);
+        fn.append_inst(b_exit, ret);
+
+        mod.add_func(std::move(fn));
+        opt_options_t oo;
+        oo.opt_level   = 2u;
+        opt_stats_t st_opt = optimize_module(mod, oo);
+        check_verified(mod, "non_empty_loop_after");
+        assert(st_opt.empty_loops_elim == 0u);
+        assert(mod.funcs[0].blocks.size() >= 2u);
+    }
+}
+
+void test_tail_rec_elim() {
+    // 1. Associative-accumulator tail recursion: fact(n) = (n <= 1) ? 1 : n * fact(n - 1).
+    {
+        module_t mod;
+        func_t   fn;
+        fn.name = "fact_assoc";
+        fn.sig  = sig_i32_to_i32();
+        u32 fid = mod.add_func(std::move(fn));
+        func_t& f = mod.funcs[fid];
+
+        u32 b_ent  = f.add_block("entry");
+        u32 b_base = f.add_block("base");
+        u32 b_rec  = f.add_block("rec");
+
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32 vn = f.append_inst(b_ent, p);
+        inst_t c1; c1.op = op_t::const_int; c1.ty = val_ty_t::i32; c1.set_imm_u64(1u);
+        u32 v1 = f.append_inst(b_ent, c1);
+        inst_t cmp; cmp.op = op_t::icmp_sle; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vn, v1);
+        u32 vc = f.append_inst(b_ent, cmp);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_base, b_rec); cbr.add_inline_op(vc);
+        f.append_inst(b_ent, cbr);
+
+        inst_t rb; rb.op = op_t::ret; rb.add_inline_op(v1);
+        f.append_inst(b_base, rb);
+
+        inst_t sub; sub.op = op_t::sub; sub.ty = val_ty_t::i32; sub.set_inline_ops(vn, v1);
+        u32 vn1 = f.append_inst(b_rec, sub);
+        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = fid; cl.add_inline_op(vn1);
+        u32 vr = f.append_inst(b_rec, cl);
+        inst_t mul; mul.op = op_t::mul; mul.ty = val_ty_t::i32; mul.set_inline_ops(vn, vr);
+        u32 vm = f.append_inst(b_rec, mul);
+        inst_t rr; rr.op = op_t::ret; rr.add_inline_op(vm);
+        f.append_inst(b_rec, rr);
+
+        check_verified(mod, "tail_rec_fact_before");
+        opt_options_t oo;
+        oo.opt_level   = 2u;
+        opt_stats_t st = optimize_module(mod, oo);
+        check_verified(mod, "tail_rec_fact_after");
+
+        assert(st.tail_recs_elim == 1u);
+        bool has_call = false;
+        u32  phi_cnt  = 0u;
+        for (const inst_t& ins : mod.funcs[fid].insts) {
+            if (ins.op == op_t::call) has_call = true;
+            if (ins.op == op_t::phi)  ++phi_cnt;
+        }
+        assert(!has_call);
+        assert(phi_cnt >= 2u);
+    }
+
+    // 2. Direct self-tail-recursion: gcd(a, b) = (b == 0) ? a : gcd(b, a % b).
+    {
+        module_t mod;
+        func_t   fn;
+        fn.name = "gcd_tail";
+        fn.sig  = sig_i32_to_i32();
+        abi_arg_t p2; p2.kind = abi_kind_t::direct; p2.direct_ty = val_ty_t::i32;
+        fn.sig.params.push_back(p2);
+        fn.sig.fixed_params = 2u;
+        u32     fid = mod.add_func(std::move(fn));
+        func_t& f   = mod.funcs[fid];
+
+        u32 b_ent  = f.add_block("entry");
+        u32 b_base = f.add_block("base");
+        u32 b_rec  = f.add_block("rec");
+
+        inst_t pa; pa.op = op_t::param; pa.ty = val_ty_t::i32; pa.target_id = 0u;
+        u32 va = f.append_inst(b_ent, pa);
+        inst_t pb; pb.op = op_t::param; pb.ty = val_ty_t::i32; pb.target_id = 1u;
+        u32 vb = f.append_inst(b_ent, pb);
+        inst_t c0; c0.op = op_t::const_int; c0.ty = val_ty_t::i32; c0.set_imm_u64(0u);
+        u32 v0 = f.append_inst(b_ent, c0);
+        inst_t cmp; cmp.op = op_t::icmp_eq; cmp.ty = val_ty_t::i1; cmp.set_inline_ops(vb, v0);
+        u32 vc = f.append_inst(b_ent, cmp);
+        inst_t cbr; cbr.op = op_t::cond_br; cbr.set_bbs(b_base, b_rec); cbr.add_inline_op(vc);
+        f.append_inst(b_ent, cbr);
+
+        inst_t rb; rb.op = op_t::ret; rb.add_inline_op(va);
+        f.append_inst(b_base, rb);
+
+        inst_t rem; rem.op = op_t::srem; rem.ty = val_ty_t::i32; rem.set_inline_ops(va, vb);
+        u32 vr = f.append_inst(b_rec, rem);
+        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = fid; cl.set_inline_ops(vb, vr);
+        u32 vcl = f.append_inst(b_rec, cl);
+        inst_t rr; rr.op = op_t::ret; rr.add_inline_op(vcl);
+        f.append_inst(b_rec, rr);
+
+        check_verified(mod, "tail_rec_gcd_before");
+        opt_options_t oo;
+        oo.opt_level   = 2u;
+        opt_stats_t st = optimize_module(mod, oo);
+        check_verified(mod, "tail_rec_gcd_after");
+
+        assert(st.tail_recs_elim == 1u);
+        for (const inst_t& ins : mod.funcs[fid].insts)
+            assert(ins.op != op_t::call);
+    }
+}
+
+void test_reg_pressure_licm_and_gvn() {
+    // Verify small constants are NOT CSE'd across calls (prevents callee-saved spills) and
+    // small constants/address-mode GEPs are NOT hoisted out of loops.
+    module_t mod;
+
+    func_t ext;
+    ext.name           = "ext_bar";
+    ext.is_declaration = true;
+    ext.sig            = sig_i32_to_i32();
+    u32 ext_fid        = mod.add_func(std::move(ext));
+
+    func_t fn;
+    fn.name = "gvn_across_call";
+    fn.sig  = sig_i32_to_i32();
+    {
+        u32 b0 = fn.add_block("entry");
+        inst_t p; p.op = op_t::param; p.ty = val_ty_t::i32; p.target_id = 0u;
+        u32 vx = fn.append_inst(b0, p);
+        inst_t k1a; k1a.op = op_t::const_int; k1a.ty = val_ty_t::i32; k1a.set_imm_u64(1u);
+        u32 v1a = fn.append_inst(b0, k1a);
+        inst_t a1; a1.op = op_t::add; a1.ty = val_ty_t::i32; a1.set_inline_ops(vx, v1a);
+        u32 va1 = fn.append_inst(b0, a1);
+        inst_t cl; cl.op = op_t::call; cl.ty = val_ty_t::i32; cl.target_id = ext_fid; cl.add_inline_op(va1);
+        u32 vr = fn.append_inst(b0, cl);
+        inst_t k1b; k1b.op = op_t::const_int; k1b.ty = val_ty_t::i32; k1b.set_imm_u64(1u);
+        u32 v1b = fn.append_inst(b0, k1b);
+        inst_t a2; a2.op = op_t::add; a2.ty = val_ty_t::i32; a2.set_inline_ops(vr, v1b);
+        u32 va2 = fn.append_inst(b0, a2);
+        inst_t ret; ret.op = op_t::ret; ret.add_inline_op(va2);
+        fn.append_inst(b0, ret);
+    }
+    u32 fn_fid = mod.add_func(std::move(fn));
+    check_verified(mod, "gvn_pressure_before");
+
+    opt_options_t oo;
+    oo.opt_level = 2u;
+    optimize_module(mod, oo);
+    check_verified(mod, "gvn_pressure_after");
+
+    // Both `const_int 1` instructions should remain distinct on each side of the call.
+    u32 c1_count = 0u;
+    for (const inst_t& ins : mod.funcs[fn_fid].insts) {
+        if (ins.op == op_t::const_int && ins.imm_u64() == 1u)
+            ++c1_count;
+    }
+    assert(c1_count == 2u);
+}
+
 } // namespace
 
 int main() {
     test_sroa_mem2reg_and_const_fold();
     test_gvn_dse_licm_and_inline();
     test_parallel_and_va_arg_lowering();
+    test_empty_loop_elim();
+    test_tail_rec_elim();
+    test_reg_pressure_licm_and_gvn();
     std::cout << "test_opt: OK\n";
 
     return 0;

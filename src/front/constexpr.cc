@@ -197,10 +197,11 @@ private:
         }
 
         if (u->is_record() && u->record != nullptr) {
+            const record_decl_t* rec = m_tu.types.resolve_record(u->record);
             ce_val_t r;
             r.kind = ce_val_t::kind_t::agg_v;
-            r.ty   = u;
-            populate_record_zero(r, u->record, 0u);
+            r.ty   = rec->self_type;
+            populate_record_zero(r, rec, 0u);
             return r;
         }
 
@@ -320,9 +321,9 @@ private:
                 res.slot   = &m_store[static_cast<std::size_t>(git->second)];
                 return res;
             }
-            if (d->kind == decl_kind_t::var_decl && d->init != nullptr
+            if (d->kind == decl_kind_t::var_decl && m_tu.var_init(d) != nullptr
                 && (d->is_constexpr() || (d->type != nullptr && d->type->is_const()))) {
-                ce_val_t v = eval_init(d->type, d->init);
+                ce_val_t v = eval_init(d->type, m_tu.var_init(d));
                 if (!m_err.empty())
                     return res;
                 i32 oid      = alloc_obj(std::move(v));
@@ -450,7 +451,7 @@ private:
                 return agg;
             }
             if (target_ty != nullptr && target_ty->is_record() && target_ty->record != nullptr) {
-                const record_decl_t* rec = target_ty->record;
+                const record_decl_t* rec = m_tu.types.resolve_record(target_ty->record);
                 // Special-case `std::initializer_list<E>`: allocate backing array and populate `{ __begin_, __size_ }`.
                 if (rec->name != sym_invalid && m_in.view(rec->name) == "initializer_list"
                     && rec->field_count == 2u && rec->fields[0].type != nullptr
@@ -1718,6 +1719,7 @@ private:
             }
             if (u->is_record() && u->record != nullptr) {
                 auto ser_rec = [&](auto&& self, const record_decl_t* r, u64 rec_off) -> bool {
+                    r = m_tu.types.resolve_record(r);
                     if (r == nullptr)
                         return true;
                     if (r->vbase_count > 0u || r->is_polymorphic)
@@ -1777,8 +1779,9 @@ constexpr_result_t eval_constexpr(const expr_t* e, const tu_t& tu, const interne
 }
 
 bool eval_constexpr_bytes(const type_t* ty, const expr_t* init, const tu_t& tu,
-                          const interner_t& interner, std::vector<u8>& out_bytes) {
-    ce_interp_t interp(tu, interner, nullptr);
+                          const interner_t& interner, std::vector<u8>& out_bytes,
+                          sema_t* sema) {
+    ce_interp_t interp(tu, interner, sema);
 
     return interp.eval_root_bytes(ty, init, out_bytes);
 }

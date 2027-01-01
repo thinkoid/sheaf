@@ -381,6 +381,8 @@ type_t* type_system_t::qual_of(type_t* base, u8 add_quals) {
     if (base->is_reference())
         return base;
 
+    base = resolve_type(base);
+
     u8 want = static_cast<u8>(base->quals | add_quals);
     if (want == base->quals)
         return base;
@@ -433,6 +435,8 @@ type_t* type_system_t::ptr_of(type_t* pointee) {
     if (pointee->is_reference())
         pointee = pointee->pointee;
 
+    pointee = resolve_type(pointee);
+
     if (pointee->ptr_cache != nullptr)
         return pointee->ptr_cache;
 
@@ -473,6 +477,8 @@ type_t* type_system_t::lref_of(type_t* referent) {
         return referent;
     if (referent->is_rvalue_ref())
         return lref_of(referent->pointee);
+
+    referent = resolve_type(referent);
 
     if (referent->lref_cache != nullptr)
         return referent->lref_cache;
@@ -515,6 +521,8 @@ type_t* type_system_t::rref_of(type_t* referent) {
     if (referent->is_rvalue_ref())
         return referent;
 
+    referent = resolve_type(referent);
+
     if (referent->rref_cache != nullptr)
         return referent->rref_cache;
 
@@ -550,6 +558,9 @@ type_t* type_system_t::member_ptr_of(record_decl_t* cls, type_t* member_ty) {
     if (cls == nullptr || member_ty == nullptr)
         return m_error;
 
+    cls       = resolve_record(cls);
+    member_ty = resolve_type(member_ty);
+
     auto* m       = m_arena.make<type_t>();
     m->kind       = type_kind_t::member_ptr_ty;
     m->quals      = qual_none;
@@ -570,6 +581,8 @@ type_t* type_system_t::member_ptr_of(record_decl_t* cls, type_t* member_ty) {
 type_t* type_system_t::array_of(type_t* elem, u64 count, bool has_size, bool is_vla) {
     if (elem == nullptr)
         elem = m_error;
+    else
+        elem = resolve_type(elem);
 
     if (!is_vla) {
         u64 key_cnt = has_size ? count : ~u64{0};
@@ -584,6 +597,8 @@ type_t* type_system_t::array_of(type_t* elem, u64 count, bool has_size, bool is_
                 bool cand_has_size = (cand->flags & tyf_incomplete_array) == 0;
                 if (cand->arr.elem == elem && cand_has_size == has_size && (!has_size || cand->arr.count == count)) {
                     if (has_size && elem->is_complete() && !cand->is_complete()) {
+                        if ((cand->flags & tyf_frozen) != 0)
+                            break;
                         cand->align = elem->align;
                         cand->size  = elem->size * count;
                         cand->flags = tyf_complete;
@@ -821,6 +836,8 @@ void type_system_t::layout_record(record_decl_t*           rec,
     if (!fields.empty()) {
         rec->fields = m_arena.alloc_array<field_t>(fields.size());
         std::memcpy(rec->fields, fields.data(), fields.size() * sizeof(field_t));
+        for (u32 i = 0; i < rec->field_count; ++i)
+            rec->fields[i].type = resolve_type(rec->fields[i].type);
     } else {
         rec->fields = nullptr;
     }
@@ -927,6 +944,8 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     if (!bases.empty()) {
         rec->bases = m_arena.alloc_array<base_spec_t>(bases.size());
         std::memcpy(rec->bases, bases.data(), bases.size() * sizeof(base_spec_t));
+        for (u32 i = 0; i < rec->base_count; ++i)
+            rec->bases[i].base = resolve_record(rec->bases[i].base);
     } else {
         rec->bases = nullptr;
     }
@@ -935,6 +954,8 @@ void type_system_t::layout_cxx_class(record_decl_t*               rec,
     if (!fields.empty()) {
         rec->fields = m_arena.alloc_array<field_t>(fields.size());
         std::memcpy(rec->fields, fields.data(), fields.size() * sizeof(field_t));
+        for (u32 i = 0; i < rec->field_count; ++i)
+            rec->fields[i].type = resolve_type(rec->fields[i].type);
     } else {
         rec->fields = nullptr;
     }
@@ -2002,6 +2023,9 @@ base_path_t type_system_t::find_base_path(const record_decl_t* derived,
     if (derived == nullptr || base == nullptr)
         return res;
 
+    derived = resolve_record(derived);
+    base    = resolve_record(base);
+
     if (derived == base) {
         res.found      = true;
         res.accessible = true;
@@ -2209,7 +2233,8 @@ bool type_system_t::same_type(const type_t* a,
         return same_type(a->pointee, b->pointee, false);
 
     case type_kind_t::member_ptr_ty:
-        return a->mptr.cls == b->mptr.cls && same_type(a->mptr.member, b->mptr.member, false);
+        return (a->mptr.cls == b->mptr.cls || resolve_record(a->mptr.cls) == resolve_record(b->mptr.cls))
+            && same_type(a->mptr.member, b->mptr.member, false);
 
     case type_kind_t::array_ty:
         if (!same_type(a->arr.elem, b->arr.elem, false))
@@ -2241,7 +2266,8 @@ bool type_system_t::same_type(const type_t* a,
             || resolve_record(a->record) == resolve_record(b->record);
 
     case type_kind_t::enum_ty:
-        return a->enm == b->enm;
+        return a->enm == b->enm
+            || resolve_enum(a->enm) == resolve_enum(b->enm);
 
     default:
         return true;

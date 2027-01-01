@@ -254,6 +254,7 @@ struct record_decl_t {
     vtable_layout_t*      vtable    = nullptr;
     type_t*               self_type = nullptr;
     decl_t*               self_decl = nullptr;
+    const record_decl_t*  frozen_orig = nullptr;
     template_inst_info_t* tmpl_info = nullptr;
     template_decl_t**     member_templates      = nullptr;
     u32                   member_template_count = 0;
@@ -291,9 +292,10 @@ struct enum_decl_t {
     bool           is_scoped            = false;
     bool           has_fixed_underlying = false;
     bool           is_frozen            = false;
-    type_t*        underlying           = nullptr;
-    type_t*        self_type            = nullptr;
-    enum_const_t*  items                = nullptr;
+    type_t*            underlying           = nullptr;
+    type_t*            self_type            = nullptr;
+    const enum_decl_t* frozen_orig          = nullptr;
+    enum_const_t*      items                = nullptr;
     u32            item_count           = 0;
 };
 
@@ -462,9 +464,30 @@ public:
     void mark_frozen_type(type_t* t) noexcept;
     void prebuild_record_indices(record_decl_t* rec);
 
+    bool has_frozen_rec_defs() const noexcept {
+        return !m_frozen_rec_defs.empty() || !m_frozen_enum_defs.empty();
+    }
+
     void bind_frozen_record_def(const record_decl_t* frozen_inc, record_decl_t* mut_def) {
-        if (frozen_inc != nullptr && mut_def != nullptr)
+        if (frozen_inc != nullptr && mut_def != nullptr) {
+            mut_def->frozen_orig          = frozen_inc;
             m_frozen_rec_defs[frozen_inc] = mut_def;
+        }
+    }
+
+    void unbind_frozen_record_def(const record_decl_t* frozen_inc, const record_decl_t* mut_def) {
+        if (frozen_inc == nullptr || m_frozen_rec_defs.empty())
+            return;
+        auto it = m_frozen_rec_defs.find(frozen_inc);
+        if (it != m_frozen_rec_defs.end() && it->second == mut_def)
+            m_frozen_rec_defs.erase(it);
+    }
+
+    void bind_frozen_enum_def(const enum_decl_t* frozen_inc, enum_decl_t* mut_def) {
+        if (frozen_inc != nullptr && mut_def != nullptr) {
+            mut_def->frozen_orig           = frozen_inc;
+            m_frozen_enum_defs[frozen_inc] = mut_def;
+        }
     }
 
     record_decl_t* resolve_record(record_decl_t* rec) const noexcept {
@@ -479,6 +502,50 @@ public:
             return rec;
         auto it = m_frozen_rec_defs.find(rec);
         return it != m_frozen_rec_defs.end() ? it->second : rec;
+    }
+
+    enum_decl_t* resolve_enum(enum_decl_t* enm) const noexcept {
+        if (enm == nullptr || !enm->is_frozen || enm->is_complete || m_frozen_enum_defs.empty())
+            return enm;
+        auto it = m_frozen_enum_defs.find(enm);
+        return it != m_frozen_enum_defs.end() ? it->second : enm;
+    }
+
+    const enum_decl_t* resolve_enum(const enum_decl_t* enm) const noexcept {
+        if (enm == nullptr || !enm->is_frozen || enm->is_complete || m_frozen_enum_defs.empty())
+            return enm;
+        auto it = m_frozen_enum_defs.find(enm);
+        return it != m_frozen_enum_defs.end() ? it->second : enm;
+    }
+
+    type_t* resolve_type(type_t* ty) {
+        if (ty == nullptr || (m_frozen_rec_defs.empty() && m_frozen_enum_defs.empty()))
+            return ty;
+        if (ty->is_record() && ty->record != nullptr && ty->record->is_frozen && !ty->record->is_complete) {
+            auto it = m_frozen_rec_defs.find(ty->record);
+            if (it != m_frozen_rec_defs.end() && it->second != nullptr && it->second->self_type != nullptr)
+                return ty->quals != qual_none ? qual_of(it->second->self_type, ty->quals) : it->second->self_type;
+        } else if (ty->is_enum() && ty->enm != nullptr && ty->enm->is_frozen && !ty->enm->is_complete) {
+            auto it = m_frozen_enum_defs.find(ty->enm);
+            if (it != m_frozen_enum_defs.end() && it->second != nullptr && it->second->self_type != nullptr)
+                return ty->quals != qual_none ? qual_of(it->second->self_type, ty->quals) : it->second->self_type;
+        }
+        return ty;
+    }
+
+    const type_t* resolve_type_unqual(const type_t* ty) const noexcept {
+        if (ty == nullptr || (m_frozen_rec_defs.empty() && m_frozen_enum_defs.empty()))
+            return ty;
+        if (ty->is_record() && ty->record != nullptr && ty->record->is_frozen && !ty->record->is_complete) {
+            auto it = m_frozen_rec_defs.find(ty->record);
+            if (it != m_frozen_rec_defs.end() && it->second != nullptr && it->second->self_type != nullptr)
+                return it->second->self_type;
+        } else if (ty->is_enum() && ty->enm != nullptr && ty->enm->is_frozen && !ty->enm->is_complete) {
+            auto it = m_frozen_enum_defs.find(ty->enm);
+            if (it != m_frozen_enum_defs.end() && it->second != nullptr && it->second->self_type != nullptr)
+                return it->second->self_type;
+        }
+        return ty;
     }
 
 private:
@@ -498,6 +565,7 @@ private:
     std::unordered_map<const type_t*, type_t*> m_frozen_rref_overlay;
     std::unordered_map<const type_t*, type_t*> m_frozen_qual_overlay;
     std::unordered_map<const record_decl_t*, record_decl_t*> m_frozen_rec_defs;
+    std::unordered_map<const enum_decl_t*, enum_decl_t*>     m_frozen_enum_defs;
 
     type_t* m_error    = nullptr;
     type_t* m_void     = nullptr;

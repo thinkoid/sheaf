@@ -604,6 +604,7 @@ struct tu_t {
         ctor_init_t* ctor_inits      = nullptr;
         u32          ctor_init_count = 0;
         u32          cxx_flags_or    = 0;
+        type_t*      deduced_type    = nullptr;
     };
 
     arena_t                     sema_arena;
@@ -616,6 +617,8 @@ struct tu_t {
     std::vector<record_decl_t*> records;
     std::unordered_map<const decl_t*, frozen_fn_def_t> frozen_fn_defs;
     std::unordered_map<const decl_t*, expr_t*>         frozen_var_inits;
+    std::unordered_map<const decl_t*, u16>             frozen_var_storage;
+    std::unordered_map<const record_decl_t*, decl_t*>  frozen_default_ctors;
 
     explicit tu_t(bool char_is_signed = false, bool is_cpp = false)
         : types(sema_arena, char_is_signed),
@@ -695,6 +698,28 @@ struct tu_t {
         return fl;
     }
 
+    type_t* fn_type(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return nullptr;
+        if ((d->flags & decl_flag_frozen) != 0 && !frozen_fn_defs.empty()) {
+            auto it = frozen_fn_defs.find(d);
+            if (it != frozen_fn_defs.end() && it->second.deduced_type != nullptr)
+                return it->second.deduced_type;
+        }
+        return d->type;
+    }
+
+    u16 decl_storage(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return 0u;
+        if ((d->flags & decl_flag_frozen) != 0 && !frozen_var_storage.empty()) {
+            auto it = frozen_var_storage.find(d);
+            if (it != frozen_var_storage.end())
+                return it->second;
+        }
+        return d->storage;
+    }
+
     expr_t* var_init(const decl_t* d) const noexcept {
         if (d == nullptr)
             return nullptr;
@@ -759,6 +784,45 @@ struct tu_t {
         } else {
             d->cxx_flags &= ~flags;
         }
+    }
+
+    void set_fn_type(decl_t* d, type_t* ty) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0)
+            frozen_fn_defs[d].deduced_type = ty;
+        else
+            d->type = ty;
+    }
+
+    void set_decl_storage(decl_t* d, u16 st) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0)
+            frozen_var_storage[d] = st;
+        else
+            d->storage = st;
+    }
+
+    decl_t* record_default_ctor(const record_decl_t* r) const noexcept {
+        if (r == nullptr)
+            return nullptr;
+        r = types.resolve_record(r);
+        if (r->default_ctor != nullptr)
+            return r->default_ctor;
+        if (!r->is_frozen || frozen_default_ctors.empty())
+            return nullptr;
+        auto it = frozen_default_ctors.find(r);
+        return it != frozen_default_ctors.end() ? it->second : nullptr;
+    }
+
+    void set_record_default_ctor(record_decl_t* r, decl_t* c) {
+        if (r == nullptr)
+            return;
+        if (r->is_frozen)
+            frozen_default_ctors[r] = c;
+        else
+            r->default_ctor = c;
     }
 
     void set_var_init(decl_t* d, expr_t* init) {

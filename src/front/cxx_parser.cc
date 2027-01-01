@@ -53,8 +53,7 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
             type_t* dt = dds.base_type->non_ref()->unq;
             if (dt->is_record() && dt->record != nullptr) {
                 dt_tx.commit();
-                m_sema.ensure_record_complete(dt->record);
-                cur_rec  = dt->record;
+                cur_rec  = m_sema.ensure_record_complete(dt->record);
                 any_step = true;
             } else if (dt->is_enum() && dt->enm != nullptr) {
                 dt_tx.commit();
@@ -1288,17 +1287,15 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
 
     // Deduce `auto` / `auto&&` / `decltype(auto)` return type for in-class/lazy member functions
     // (e.g. libc++ `<variant>` `__base::__as_base() const& { return *this; }`)!
-    if (method->type != nullptr && method->type->is_func()
-        && method->type->fn.ret->contains_auto() && body != nullptr) {
-        if ((method->flags & decl_flag_frozen) != 0) {
-            m_sema.trigger_snapshot_bailout();
-        } else {
+    type_t* cur_mty = m_sema.tu().fn_type(method);
+    if (cur_mty != nullptr && cur_mty->is_func()
+        && cur_mty->fn.ret->contains_auto() && body != nullptr) {
         type_t* deduced_ret = nullptr;
         auto    find_ret    = [&](auto&& self, const stmt_t* st) -> void {
             if (st == nullptr || deduced_ret != nullptr)
                 return;
             if (st->kind == stmt_kind_t::return_st && st->expr != nullptr) {
-                deduced_ret = m_sema.deduce_auto_type(method->type->fn.ret, st->expr, st->span);
+                deduced_ret = m_sema.deduce_auto_type(cur_mty->fn.ret, st->expr, st->span);
                 return;
             }
             if (st->kind == stmt_kind_t::compound_st) {
@@ -1325,12 +1322,11 @@ void parser_t::parse_deferred_method_body(decl_t* method, record_decl_t* rec) {
         find_ret(find_ret, body);
         if (deduced_ret == nullptr)
             deduced_ret = m_sema.types().void_ty();
-        std::vector<type_t*> ptypes(method->type->fn.params,
-                                    method->type->fn.params + method->type->fn.param_count);
-        method->type = m_sema.types().func_of(deduced_ret, ptypes,
-                                              (method->type->flags & tyf_variadic) != 0,
-                                              false, method->type->flags);
-        }
+        std::vector<type_t*> ptypes(cur_mty->fn.params,
+                                    cur_mty->fn.params + cur_mty->fn.param_count);
+        m_sema.tu().set_fn_type(method, m_sema.types().func_of(deduced_ret, ptypes,
+                                                               (cur_mty->flags & tyf_variadic) != 0,
+                                                               false, cur_mty->flags));
     }
 
     m_sema.restore_current_func(prev_fn, prev_fn_depth);
@@ -1430,13 +1426,11 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
     }
 
     if (!has_body)
-        return rec->self_type;
+        return m_sema.types().resolve_record(rec)->self_type;
 
+    rec = m_sema.types().resolve_record(rec);
     if (rec->is_frozen) {
-        bool is_global_c_struct = (!rec->is_complete
-                                   && (rec->parent_ns == nullptr || rec->parent_ns->parent == nullptr)
-                                   && rec->parent_rec == nullptr);
-        if (!is_global_c_struct) {
+        if (rec->is_complete) {
             m_sema.trigger_snapshot_bailout();
             return rec->self_type;
         }
@@ -1445,8 +1439,9 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
         rec->parent_ns            = frozen_inc->parent_ns;
         rec->parent_rec           = frozen_inc->parent_rec;
         rec->parent_func          = frozen_inc->parent_func;
+        rec->anon_id              = frozen_inc->anon_id;
         m_sema.types().bind_frozen_record_def(frozen_inc, rec);
-        if (tag_name != sym_invalid) {
+        if (tag_name != sym_invalid && !has_outer_qs) {
             decl_t* tagd    = m_sema.make_decl(decl_kind_t::record_decl, tag_name,
                                                span_t{kw_off, kw_off + 5u}, rec->self_type);
             tagd->record    = rec;
@@ -1504,10 +1499,10 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             }
 
             if (bty != nullptr && bty->is_record() && bty->record != nullptr) {
-                m_sema.ensure_record_complete(bty->record, span_t{cur().offset, cur().offset + cur().len});
-                if (bty->record->is_final)
+                record_decl_t* brec = m_sema.ensure_record_complete(bty->record, span_t{cur().offset, cur().offset + cur().len});
+                if (brec->is_final)
                     m_sema.error(span_t{cur().offset, cur().offset + cur().len}, "cannot derive from 'final' class");
-                bs.base = bty->record;
+                bs.base = brec;
                 bases.push_back(bs);
             } else {
                 m_sema.error(span_t{cur().offset, cur().offset + cur().len}, "expected base class name");
@@ -2816,9 +2811,11 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             m_sema.mark_template_name(mt->name);
     }
 
-    for (const field_t& f : fields) {
-        if (f.type != nullptr && f.type->is_record() && f.type->record != nullptr && !f.type->record->is_complete)
-            m_sema.ensure_record_complete(f.type->record, f.span);
+    for (field_t& f : fields) {
+        if (f.type != nullptr && f.type->is_record() && f.type->record != nullptr) {
+            record_decl_t* frec = m_sema.ensure_record_complete(f.type->record, f.span);
+            f.type              = m_sema.types().qual_of(frec->self_type, f.type->quals);
+        }
     }
 
     m_sema.finalize_class(rec, bases, fields, methods, static_members, nested_decls, min_align);
@@ -2895,8 +2892,10 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
             field_t& fld = rec->fields[di.field_idx];
             auto parse_one_dmi = [&]() -> expr_t* {
                 if (di.is_brace) {
-                    if (fld.type != nullptr && fld.type->is_record() && fld.type->record != nullptr)
-                        m_sema.ensure_record_complete(fld.type->record, fld.span);
+                    if (fld.type != nullptr && fld.type->is_record() && fld.type->record != nullptr) {
+                        record_decl_t* frec = m_sema.ensure_record_complete(fld.type->record, fld.span);
+                        fld.type            = m_sema.types().qual_of(frec->self_type, fld.type->quals);
+                    }
                     if (fld.type != nullptr && fld.type->is_record() && fld.type->record != nullptr
                         && fld.type->record->has_user_ctor) {
                         advance(); // '{'
@@ -3052,24 +3051,24 @@ void parser_t::parse_out_of_line_member_def(const decl_spec_t&      ds,
             else if (!args.empty())
                 sm_init = args[0];
         } else if (kind() == tok_kind_t::l_brace) {
-            if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr)
-                m_sema.ensure_record_complete(sm->type->record, d.name_span);
-            if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr
-                && sm->type->record->has_user_ctor) {
+            record_decl_t* srec = (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr)
+                                      ? m_sema.ensure_record_complete(sm->type->record, d.name_span)
+                                      : nullptr;
+            if (srec != nullptr && srec->has_user_ctor) {
                 advance(); // '{'
                 std::vector<expr_t*> args;
                 parse_arg_list(args, tok_kind_t::r_brace);
-                sm_init = m_sema.make_construct_expr(sm->type->record, args, d.name_span, true, true);
+                sm_init = m_sema.make_construct_expr(srec, args, d.name_span, true, true);
             } else {
-                sm_init = parse_init_list(sm->type);
+                sm_init = parse_init_list(srec != nullptr ? srec->self_type : sm->type);
                 if (sm_init != nullptr && sm->type != nullptr && !sm->type->contains_auto())
-                    sm_init = m_sema.implicit_convert(sm_init, sm->type, sm_init->span);
+                    sm_init = m_sema.implicit_convert(sm_init, srec != nullptr ? srec->self_type : sm->type, sm_init->span);
             }
         } else if (sm->type != nullptr && sm->type->is_record() && sm->type->record != nullptr) {
-            m_sema.ensure_record_complete(sm->type->record, d.name_span);
-            if (!sm->type->record->is_trivial
-                && (sm->type->record->default_ctor != nullptr || sm->type->record->member_template_count > 0u)) {
-                sm_init = m_sema.make_construct_expr(sm->type->record, {}, d.name_span, true);
+            record_decl_t* srec = m_sema.ensure_record_complete(sm->type->record, d.name_span);
+            if (!srec->is_trivial
+                && (srec->default_ctor != nullptr || srec->member_template_count > 0u)) {
+                sm_init = m_sema.make_construct_expr(srec, {}, d.name_span, true);
             }
         }
         if (sm_init != nullptr)

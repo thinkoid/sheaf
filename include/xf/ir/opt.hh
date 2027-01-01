@@ -19,6 +19,8 @@ struct opt_stats_t {
     u32 dse_elim         = 0u;
     u32 dce_elim         = 0u;
     u32 licm_hoisted     = 0u;
+    u32 empty_loops_elim = 0u;
+    u32 tail_recs_elim   = 0u;
     u32 inlined_calls    = 0u;
     u32 cfg_merges       = 0u;
 };

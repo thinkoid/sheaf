@@ -311,8 +311,7 @@ bool check_constructible_types(std::span<type_t* const> args,
     record_decl_t* rec = target->record;
     if (rec == nullptr)
         return false;
-    if (!rec->is_complete)
-        sema.ensure_record_complete(rec);
+    rec = sema.ensure_record_complete(rec);
     if (!rec->is_complete || rec->is_abstract)
         return false;
 
@@ -435,8 +434,7 @@ bool check_assignable_types(type_t* lhs, type_t* rhs,
     record_decl_t* rec = lnr->record;
     if (rec == nullptr)
         return false;
-    if (!rec->is_complete)
-        sema.ensure_record_complete(rec);
+    rec = sema.ensure_record_complete(rec);
     if (!rec->is_complete)
         return false;
 
@@ -811,6 +809,9 @@ u64 eval_builtin_trait(builtin_trait_kind_t     kind,
         break;
     }
 
+    t0 = ts.resolve_type(t0);
+    u0 = t0->unq;
+
     switch (kind) {
     case builtin_trait_kind_t::is_void:
         return u0->is_void() ? 1u : 0u;
@@ -1097,7 +1098,7 @@ type_t* eval_builtin_type_xform(builtin_type_xform_t     kind,
     if (type_args.empty() || type_args[0] == nullptr)
         return ts.error_ty();
 
-    type_t* t0 = type_args[0];
+    type_t* t0 = ts.resolve_type(type_args[0]);
 
     switch (kind) {
     case builtin_type_xform_t::remove_cv:

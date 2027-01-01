@@ -1274,14 +1274,34 @@ type_t* parser_t::parse_enum_spec() {
         enm = m_sema.types().make_enum(sym_invalid, span_t{kw_off, kw_off + 4u}, is_scoped, fixed_underlying);
     }
 
-    if (fixed_underlying != nullptr) {
+    if (fixed_underlying != nullptr && !enm->is_frozen) {
         enm->underlying       = fixed_underlying;
         enm->self_type->size  = fixed_underlying->size;
         enm->self_type->align = fixed_underlying->align;
     }
 
     if (!has_body)
-        return enm->self_type;
+        return m_sema.types().resolve_enum(enm)->self_type;
+
+    if (enm->is_frozen) {
+        if (enm->is_complete) {
+            m_sema.trigger_snapshot_bailout();
+            return enm->self_type;
+        }
+        enum_decl_t* frozen_enm = enm;
+        type_t*      u_ty       = fixed_underlying != nullptr ? fixed_underlying : frozen_enm->underlying;
+        enm                     = m_sema.types().make_enum(tag_name, span_t{kw_off, kw_off + 4u}, is_scoped, u_ty);
+        enm->parent_ns          = frozen_enm->parent_ns;
+        enm->parent_rec         = frozen_enm->parent_rec;
+        m_sema.types().bind_frozen_enum_def(frozen_enm, enm);
+        if (tag_name != sym_invalid) {
+            decl_t* tagd    = m_sema.make_decl(decl_kind_t::enum_decl, tag_name,
+                                               span_t{kw_off, kw_off + 4u}, enm->self_type);
+            tagd->enm       = enm;
+            tagd->parent_ns = m_sema.current_ns();
+            m_sema.declare_tag(tagd);
+        }
+    }
 
     advance(); // '{'
     bool prev_tb = false;
@@ -1333,11 +1353,6 @@ type_t* parser_t::parse_enum_spec() {
     }
 
     expect(tok_kind_t::r_brace, "'}' after enum body");
-
-    if (enm->is_frozen) {
-        m_sema.trigger_snapshot_bailout();
-        return enm->self_type;
-    }
 
     enm->item_count  = static_cast<u32>(items.size());
     enm->is_complete = true;
@@ -2054,8 +2069,10 @@ expr_t* parser_t::parse_init_list(type_t* target_ty) {
     u32 start_off = cur().offset;
     advance(); // '{'
 
-    if (target_ty != nullptr && target_ty->is_record() && target_ty->record != nullptr)
-        m_sema.ensure_record_complete(target_ty->record);
+    if (target_ty != nullptr && target_ty->is_record() && target_ty->record != nullptr) {
+        record_decl_t* trec = m_sema.ensure_record_complete(target_ty->record);
+        target_ty           = m_sema.types().qual_of(trec->self_type, target_ty->quals);
+    }
 
     // Determine per-element target type for C++ aggregate / array / initializer_list initialization.
     type_t*        init_list_elem_ty = nullptr;
@@ -2529,8 +2546,9 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                     vd->storage        = ct_stor;
                     vd->cxx_flags      = ct_cf;
                     if (deduced_ty->is_record() && deduced_ty->record != nullptr) {
-                        m_sema.ensure_record_complete(deduced_ty->record, vsp);
-                        if (is_br && !deduced_ty->record->has_user_ctor) {
+                        record_decl_t* drec = m_sema.ensure_record_complete(deduced_ty->record, vsp);
+                        deduced_ty          = m_sema.types().qual_of(drec->self_type, deduced_ty->quals);
+                        if (is_br && !drec->has_user_ctor) {
                             expr_t* il           = m_sema.make_expr(expr_kind_t::init_list, vsp, deduced_ty);
                             il->aux              = static_cast<u32>(args.size());
                             il->init_list.target = deduced_ty;
@@ -2670,13 +2688,11 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
             } else {
                 stmt_t* fbody = parse_compound_stmt(false);
                 m_sema.tu().set_fn_body(reg, fbody);
-                if (cpp_mode() && reg->type != nullptr && reg->type->is_func()
-                    && reg->type->fn.ret->contains_auto()) {
-                    if ((reg->flags & decl_flag_frozen) != 0) {
-                        m_sema.trigger_snapshot_bailout();
-                    } else {
+                type_t* reg_fn_ty = m_sema.tu().fn_type(reg);
+                if (cpp_mode() && reg_fn_ty != nullptr && reg_fn_ty->is_func()
+                    && reg_fn_ty->fn.ret->contains_auto()) {
                     type_t* deduced_ret = nullptr;
-                    type_t* pat_ret     = reg->type->fn.ret;
+                    type_t* pat_ret     = reg_fn_ty->fn.ret;
                     auto    find_ret    = [&](auto&& self, const stmt_t* st) -> void {
                         if (st == nullptr || deduced_ret != nullptr)
                             return;
@@ -2709,12 +2725,11 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                     find_ret(find_ret, fbody);
                     if (deduced_ret == nullptr)
                         deduced_ret = m_sema.types().void_ty();
-                    std::vector<type_t*> ptypes(reg->type->fn.params,
-                                                reg->type->fn.params + reg->type->fn.param_count);
-                    reg->type = m_sema.types().func_of(deduced_ret, ptypes,
-                                                       (reg->type->flags & tyf_variadic) != 0,
-                                                       false, reg->type->flags);
-                    }
+                    std::vector<type_t*> ptypes(reg_fn_ty->fn.params,
+                                                reg_fn_ty->fn.params + reg_fn_ty->fn.param_count);
+                    m_sema.tu().set_fn_type(reg, m_sema.types().func_of(deduced_ret, ptypes,
+                                                                        (reg_fn_ty->flags & tyf_variadic) != 0,
+                                                                        false, reg_fn_ty->flags));
                 }
             }
 
@@ -2769,7 +2784,8 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
         } else if (!is_typedef) {
             if (cpp_mode() && (nd->storage & sc_extern) == 0 && nd->type != nullptr
                 && nd->type->is_record() && nd->type->record != nullptr) {
-                m_sema.ensure_record_complete(nd->type->record, d.name_span);
+                record_decl_t* nrec = m_sema.ensure_record_complete(nd->type->record, d.name_span);
+                nd->type            = m_sema.types().qual_of(nrec->self_type, nd->type->quals);
             }
             if (match(tok_kind_t::eq)) {
                 nd->init = parse_initializer(nd->type);
@@ -2925,8 +2941,9 @@ void parser_t::parse_local_decl(std::vector<decl_t*>& out) {
                 decl_t* vd    = m_sema.make_decl(decl_kind_t::var_decl, vname, vsp, dty);
                 vd->cxx_flags = ct_cf;
                 if (dty->is_record() && dty->record != nullptr) {
-                    m_sema.ensure_record_complete(dty->record, vsp);
-                    if (is_br && !dty->record->has_user_ctor) {
+                    record_decl_t* drec = m_sema.ensure_record_complete(dty->record, vsp);
+                    dty                 = m_sema.types().qual_of(drec->self_type, dty->quals);
+                    if (is_br && !drec->has_user_ctor) {
                         expr_t* il           = m_sema.make_expr(expr_kind_t::init_list, vsp, dty);
                         il->aux              = static_cast<u32>(args.size());
                         il->init_list.target = dty;
@@ -2994,7 +3011,9 @@ void parser_t::parse_local_decl(std::vector<decl_t*>& out) {
         if (!is_typedef && !is_func) {
             if (cpp_mode() && (reg->storage & sc_extern) == 0 && reg->type != nullptr
                 && reg->type->is_record() && reg->type->record != nullptr) {
-                m_sema.ensure_record_complete(reg->type->record, d.name_span);
+                record_decl_t* rrec = m_sema.ensure_record_complete(reg->type->record, d.name_span);
+                if ((reg->flags & decl_flag_frozen) == 0)
+                    reg->type = m_sema.types().qual_of(rrec->self_type, reg->type->quals);
             }
             if (match(tok_kind_t::eq)) {
                 reg->init = parse_initializer(is_auto_ty ? nullptr : reg->type);
@@ -4120,8 +4139,8 @@ expr_t* parser_t::parse_postfix_expr() {
                     if (is_arrow && rty->is_pointer())
                         rty = rty->pointee;
                     if (rty->is_record() && rty->record != nullptr) {
-                        m_sema.ensure_record_complete(rty->record, span_t{base->span.begin, cur().offset});
-                        if (rty->record->dtor == nullptr) {
+                        record_decl_t* drec = m_sema.ensure_record_complete(rty->record, span_t{base->span.begin, cur().offset});
+                        if (drec->dtor == nullptr) {
                             // ISO C++ [expr.call]/5: trivial destructor call still evaluates the object expression.
                             expr_t* noop       = m_sema.make_expr(expr_kind_t::cast, span_t{base->span.begin, cur().offset},
                                                                   m_sema.types().void_ty());
@@ -4518,8 +4537,9 @@ expr_t* parser_t::parse_primary_expr() {
         if (ty != nullptr && !ty->is_error() && (kind() == tok_kind_t::l_paren || kind() == tok_kind_t::l_brace)) {
             bool is_br = (kind() == tok_kind_t::l_brace);
             if (ty->is_record() && ty->record != nullptr) {
-                m_sema.ensure_record_complete(ty->record, span_t{start_off, cur().offset});
-                if (is_br && !ty->record->has_user_ctor) {
+                record_decl_t* trec = m_sema.ensure_record_complete(ty->record, span_t{start_off, cur().offset});
+                ty                  = m_sema.types().qual_of(trec->self_type, ty->quals);
+                if (is_br && !trec->has_user_ctor) {
                     expr_t* il = parse_init_list(ty);
                     il->kind   = expr_kind_t::compound_lit;
                     return il;
@@ -4909,8 +4929,9 @@ expr_t* parser_t::parse_primary_expr() {
                         parse_arg_list(args, close_k);
                         type_t* inst = deduce_class_template_ctad(td, args, span_t{start_off, cur().offset}, close_k == tok_kind_t::r_brace);
                         if (inst != nullptr && inst->is_record()) {
-                            m_sema.ensure_record_complete(inst->record);
-                            if (close_k == tok_kind_t::r_brace && !inst->record->has_user_ctor) {
+                            record_decl_t* irec = m_sema.ensure_record_complete(inst->record);
+                            inst                = irec->self_type;
+                            if (close_k == tok_kind_t::r_brace && !irec->has_user_ctor) {
                                 expr_t* il           = m_sema.make_expr(expr_kind_t::compound_lit,
                                                                         span_t{start_off, cur().offset},
                                                                         inst->record->self_type);
@@ -4936,7 +4957,7 @@ expr_t* parser_t::parse_primary_expr() {
                              && d->type->non_ref()->unq->is_record())
                         ctor_rec = d->type->non_ref()->unq->record;
                     if (ctor_rec != nullptr && (kind() == tok_kind_t::l_paren || kind() == tok_kind_t::l_brace)) {
-                        m_sema.ensure_record_complete(ctor_rec, lsp);
+                        ctor_rec = m_sema.ensure_record_complete(ctor_rec, lsp);
                         if (kind() == tok_kind_t::l_brace && !ctor_rec->has_user_ctor) {
                             expr_t* il = parse_init_list(ctor_rec->self_type);
                             il->kind   = expr_kind_t::compound_lit;
@@ -5271,8 +5292,9 @@ expr_t* parser_t::parse_primary_expr() {
                     if (inst != nullptr && (kind() == tok_kind_t::l_paren || kind() == tok_kind_t::l_brace)) {
                         bool is_br = (kind() == tok_kind_t::l_brace);
                         if (inst->is_record()) {
-                            m_sema.ensure_record_complete(inst->record, span_t{start_off, cur().offset});
-                            if (is_br && !inst->record->has_user_ctor) {
+                            record_decl_t* irec = m_sema.ensure_record_complete(inst->record, span_t{start_off, cur().offset});
+                            inst                = irec->self_type;
+                            if (is_br && !irec->has_user_ctor) {
                                 expr_t* il = parse_init_list(inst);
                                 il->kind   = expr_kind_t::compound_lit;
                                 return il;
@@ -5303,8 +5325,9 @@ expr_t* parser_t::parse_primary_expr() {
                     parse_arg_list(args, close_k);
                     type_t* inst = deduce_class_template_ctad(td, args, span_t{start_off, cur().offset}, close_k == tok_kind_t::r_brace);
                     if (inst != nullptr && inst->is_record()) {
-                        m_sema.ensure_record_complete(inst->record);
-                        if (is_br && !inst->record->has_user_ctor) {
+                        record_decl_t* irec = m_sema.ensure_record_complete(inst->record);
+                        inst                = irec->self_type;
+                        if (is_br && !irec->has_user_ctor) {
                             expr_t* il           = m_sema.make_expr(expr_kind_t::compound_lit,
                                                                     span_t{start_off, cur().offset},
                                                                     inst->record->self_type);
@@ -5387,8 +5410,10 @@ expr_t* parser_t::parse_primary_expr() {
                 decl_spec_t ds = parse_decl_specs();
                 type_t*     ty = ds.base_type;
                 bool        is_br = (kind() == tok_kind_t::l_brace);
-                if (ty->is_record() && ty->record != nullptr)
-                    m_sema.ensure_record_complete(ty->record, span_t{start_off, cur().offset});
+                if (ty->is_record() && ty->record != nullptr) {
+                    record_decl_t* trec = m_sema.ensure_record_complete(ty->record, span_t{start_off, cur().offset});
+                    ty                  = m_sema.types().qual_of(trec->self_type, ty->quals);
+                }
                 if (is_br && (ty->is_array() || (ty->is_record() && !ty->record->has_user_ctor))) {
                     expr_t* il = parse_init_list(ty);
                     if (ty->is_array() && (ty->flags & tyf_incomplete_array) != 0)

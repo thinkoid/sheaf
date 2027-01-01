@@ -19,46 +19,46 @@ sema_snapshot_t::~sema_snapshot_t() {
 
 namespace {
 
-void freeze_decl(decl_t* d, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept;
-void freeze_tmpl(template_decl_t* t, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept;
-void freeze_record(record_decl_t* r, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept;
+void freeze_decl(decl_t* d, type_system_t& ts) noexcept;
+void freeze_tmpl(template_decl_t* t, type_system_t& ts) noexcept;
+void freeze_record(record_decl_t* r, type_system_t& ts) noexcept;
 
-void freeze_enum(enum_decl_t* e, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept {
-    if (e == nullptr || !seen.insert(e).second)
+void freeze_enum(enum_decl_t* e, type_system_t& ts) noexcept {
+    if (e == nullptr || e->is_frozen)
         return;
     e->is_frozen = true;
     ts.mark_frozen_type(e->self_type);
     ts.mark_frozen_type(e->underlying);
 }
 
-void freeze_record(record_decl_t* r, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept {
-    if (r == nullptr || !seen.insert(r).second)
+void freeze_record(record_decl_t* r, type_system_t& ts) noexcept {
+    if (r == nullptr || r->is_frozen)
         return;
     r->is_frozen = true;
     ts.mark_frozen_type(r->self_type);
-    freeze_decl(r->self_decl, ts, seen);
+    freeze_decl(r->self_decl, ts);
     for (u32 i = 0u; i < r->field_count; ++i)
         ts.mark_frozen_type(r->fields[i].type);
     for (u32 i = 0u; i < r->base_count; ++i)
-        freeze_record(r->bases[i].base, ts, seen);
+        freeze_record(r->bases[i].base, ts);
     for (u32 i = 0u; i < r->method_count; ++i)
-        freeze_decl(r->methods[i], ts, seen);
+        freeze_decl(r->methods[i], ts);
     for (u32 i = 0u; i < r->static_member_count; ++i)
-        freeze_decl(r->static_members[i], ts, seen);
+        freeze_decl(r->static_members[i], ts);
     for (u32 i = 0u; i < r->nested_decl_count; ++i)
-        freeze_decl(r->nested_decls[i], ts, seen);
+        freeze_decl(r->nested_decls[i], ts);
     for (u32 i = 0u; i < r->friend_func_count; ++i)
-        freeze_decl(r->friend_funcs[i], ts, seen);
+        freeze_decl(r->friend_funcs[i], ts);
     for (u32 i = 0u; i < r->member_template_count; ++i)
-        freeze_tmpl(r->member_templates[i], ts, seen);
-    freeze_decl(r->dtor, ts, seen);
-    freeze_decl(r->default_ctor, ts, seen);
-    freeze_decl(r->copy_ctor, ts, seen);
-    freeze_decl(r->move_ctor, ts, seen);
-    freeze_decl(r->copy_assign, ts, seen);
-    freeze_decl(r->move_assign, ts, seen);
+        freeze_tmpl(r->member_templates[i], ts);
+    freeze_decl(r->dtor, ts);
+    freeze_decl(r->default_ctor, ts);
+    freeze_decl(r->copy_ctor, ts);
+    freeze_decl(r->move_ctor, ts);
+    freeze_decl(r->copy_assign, ts);
+    freeze_decl(r->move_assign, ts);
     if (r->tmpl_info != nullptr) {
-        freeze_tmpl(r->tmpl_info->primary, ts, seen);
+        freeze_tmpl(r->tmpl_info->primary, ts);
         for (u32 i = 0u; i < r->tmpl_info->arg_count; ++i) {
             if (r->tmpl_info->args[i].kind == tmpl_arg_kind_t::type_arg)
                 ts.mark_frozen_type(r->tmpl_info->args[i].type);
@@ -66,38 +66,38 @@ void freeze_record(record_decl_t* r, type_system_t& ts, std::unordered_set<const
     }
 }
 
-void freeze_decl(decl_t* d, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept {
+void freeze_decl(decl_t* d, type_system_t& ts) noexcept {
     for (; d != nullptr; d = d->next_overload) {
-        if (!seen.insert(d).second)
+        if ((d->flags & decl_flag_frozen) != 0)
             return;
         d->flags |= decl_flag_frozen;
         ts.mark_frozen_type(d->type);
         if (d->kind == decl_kind_t::record_decl) {
-            freeze_record(d->record, ts, seen);
+            freeze_record(d->record, ts);
         } else if (d->kind == decl_kind_t::enum_decl) {
-            freeze_enum(d->enm, ts, seen);
+            freeze_enum(d->enm, ts);
         } else if (d->kind == decl_kind_t::func_decl) {
             for (u32 i = 0u; i < d->fn.param_count; ++i)
-                freeze_decl(d->fn.params[i], ts, seen);
+                freeze_decl(d->fn.params[i], ts);
         } else if (d->kind == decl_kind_t::using_decl) {
-            freeze_decl(d->using_target, ts, seen);
+            freeze_decl(d->using_target, ts);
         } else if (d->kind == decl_kind_t::template_decl) {
-            freeze_tmpl(d->tmpl, ts, seen);
+            freeze_tmpl(d->tmpl, ts);
         } else if (d->kind == decl_kind_t::typedef_decl && d->type != nullptr) {
             type_t* u = d->type->non_ref()->unq;
             if (u->is_record())
-                freeze_record(u->record, ts, seen);
+                freeze_record(u->record, ts);
             else if (u->is_enum())
-                freeze_enum(u->enm, ts, seen);
+                freeze_enum(u->enm, ts);
         }
         if (d->tmpl_info != nullptr)
-            freeze_tmpl(d->tmpl_info->primary, ts, seen);
+            freeze_tmpl(d->tmpl_info->primary, ts);
     }
 }
 
-void freeze_tmpl(template_decl_t* t, type_system_t& ts, std::unordered_set<const void*>& seen) noexcept {
+void freeze_tmpl(template_decl_t* t, type_system_t& ts) noexcept {
     for (; t != nullptr; t = t->next_overload) {
-        if (!seen.insert(t).second)
+        if (t->is_frozen)
             return;
         t->is_frozen = true;
         for (template_inst_entry_t* e = t->insts; e != nullptr; e = e->next) {
@@ -105,15 +105,15 @@ void freeze_tmpl(template_decl_t* t, type_system_t& ts, std::unordered_set<const
             if (e->res_type != nullptr) {
                 type_t* u = e->res_type->non_ref()->unq;
                 if (u->is_record())
-                    freeze_record(u->record, ts, seen);
+                    freeze_record(u->record, ts);
                 else if (u->is_enum())
-                    freeze_enum(u->enm, ts, seen);
+                    freeze_enum(u->enm, ts);
             }
-            freeze_decl(e->res_decl, ts, seen);
+            freeze_decl(e->res_decl, ts);
         }
-        freeze_tmpl(t->ool_nested, ts, seen);
-        freeze_tmpl(t->ool_methods, ts, seen);
-        freeze_tmpl(t->ool_statics, ts, seen);
+        freeze_tmpl(t->ool_nested, ts);
+        freeze_tmpl(t->ool_methods, ts);
+        freeze_tmpl(t->ool_statics, ts);
     }
 }
 
@@ -202,7 +202,6 @@ std::shared_ptr<const sema_snapshot_t> build_sema_snapshot(
     }
     snap->prefix_toks[prefix_toks_in.size()] =
         token_t{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0};
-    link_snapshot_brackets(snap->prefix_toks);
 
     source_map_t  sm;
     diag_engine_t diag(sm);
@@ -221,66 +220,39 @@ std::shared_ptr<const sema_snapshot_t> build_sema_snapshot(
     std::unordered_set<const void*> ns_seen;
     collect_namespaces(snap->tu->global_ns, snap->all_namespaces, ns_seen);
 
-    // Eagerly complete tiny std iterator wrappers (`__wrap_iter<T*>`) referenced by completed
-    // container signatures (e.g. `vector<T>::begin()`) so consumer TUs don't bail out completing them.
-    {
-        sym_id_t s_wrap_iter = snap_interner.find("__wrap_iter");
-        if (s_wrap_iter != sym_invalid) {
-            std::vector<record_decl_t*> inc_recs;
-            for (record_decl_t* r : snap->tu->records) {
-                if (r != nullptr && !r->is_complete && r->name == s_wrap_iter
-                    && r->tmpl_info != nullptr && r->tmpl_info->primary != nullptr) {
-                    inc_recs.push_back(r);
-                }
-            }
-            for (record_decl_t* r : inc_recs) {
-                if (!r->is_complete)
-                    sema.ensure_record_complete(r, r->span);
-            }
-            if (diag.has_errors())
-                return nullptr;
-        }
-    }
-
-    // Re-collect namespaces in case eager completion created any.
-    snap->all_namespaces.clear();
-    ns_seen.clear();
-    collect_namespaces(snap->tu->global_ns, snap->all_namespaces, ns_seen);
-
     // Pre-materialize lazy record caches and self_decl before freezing arenas read-only.
     for (record_decl_t* r : snap->tu->records) {
         sema.ensure_self_decl(r);
         snap->tu->types.prebuild_record_indices(r);
     }
 
-    std::unordered_set<const void*> seen;
     for (record_decl_t* r : snap->tu->records)
-        freeze_record(r, snap->tu->types, seen);
+        freeze_record(r, snap->tu->types);
     for (decl_t* d : snap->tu->decls)
-        freeze_decl(d, snap->tu->types, seen);
+        freeze_decl(d, snap->tu->types);
     for (ns_decl_t* ns : snap->all_namespaces) {
         for (ns_member_t* m = ns->members; m != nullptr; m = m->next) {
-            freeze_decl(m->decl, snap->tu->types, seen);
-            freeze_tmpl(m->tmpl, snap->tu->types, seen);
+            freeze_decl(m->decl, snap->tu->types);
+            freeze_tmpl(m->tmpl, snap->tu->types);
         }
         if (ns->hash_slots != nullptr) {
             for (u32 i = 0u; i < ns->hash_cap; ++i) {
-                freeze_decl(ns->hash_slots[i].decl, snap->tu->types, seen);
-                freeze_tmpl(ns->hash_slots[i].tmpl, snap->tu->types, seen);
+                freeze_decl(ns->hash_slots[i].decl, snap->tu->types);
+                freeze_tmpl(ns->hash_slots[i].tmpl, snap->tu->types);
             }
         }
     }
 
     sema.capture_snapshot_state(*snap);
     for (const auto& [sym, d] : snap->file_ord_decls)
-        freeze_decl(d, snap->tu->types, seen);
+        freeze_decl(d, snap->tu->types);
     for (const auto& [sym, d] : snap->file_tag_decls)
-        freeze_decl(d, snap->tu->types, seen);
+        freeze_decl(d, snap->tu->types);
     for (decl_t* d : snap->pending_lazy_methods)
-        freeze_decl(d, snap->tu->types, seen);
+        freeze_decl(d, snap->tu->types);
     for (const auto& p : snap->pending_func_tmpls) {
-        freeze_decl(p.fn, snap->tu->types, seen);
-        freeze_tmpl(p.tmpl, snap->tu->types, seen);
+        freeze_decl(p.fn, snap->tu->types);
+        freeze_tmpl(p.tmpl, snap->tu->types);
     }
 
     snap->tu->types.mark_all_frozen_types();

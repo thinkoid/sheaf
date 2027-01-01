@@ -237,7 +237,50 @@ AArch64 `-O0`, cross-target `--target=x86_64 -O2`, and `-j0 == -j1 ==
 | Self-hosted `stage2/xf -j0 -O2` CPU (`u / s`) | `41.15 s` (`33.12 / 8.03`) | `31.77 s` (`31.19 / 0.59`) | **`-23%` CPU (`-93%` sys)** |
 | Self-hosted `stage2/xf -j0 -O2` peak RSS | `9,502 MB` | `1,218 MB` | **`-87%` (aligned with `build/xf`)** |
 
-### 4.3 Remaining Follow-Up Headroom
+### 4.3 Stage E2 Results (Frozen CoW `sema_snapshot_t`, `.xfi` v4 Precompile, & Scalar IR Passes)
 
-1. **Stage E2 — Pre-Parsed Stdlib Sema Snapshot / `.xfi` v4**: parsing all 36 `libc++` headers once takes `34.6 ms` (`~1.1 s` across 32 TUs), while the remaining `~2.7 s` of `parse+sema` is per-TU template instantiation (`std::vector`, `std::unordered_map`, `std::string`, SFINAE/overload resolution). A copy-on-write frozen stdlib Sema layer (and cross-TU Sema template instantiation sharing) remains open as the next step toward `>= 15,000 LOC/CPU-s`.
-2. **`stage2/xf` scalar optimization gap (`31.2 s` vs GCC `9.4 s` user)**: Stage D closed the `9.5 GB` RSS leak and cut `stage2/xf` wall time `2.26x` (`7.89 -> 3.49 s`), while reaching `<= 1.5x` GCC user CPU requires register-pressure-aware inlining/CSE, empty-loop deletion (e.g. trivial-dtor `~vector` loops), and tail-recursion-to-loop lowering (`fib`).
+Verified under GCC 16 (`debugoptimized`, 24/24 tests, 0 warnings), Clang 23
+(`address,undefined` + `XF_VERIFY_MEMO=1` + `mprotect(PROT_READ)` + `-Dwerror=true`,
+24/24 tests, 0 warnings), and 3-stage self-hosting (`stage2 == stage3`, `0/33`
+`.o` diffs and byte-identical `7,873,072 B` linked binary at `-O2`; codebase
+`33` TUs / `66,966` LOC).
+
+#### Implemented in Stage E2
+- **Frozen CoW `sema_snapshot_t` & `.xfi` v4 (`sema_snapshot.hh/.cc`, `type.hh/.cc`, `ast.hh`, `sema.hh/.cc`, `cxx_sema.cc`, `parser.cc`, `cxx_parser.cc`, `template.cc`, `mangle.cc`, `constexpr.cc`, `interner.cc`, `lower.cc/.hh`, `abi.hh/.cc`, `main.cc`)**:
+  - `.xfi` v4 precompiled stdlib token + replay image (`--precompile`) and disk-header PP replay.
+  - Copy-on-write completion for frozen incomplete classes, enums, and deferred class templates (`m_frozen_rec_defs` / `m_frozen_enum_defs`, `frozen_orig`, `resolve_record`/`resolve_type`), frozen `decl_t` side-tables (`fn_type`, `decl_storage`, `record_default_ctor`), frozen overload/template-chain extension, `ool_statics`/`ool_methods` local+frozen lookup, canonical mangling across frozen/mutable record pairs, cloning of frozen default-argument `init_list` nodes before mutation, and fast base-slot copying in `interner_t::export_image()`.
+  - Eliminated all snapshot bailouts across all 33 TUs (`0` bailouts in `-j1`, `-j0`, cold `--daemon`, and warm `--daemon`; `0/33` `.o` diffs vs `--no-sema-snapshot` in every mode; hardware-enforced `mprotect(PROT_READ)` under `XF_VERIFY_MEMO=1`).
+- **Scalar IR optimization passes (`include/xf/ir/opt.hh`, `src/ir/opt.cc`)**:
+  - **Empty countable loop deletion (`run_empty_loop_elim`)**: deletes side-effect-free natural loops with a proven monotonic integer/pointer induction variable (`i < n`, `p != end` with `add`/`sub`/`gep_bytes` constant step) and no escaping SSA values (collapses trivial-dtor `~vector` / empty loops to 2 instructions).
+  - **Tail-recursion-to-loop lowering (`run_tail_rec_elim`)**: lowers both direct self-tail-recursion (`gcd`, tail-recursive `fact`) and associative-accumulator integer self-recursion (`fact(n) = n * fact(n-1)`, `fib(n) = fib(n-1) + fib(n-2)`, including ternary `phi; ret` merges) into entry-split header loops with no escaping allocas.
+  - **Register-pressure-aware GVN, LICM, and inlining**: keeps cheap small immediates (`const_int`, `const_null`) and addressing-mode `gep_bytes` local across calls/loops so backend immediate and `[base, #imm]` folding fire without spilling; caps LICM hoisting by live-in + header-phi GP/FP register pressure; scales caller inlining `growth_budget` and cold-site callee limits by caller size/alloca pressure while preserving hot loop inlining.
+
+#### Measured Stage E2 Throughput & Runtime (`33` TUs, `66,966` LOC, `--image libcxx_v4.xfi`)
+
+| Workload / Mode | Wall | CPU (`user / sys`) | LOC/CPU-s | Peak RSS | Notes |
+|---|---:|---:|---:|---:|---|
+| `build/xf -j1 -O0` (`--no-sema-snapshot`) | `8.206 s` | `8.39 s` (`8.06 / 0.33`) | `7,984` | `794 MB` | — |
+| `build/xf -j1 -O0` (snapshot ON) | `7.519 s` | `7.67 s` (`7.25 / 0.42`) | `8,728` | `970 MB` | **`-8.4%` wall / `-8.6%` CPU**, `0` bailouts, `0/33` diffs |
+| `build/xf -j1 -O2` (`--no-sema-snapshot`) | `8.343 s` | `10.99 s` (`10.05 / 0.94`) | `6,095` | `800 MB` | — |
+| `build/xf -j1 -O2` (snapshot ON) | `8.300 s` | `10.92 s` (`9.97 / 0.95`) | `6,133` | `982 MB` | Net win, `0` bailouts, `0/33` diffs |
+| `build/xf -j0 -O0` (snapshot ON) | `1.511 s` | `10.44 s` (`9.57 / 0.87`) | `6,415` | `1,986 MB` | `-2.3%` CPU vs OFF (`10.69 s`), `0/33` diffs |
+| `build/xf -j0 -O2` (snapshot ON) | `1.750 s` | `12.58 s` (`11.75 / 0.84`) | `5,322` | `1,891 MB` | `-2.3%` CPU vs OFF (`12.88 s`), `0/33` diffs |
+| `build/xf --daemon -O0` (33 seq clients) | `7.342 s` warm | — | — | — | Cold `9.421 s` -> warm **`7.342 s`** (`-22%`), `33` hits, `0` bailouts, `0/33` diffs |
+| `build/xf --daemon -O2` (33 seq clients) | `7.480 s` warm | — | — | — | Cold `9.831 s` -> warm **`7.480 s`** (`-24%`, `-10%` vs `-j1`), `0` bailouts, `0/33` diffs |
+| Self-hosted `stage2/xf -j0 -O2` | `4.156 s` | `34.99 s` (`34.12 / 0.87`) | `1,914` | `1,905 MB` | `stage2 == stage3` byte-identical (`7,873,072 B`, `0/33` `.o` diffs) |
+
+#### Generated-Code Kernels (`-O2`, ms, best of 3; bit-for-bit match vs `xf --backend=llvm -O2` & `clang++ -O2 -ffp-contract=off`)
+
+| Kernel | `xf --backend=native -O2` | `xf --backend=llvm -O2` | `clang++ -O2` | Ratio vs Clang | Delta vs `653d038` |
+|---|---:|---:|---:|---:|---|
+| `fib(38)` | **`112.38`** | `94.11` | `93.83` | **`1.20x`** | **`-48%`** (`216.6 -> 112.4 ms`, tail-rec-to-loop) |
+| `sieve(2M)` | `8.71` | `1.91` | `2.12` | `4.11x` | `vector<u8>` inner-loop bounds/LICM follow-up |
+| `matmul(256)` | `13.34` | `6.71` | `2.34` | `5.70x` | Scalar vs NEON auto-vectorized |
+| `qsort(200k)` | **`11.39`** | `9.13` | `9.22` | **`1.24x`** | **`-16%`** (`13.5 -> 11.4 ms`) |
+| `nbody(400k)` | **`19.16`** | `17.20` | `16.85` | **`1.14x`** | Bit-for-bit vs `-ffp-contract=off` |
+| `switch(20M)` | **`40.76`** | `30.04` | `29.36` | **`1.39x`** | **`-13%`** (`46.9 -> 40.8 ms`) |
+
+### 4.4 Remaining Follow-Up Headroom
+
+1. **Cross-TU Sema template sharing & `.xfi` disk-persisted Sema**: in-memory frozen CoW `sema_snapshot_t` eliminates bailouts (`0` across 33 TUs) and saves `-8.4%` at `-j1 -O0` and `-22%` to `-24%` in warm `--daemon` mode, while cold single-TU invocations and cross-header template instantiations (`std::vector`, `std::unordered_map`, `std::string`) remain per-TU.
+2. **Backend/loop codegen gap on `stage2/xf` and `sieve(2M)`**: `fib(38)` (`1.20x`), `qsort(200k)` (`1.24x`), `nbody(400k)` (`1.14x`), and `switch(20M)` (`1.39x`) are now close to `clang++ -O2`; remaining `stage2/xf` CPU gap (`34.1 s` vs `11.8 s` `build/xf` user) and `sieve(2M)` (`8.71` vs `2.12 ms`) point to loop-invariant load hoisting / alias-aware LICM, loop-strength reduction (induction-variable GEP folding), and register allocator live-range splitting around calls.
