@@ -66,7 +66,7 @@ private:
     void             grow_overlay();
 
     interner_base_view_t m_base{};
-    arena_t              m_strings;
+    arena_t              m_strings{64u * 1024u};
     std::vector<entry_t> m_entries;
     std::vector<u64>     m_slots;
     u32                  m_slot_mask = 0;

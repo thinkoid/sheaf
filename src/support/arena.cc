@@ -10,7 +10,7 @@ namespace xf {
 namespace {
 
 // Bounded thread-safe free list of 2 MiB hugepage-aligned chunks recycled across TUs.
-constexpr std::size_t g_chunk_pool_max = 192u; // up to 384 MiB across worker threads
+constexpr std::size_t g_chunk_pool_max = 64u; // up to 128 MiB across worker threads
 
 std::mutex               g_chunk_pool_mu;
 arena_t::chunk_header_t* g_chunk_pool_head  = nullptr;

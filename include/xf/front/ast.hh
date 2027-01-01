@@ -561,16 +561,16 @@ struct decl_t {
 
     struct fn_decl_data_t {
         decl_t**           params;
-        u32                param_count;
         stmt_t*            body;
         expr_t**           default_args;
         ctor_init_t*       ctor_inits;
+        lazy_method_env_t* lazy_env;
+        u32                param_count;
         u32                ctor_init_count;
         u32                body_tok_start;
         u32                body_tok_end;
         u32                init_tok_start;
         u32                init_tok_end;
-        lazy_method_env_t* lazy_env;
     };
 
     union {

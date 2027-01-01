@@ -34,6 +34,9 @@ std::string parent_dir(const std::string& path) {
     return ".";
 }
 
+std::shared_ptr<shared_pp_cache_t::xfi_replay_t>
+decode_one_pp_replay(const shared_pp_cache_t::lazy_replay_entry_t& ent);
+
 std::string normalize_path(const std::filesystem::path& p) {
     std::error_code       ec;
     std::filesystem::path can = std::filesystem::weakly_canonical(p, ec);
@@ -2022,6 +2025,8 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             && m_cfg.shared_cache != nullptr && rh.image_name_sym != sym_invalid) {
             u64 rkey = hash_u64(m_clean_state_hash ^ (static_cast<u64>(rh.image_name_sym) * 0x9e3779b97f4a7c15ULL));
             std::shared_ptr<const shared_pp_cache_t::xfi_replay_t> cached;
+            shared_pp_cache_t::lazy_replay_entry_t                 lazy_ent{};
+            bool                                                   has_lazy = false;
             {
                 std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
                 auto rit = m_cfg.shared_cache->xfi_replays.find(rkey);
@@ -2029,11 +2034,29 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                     && rit->second->state_hash == m_clean_state_hash
                     && rit->second->header_sym == rh.image_name_sym) {
                     cached = rit->second;
+                } else if (!m_cfg.shared_cache->lazy_xfi_replays.empty()) {
+                    auto lit = m_cfg.shared_cache->lazy_xfi_replays.find(rkey);
+                    if (lit != m_cfg.shared_cache->lazy_xfi_replays.end()
+                        && lit->second.state_hash == m_clean_state_hash
+                        && lit->second.header_sym == rh.image_name_sym) {
+                        lazy_ent = lit->second;
+                        has_lazy = true;
+                    }
+                }
+            }
+            if (cached == nullptr && has_lazy) {
+                auto decoded = decode_one_pp_replay(lazy_ent);
+                if (decoded != nullptr) {
+                    std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+                    auto [it, ins] = m_cfg.shared_cache->xfi_replays.emplace(rkey, std::move(decoded));
+                    m_cfg.shared_cache->lazy_xfi_replays.erase(rkey);
+                    cached = it->second;
                 }
             }
             if (cached != nullptr) {
                 m_cfg.shared_cache->xfi_replay_hits.fetch_add(1u, std::memory_order_relaxed);
-                u32                   base_lim = cached->base_lim;
+                const std::span<const token_t> ctoks    = cached->token_span();
+                u32                            base_lim = cached->base_lim;
                 std::vector<sym_id_t> sym_remap(cached->extra_syms.size(), sym_invalid);
                 for (std::size_t k = 0u; k < cached->extra_syms.size(); ++k)
                     sym_remap[k] = m_interner.intern(cached->extra_syms[k]);
@@ -2055,11 +2078,11 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 --m_include_depth;
                 clear_child_emitted_depth();
                 m_in_system_header = false;
-                assert(out.size() - out_before == cached->tokens.size()
+                assert(out.size() - out_before == ctoks.size()
                        && "XF_VERIFY_MEMO: .xfi replay token count mismatch");
-                for (std::size_t k = 0u; k < cached->tokens.size(); ++k) {
+                for (std::size_t k = 0u; k < ctoks.size(); ++k) {
                     const token_t& a = out[out_before + k];
-                    const token_t& b = cached->tokens[k];
+                    const token_t& b = ctoks[k];
                     assert(a.kind == b.kind && a.flags == b.flags && a.len == b.len
                            && a.sym == map_sym(b.sym)
                            && "XF_VERIFY_MEMO: .xfi replay token content mismatch");
@@ -2078,7 +2101,7 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
                 return;
 #else
                 std::size_t old_sz = out.size();
-                out.insert(out.end(), cached->tokens.begin(), cached->tokens.end());
+                out.insert(out.end(), ctoks.begin(), ctoks.end());
                 if (!sym_remap.empty()) {
                     for (std::size_t k = old_sz; k < out.size(); ++k) {
                         if (out[k].sym > base_lim)
@@ -2126,19 +2149,24 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
 #endif
             }
 
-            // Cache miss: record tokens + macro/pragma_once deltas during fresh expansion.
+            // Cache miss: only record tokens + macro/pragma_once deltas when reusable by another TU/client.
             m_cfg.shared_cache->xfi_replay_misses.fetch_add(1u, std::memory_order_relaxed);
+            const u64   next_chain   = hash_u64(m_prefix_chain_hash ^ img_step_hash);
+            const bool  want_record  = m_cfg.shared_cache->enable_xfi_record
+                                    && m_cfg.shared_cache->should_record_chain(next_chain);
             std::size_t out_before   = out.size();
             u64         hits_before  = m_image_hits;
             u64         skips_before = m_guard_skips;
             u64         state_before = m_clean_state_hash;
-            m_rec_replay             = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
-            m_rec_replay->state_hash = state_before;
-            m_rec_replay->header_sym = rh.image_name_sym;
-            m_rec_replay->base_lim   = m_interner.base_size();
-            m_recording_replay       = true;
-            m_replay_tainted         = false;
-            m_replay_fatal           = false;
+            if (want_record) {
+                m_rec_replay             = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
+                m_rec_replay->state_hash = state_before;
+                m_rec_replay->header_sym = rh.image_name_sym;
+                m_rec_replay->base_lim   = m_interner.base_size();
+                m_recording_replay       = true;
+                m_replay_tainted         = false;
+                m_replay_fatal           = false;
+            }
 
             ++m_image_hits;
             active_file_t child;
@@ -2152,55 +2180,58 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             --m_include_depth;
             clear_child_emitted_depth();
             m_in_system_header = false;
-            m_recording_replay = false;
-
-            if (m_diag.has_errors() || m_stdlib_state_dirty || m_replay_fatal) {
-                m_replay_tainted  = true;
-                m_clean_prefix_ok = false;
-            }
-            if (!m_replay_tainted) {
-                u32                                base_lim = m_rec_replay->base_lim;
-                std::unordered_map<sym_id_t, sym_id_t> local_to_canon;
-                auto canon_sym = [&](sym_id_t s) -> sym_id_t {
-                    if (s == sym_invalid || s <= base_lim)
-                        return s;
-                    auto it = local_to_canon.find(s);
-                    if (it != local_to_canon.end())
-                        return it->second;
-                    sym_id_t ns = static_cast<sym_id_t>(base_lim + 1u + m_rec_replay->extra_syms.size());
-                    m_rec_replay->extra_syms.emplace_back(m_interner.view(s));
-                    local_to_canon.emplace(s, ns);
-                    return ns;
-                };
-                m_rec_replay->tokens.assign(out.begin() + static_cast<std::ptrdiff_t>(out_before), out.end());
-                for (token_t& t : m_rec_replay->tokens) {
-                    t.aux    = 0u;
-                    t.offset = 0u;
-                    if (t.sym > base_lim)
-                        t.sym = canon_sym(t.sym);
+            if (want_record) {
+                m_recording_replay = false;
+                if (m_diag.has_errors() || m_stdlib_state_dirty || m_replay_fatal) {
+                    m_replay_tainted  = true;
+                    m_clean_prefix_ok = false;
                 }
-                for (auto& md : m_rec_replay->macros) {
-                    md.name = canon_sym(md.name);
-                    if (!md.is_undef) {
-                        md.def.name     = md.name;
-                        md.def.va_param = canon_sym(md.def.va_param);
-                        for (sym_id_t& p : md.def.params)
-                            p = canon_sym(p);
-                        for (token_t& t : md.def.body) {
-                            t.offset = 0u;
-                            if (t.sym > base_lim)
-                                t.sym = canon_sym(t.sym);
+                if (!m_replay_tainted) {
+                    u32                                    base_lim = m_rec_replay->base_lim;
+                    std::unordered_map<sym_id_t, sym_id_t> local_to_canon;
+                    auto canon_sym = [&](sym_id_t s) -> sym_id_t {
+                        if (s == sym_invalid || s <= base_lim)
+                            return s;
+                        auto it = local_to_canon.find(s);
+                        if (it != local_to_canon.end())
+                            return it->second;
+                        sym_id_t ns = static_cast<sym_id_t>(base_lim + 1u + m_rec_replay->extra_syms.size());
+                        m_rec_replay->extra_syms.emplace_back(m_interner.view(s));
+                        local_to_canon.emplace(s, ns);
+                        return ns;
+                    };
+                    m_rec_replay->tokens.assign(out.begin() + static_cast<std::ptrdiff_t>(out_before), out.end());
+                    for (token_t& t : m_rec_replay->tokens) {
+                        t.aux    = 0u;
+                        t.offset = 0u;
+                        if (t.sym > base_lim)
+                            t.sym = canon_sym(t.sym);
+                    }
+                    for (auto& md : m_rec_replay->macros) {
+                        md.name = canon_sym(md.name);
+                        if (!md.is_undef) {
+                            md.def.name     = md.name;
+                            md.def.va_param = canon_sym(md.def.va_param);
+                            for (sym_id_t& p : md.def.params)
+                                p = canon_sym(p);
+                            for (token_t& t : md.def.body) {
+                                t.offset = 0u;
+                                if (t.sym > base_lim)
+                                    t.sym = canon_sym(t.sym);
+                            }
                         }
                     }
+                    for (sym_id_t& ps : m_rec_replay->pragma_once)
+                        ps = canon_sym(ps);
+                    m_rec_replay->image_hits  = m_image_hits - hits_before;
+                    m_rec_replay->guard_skips = m_guard_skips - skips_before;
+                    std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
+                    m_cfg.shared_cache->xfi_replays.emplace(rkey, m_rec_replay);
                 }
-                for (sym_id_t& ps : m_rec_replay->pragma_once)
-                    ps = canon_sym(ps);
-                m_rec_replay->image_hits  = m_image_hits - hits_before;
-                m_rec_replay->guard_skips = m_guard_skips - skips_before;
-                std::lock_guard<std::mutex> lk(m_cfg.shared_cache->mu);
-                m_cfg.shared_cache->xfi_replays.emplace(rkey, m_rec_replay);
+                m_rec_replay.reset();
+            } else if (m_diag.has_errors() || m_stdlib_state_dirty || m_replay_fatal) {
+                m_clean_prefix_ok = false;
             }
-            m_rec_replay.reset();
             if (m_clean_prefix_ok) {
                 m_clean_state_hash = hash_u64(
                     state_before ^ (static_cast<u64>(rh.image_name_sym) + 0x517cc1b727220a95ULL));
@@ -2388,20 +2419,23 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
 #endif
         }
 
-        // Cache miss: record full expansion of this outermost disk header.
+        // Cache miss: only record full expansion of this outermost disk header when shared by >= 2 TUs (or daemon).
         m_cfg.shared_cache->disk_replay_misses.fetch_add(1u, std::memory_order_relaxed);
-        std::size_t out_before   = out.size();
-        u64         hits_before  = m_image_hits;
-        u64         skips_before = m_guard_skips;
-        u64         state_before = m_clean_state_hash;
-        m_rec_replay             = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
-        m_rec_replay->state_hash = state_before;
-        m_rec_replay->disk_path  = rh.path;
-        m_rec_replay->base_lim   = m_interner.base_size();
-        m_rec_out_before         = out_before;
-        m_recording_replay       = true;
-        m_replay_tainted         = false;
-        m_replay_fatal           = false;
+        const bool  want_disk_record = m_cfg.shared_cache->should_record_top_disk(rh.path);
+        std::size_t out_before       = out.size();
+        u64         hits_before      = m_image_hits;
+        u64         skips_before     = m_guard_skips;
+        u64         state_before     = m_clean_state_hash;
+        if (want_disk_record) {
+            m_rec_replay             = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
+            m_rec_replay->state_hash = state_before;
+            m_rec_replay->disk_path  = rh.path;
+            m_rec_replay->base_lim   = m_interner.base_size();
+            m_rec_out_before         = out_before;
+            m_recording_replay       = true;
+            m_replay_tainted         = false;
+            m_replay_fatal           = false;
+        }
 
         file_id_t rfid = file_invalid;
         {
@@ -2476,7 +2510,8 @@ void preprocessor_t::handle_include(std::span<const token_t> args,
             }
         }
         m_recording_replay = false;
-        if (!m_replay_tainted) {
+        if (want_disk_record && !m_replay_tainted && m_rec_replay != nullptr
+            && m_cfg.shared_cache->should_record_chain(m_prefix_chain_hash)) {
             u32                                    base_lim = m_rec_replay->base_lim;
             std::unordered_map<sym_id_t, sym_id_t> local_to_canon;
             auto canon_sym = [&](sym_id_t s) -> sym_id_t {
@@ -3175,10 +3210,36 @@ std::string format_preprocessed(std::span<const token_t> tokens, const interner_
 
 namespace {
 
+constexpr u64 k_precompile_seed  = 0x5846493450524543ULL;
+constexpr u64 k_replay_dir_magic = 0x5846524944583031ULL;
+
+struct replay_dir_hdr_t {
+    u64 magic    = 0u;
+    u32 count    = 0u;
+    u32 reserved = 0u;
+};
+
+static_assert(sizeof(replay_dir_hdr_t) == 16);
+
+struct replay_dir_entry_t {
+    u64      orig_state  = 0u;
+    sym_id_t header_sym  = sym_invalid;
+    u32      reserved    = 0u;
+    u64      byte_offset = 0u;
+    u64      byte_size   = 0u;
+};
+
+static_assert(sizeof(replay_dir_entry_t) == 32);
+
 template <typename T>
 void put_pod(std::vector<u8>& buf, const T& v) {
     const auto* p = reinterpret_cast<const u8*>(&v);
     buf.insert(buf.end(), p, p + sizeof(T));
+}
+
+void pad8(std::vector<u8>& buf) {
+    while ((buf.size() & 7u) != 0u)
+        buf.push_back(0u);
 }
 
 void put_str(std::vector<u8>& buf, std::string_view sv) {
@@ -3207,15 +3268,164 @@ bool get_str(std::span<const u8> blob, std::size_t& off, std::string& out) {
     return true;
 }
 
+bool skip_str(std::span<const u8> blob, std::size_t& off) noexcept {
+    u32 n = 0u;
+    if (!get_pod(blob, off, n) || off + n > blob.size())
+        return false;
+    off += n;
+    return true;
+}
+
+std::shared_ptr<shared_pp_cache_t::xfi_replay_t>
+decode_one_pp_replay(const shared_pp_cache_t::lazy_replay_entry_t& ent) {
+    std::span<const u8> blob       = ent.entry_blob;
+    std::size_t         off        = 0u;
+    auto                rep        = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
+    u64                 orig_state = 0u;
+    if (!get_pod(blob, off, orig_state) || !get_pod(blob, off, rep->header_sym)
+        || !get_pod(blob, off, rep->base_lim) || !get_pod(blob, off, rep->image_hits)
+        || !get_pod(blob, off, rep->guard_skips)) {
+        return nullptr;
+    }
+    rep->state_hash = ent.state_hash;
+
+    u32 n_extra = 0u;
+    if (!get_pod(blob, off, n_extra))
+        return nullptr;
+    rep->extra_syms.resize(n_extra);
+    for (u32 i = 0u; i < n_extra; ++i) {
+        if (!get_str(blob, off, rep->extra_syms[i]))
+            return nullptr;
+    }
+
+    if (ent.aligned_tokens) {
+        off        = (off + 7u) & ~std::size_t{7};
+        u32 n_toks = 0u;
+        u32 pad    = 0u;
+        if (!get_pod(blob, off, n_toks) || !get_pod(blob, off, pad)
+            || off + static_cast<std::size_t>(n_toks) * sizeof(token_t) > blob.size()) {
+            return nullptr;
+        }
+        if (n_toks > 0u) {
+            const u8* tp = blob.data() + off;
+            if ((reinterpret_cast<std::uintptr_t>(tp) % alignof(token_t)) == 0u) {
+                rep->mmap_tokens = std::span<const token_t>(reinterpret_cast<const token_t*>(tp), n_toks);
+            } else {
+                rep->tokens.resize(n_toks);
+                std::memcpy(rep->tokens.data(), tp, static_cast<std::size_t>(n_toks) * sizeof(token_t));
+            }
+            off += static_cast<std::size_t>(n_toks) * sizeof(token_t);
+        }
+    } else {
+        u32 n_toks = 0u;
+        if (!get_pod(blob, off, n_toks)
+            || off + static_cast<std::size_t>(n_toks) * sizeof(token_t) > blob.size()) {
+            return nullptr;
+        }
+        rep->tokens.resize(n_toks);
+        if (n_toks > 0u) {
+            std::memcpy(rep->tokens.data(), blob.data() + off,
+                        static_cast<std::size_t>(n_toks) * sizeof(token_t));
+            off += static_cast<std::size_t>(n_toks) * sizeof(token_t);
+        }
+    }
+
+    u32 n_macs = 0u;
+    if (!get_pod(blob, off, n_macs))
+        return nullptr;
+    rep->macros.resize(n_macs);
+    for (u32 i = 0u; i < n_macs; ++i) {
+        auto& md    = rep->macros[i];
+        u8    flags = 0u;
+        if (!get_pod(blob, off, flags) || !get_pod(blob, off, md.name))
+            return nullptr;
+        md.is_undef = (flags & 1u) != 0u;
+        if (!md.is_undef) {
+            md.def.name               = md.name;
+            md.def.is_func_like       = (flags & 2u) != 0u;
+            md.def.is_variadic        = (flags & 4u) != 0u;
+            md.def.has_hash_hash      = (flags & 8u) != 0u;
+            md.def.has_pragma_op      = (flags & 16u) != 0u;
+            md.def.body_all_non_ident = (flags & 32u) != 0u;
+            u32 np = 0u;
+            if (!get_pod(blob, off, md.def.va_param) || !get_pod(blob, off, np)
+                || off + static_cast<std::size_t>(np) * sizeof(sym_id_t) > blob.size()) {
+                return nullptr;
+            }
+            md.def.params.resize(np);
+            if (np > 0u) {
+                std::memcpy(md.def.params.data(), blob.data() + off,
+                            static_cast<std::size_t>(np) * sizeof(sym_id_t));
+                off += static_cast<std::size_t>(np) * sizeof(sym_id_t);
+            }
+            u32 nb = 0u;
+            if (!get_pod(blob, off, nb)
+                || off + static_cast<std::size_t>(nb) * sizeof(token_t) > blob.size()) {
+                return nullptr;
+            }
+            md.def.body.resize(nb);
+            if (nb > 0u) {
+                std::memcpy(md.def.body.data(), blob.data() + off,
+                            static_cast<std::size_t>(nb) * sizeof(token_t));
+                off += static_cast<std::size_t>(nb) * sizeof(token_t);
+            }
+        }
+    }
+
+    u32 n_po = 0u;
+    if (!get_pod(blob, off, n_po) || off + static_cast<std::size_t>(n_po) * sizeof(sym_id_t) > blob.size())
+        return nullptr;
+    rep->pragma_once.resize(n_po);
+    if (n_po > 0u) {
+        std::memcpy(rep->pragma_once.data(), blob.data() + off,
+                    static_cast<std::size_t>(n_po) * sizeof(sym_id_t));
+        off += static_cast<std::size_t>(n_po) * sizeof(sym_id_t);
+    }
+
+    u32 n_pop = 0u;
+    if (!get_pod(blob, off, n_pop))
+        return nullptr;
+    rep->pragma_once_paths.resize(n_pop);
+    for (u32 i = 0u; i < n_pop; ++i) {
+        if (!get_str(blob, off, rep->pragma_once_paths[i]))
+            return nullptr;
+    }
+
+    return rep;
+}
+
 } // namespace
 
 std::vector<u8> serialize_pp_replays(const shared_pp_cache_t& cache, u32& out_count) {
-    std::vector<u8> buf;
-    out_count = 0u;
+    std::vector<const shared_pp_cache_t::xfi_replay_t*> reps;
+    reps.reserve(cache.xfi_replays.size());
     for (const auto& [rkey, rep] : cache.xfi_replays) {
         (void)rkey;
         if (rep == nullptr || !rep->disk_path.empty() || rep->header_sym == sym_invalid)
             continue;
+        reps.push_back(rep.get());
+    }
+    std::sort(reps.begin(), reps.end(), [](const auto* a, const auto* b) {
+        return (a->state_hash != b->state_hash) ? (a->state_hash < b->state_hash)
+                                                : (a->header_sym < b->header_sym);
+    });
+
+    out_count = static_cast<u32>(reps.size());
+    if (reps.empty())
+        return {};
+
+    std::vector<u8>  buf;
+    replay_dir_hdr_t hdr{k_replay_dir_magic, out_count, 0u};
+    put_pod(buf, hdr);
+    const std::size_t dir_off = buf.size();
+    buf.resize(dir_off + static_cast<std::size_t>(out_count) * sizeof(replay_dir_entry_t), 0u);
+
+    std::vector<replay_dir_entry_t> dir(out_count);
+    for (u32 idx = 0u; idx < out_count; ++idx) {
+        const auto* rep = reps[idx];
+        pad8(buf);
+        const std::size_t entry_start = buf.size();
+
         put_pod(buf, rep->state_hash);
         put_pod(buf, rep->header_sym);
         put_pod(buf, rep->base_lim);
@@ -3227,10 +3437,15 @@ std::vector<u8> serialize_pp_replays(const shared_pp_cache_t& cache, u32& out_co
         for (const std::string& s : rep->extra_syms)
             put_str(buf, s);
 
-        u32 n_toks = static_cast<u32>(rep->tokens.size());
+        // Align token payload to 8 bytes so readers can zero-copy span directly from mmap.
+        pad8(buf);
+        const std::span<const token_t> rtoks  = rep->token_span();
+        u32                            n_toks = static_cast<u32>(rtoks.size());
+        u32                            zpad   = 0u;
         put_pod(buf, n_toks);
+        put_pod(buf, zpad);
         if (n_toks > 0u) {
-            const auto* tp = reinterpret_cast<const u8*>(rep->tokens.data());
+            const auto* tp = reinterpret_cast<const u8*>(rtoks.data());
             buf.insert(buf.end(), tp, tp + static_cast<std::size_t>(n_toks) * sizeof(token_t));
         }
 
@@ -3274,93 +3489,115 @@ std::vector<u8> serialize_pp_replays(const shared_pp_cache_t& cache, u32& out_co
         for (const std::string& p : rep->pragma_once_paths)
             put_str(buf, p);
 
-        ++out_count;
+        dir[idx] = replay_dir_entry_t{
+            rep->state_hash,
+            rep->header_sym,
+            0u,
+            static_cast<u64>(entry_start),
+            static_cast<u64>(buf.size() - entry_start),
+        };
     }
 
+    std::memcpy(buf.data() + dir_off, dir.data(), dir.size() * sizeof(replay_dir_entry_t));
     return buf;
 }
 
 u32 hydrate_pp_replays(std::span<const u8> blob, u64 target_seed, shared_pp_cache_t& cache) {
     if (blob.empty())
         return 0u;
-    std::size_t off    = 0u;
-    u32         loaded = 0u;
+
+    u32 loaded = 0u;
     std::lock_guard<std::mutex> lk(cache.mu);
+
+    // Fast demand-paged indexed format: touch only the <1 KiB directory page, 0 heap token copies.
+    if (blob.size() >= sizeof(replay_dir_hdr_t)) {
+        replay_dir_hdr_t hdr{};
+        std::memcpy(&hdr, blob.data(), sizeof(hdr));
+        if (hdr.magic == k_replay_dir_magic) {
+            std::size_t dir_bytes = static_cast<std::size_t>(hdr.count) * sizeof(replay_dir_entry_t);
+            if (sizeof(hdr) + dir_bytes > blob.size())
+                return 0u;
+            for (u32 i = 0u; i < hdr.count; ++i) {
+                replay_dir_entry_t de{};
+                std::memcpy(&de, blob.data() + sizeof(hdr) + static_cast<std::size_t>(i) * sizeof(de), sizeof(de));
+                if (de.byte_offset > blob.size() || de.byte_size > blob.size() - de.byte_offset)
+                    continue;
+                u64 st   = (de.orig_state == k_precompile_seed) ? target_seed : de.orig_state;
+                u64 rkey = hash_u64(st ^ (static_cast<u64>(de.header_sym) * 0x9e3779b97f4a7c15ULL));
+                if (!cache.xfi_replays.contains(rkey)) {
+                    cache.lazy_xfi_replays.emplace(
+                        rkey,
+                        shared_pp_cache_t::lazy_replay_entry_t{
+                            st,
+                            de.header_sym,
+                            blob.subspan(static_cast<std::size_t>(de.byte_offset),
+                                         static_cast<std::size_t>(de.byte_size)),
+                            true,
+                        });
+                }
+                ++loaded;
+            }
+            return loaded;
+        }
+    }
+
+    // Legacy unindexed v4 fallback: index entry offsets without faulting or copying token payloads.
+    std::size_t off = 0u;
     while (off < blob.size()) {
-        auto rep = std::make_shared<shared_pp_cache_t::xfi_replay_t>();
-        u64  orig_state = 0u;
-        if (!get_pod(blob, off, orig_state) || !get_pod(blob, off, rep->header_sym)
-            || !get_pod(blob, off, rep->base_lim) || !get_pod(blob, off, rep->image_hits)
-            || !get_pod(blob, off, rep->guard_skips)) {
+        std::size_t entry_start = off;
+        u64         orig_state  = 0u;
+        sym_id_t    header_sym  = sym_invalid;
+        u32         base_lim    = 0u;
+        u64         image_hits  = 0u;
+        u64         guard_skips = 0u;
+        if (!get_pod(blob, off, orig_state) || !get_pod(blob, off, header_sym)
+            || !get_pod(blob, off, base_lim) || !get_pod(blob, off, image_hits)
+            || !get_pod(blob, off, guard_skips)) {
             break;
         }
-        // Only hydrate root-level (orig_state == precompile seed) entries remapped onto `target_seed`.
-        constexpr u64 k_precompile_seed = 0x5846493450524543ULL;
-        rep->state_hash = (orig_state == k_precompile_seed) ? target_seed : orig_state;
 
         u32 n_extra = 0u;
         if (!get_pod(blob, off, n_extra))
             break;
-        rep->extra_syms.resize(n_extra);
         bool ok = true;
         for (u32 i = 0u; i < n_extra && ok; ++i)
-            ok = get_str(blob, off, rep->extra_syms[i]);
+            ok = skip_str(blob, off);
         if (!ok)
             break;
 
         u32 n_toks = 0u;
-        if (!get_pod(blob, off, n_toks) || off + static_cast<std::size_t>(n_toks) * sizeof(token_t) > blob.size())
+        if (!get_pod(blob, off, n_toks)
+            || off + static_cast<std::size_t>(n_toks) * sizeof(token_t) > blob.size()) {
             break;
-        rep->tokens.resize(n_toks);
-        if (n_toks > 0u) {
-            std::memcpy(rep->tokens.data(), blob.data() + off,
-                        static_cast<std::size_t>(n_toks) * sizeof(token_t));
-            off += static_cast<std::size_t>(n_toks) * sizeof(token_t);
         }
+        off += static_cast<std::size_t>(n_toks) * sizeof(token_t);
 
         u32 n_macs = 0u;
         if (!get_pod(blob, off, n_macs))
             break;
-        rep->macros.resize(n_macs);
         for (u32 i = 0u; i < n_macs && ok; ++i) {
-            auto& md    = rep->macros[i];
-            u8    flags = 0u;
-            if (!get_pod(blob, off, flags) || !get_pod(blob, off, md.name)) {
+            u8       flags = 0u;
+            sym_id_t mname = sym_invalid;
+            if (!get_pod(blob, off, flags) || !get_pod(blob, off, mname)) {
                 ok = false;
                 break;
             }
-            md.is_undef = (flags & 1u) != 0u;
-            if (!md.is_undef) {
-                md.def.name               = md.name;
-                md.def.is_func_like       = (flags & 2u) != 0u;
-                md.def.is_variadic        = (flags & 4u) != 0u;
-                md.def.has_hash_hash      = (flags & 8u) != 0u;
-                md.def.has_pragma_op      = (flags & 16u) != 0u;
-                md.def.body_all_non_ident = (flags & 32u) != 0u;
-                u32 np = 0u;
-                if (!get_pod(blob, off, md.def.va_param) || !get_pod(blob, off, np)
+            if ((flags & 1u) == 0u) {
+                sym_id_t va = sym_invalid;
+                u32      np = 0u;
+                if (!get_pod(blob, off, va) || !get_pod(blob, off, np)
                     || off + static_cast<std::size_t>(np) * sizeof(sym_id_t) > blob.size()) {
                     ok = false;
                     break;
                 }
-                md.def.params.resize(np);
-                if (np > 0u) {
-                    std::memcpy(md.def.params.data(), blob.data() + off,
-                                static_cast<std::size_t>(np) * sizeof(sym_id_t));
-                    off += static_cast<std::size_t>(np) * sizeof(sym_id_t);
-                }
+                off += static_cast<std::size_t>(np) * sizeof(sym_id_t);
                 u32 nb = 0u;
                 if (!get_pod(blob, off, nb)
                     || off + static_cast<std::size_t>(nb) * sizeof(token_t) > blob.size()) {
                     ok = false;
                     break;
                 }
-                md.def.body.resize(nb);
-                if (nb > 0u) {
-                    std::memcpy(md.def.body.data(), blob.data() + off,
-                                static_cast<std::size_t>(nb) * sizeof(token_t));
-                    off += static_cast<std::size_t>(nb) * sizeof(token_t);
-                }
+                off += static_cast<std::size_t>(nb) * sizeof(token_t);
             }
         }
         if (!ok)
@@ -3369,24 +3606,28 @@ u32 hydrate_pp_replays(std::span<const u8> blob, u64 target_seed, shared_pp_cach
         u32 n_po = 0u;
         if (!get_pod(blob, off, n_po) || off + static_cast<std::size_t>(n_po) * sizeof(sym_id_t) > blob.size())
             break;
-        rep->pragma_once.resize(n_po);
-        if (n_po > 0u) {
-            std::memcpy(rep->pragma_once.data(), blob.data() + off,
-                        static_cast<std::size_t>(n_po) * sizeof(sym_id_t));
-            off += static_cast<std::size_t>(n_po) * sizeof(sym_id_t);
-        }
+        off += static_cast<std::size_t>(n_po) * sizeof(sym_id_t);
 
         u32 n_pop = 0u;
         if (!get_pod(blob, off, n_pop))
             break;
-        rep->pragma_once_paths.resize(n_pop);
         for (u32 i = 0u; i < n_pop && ok; ++i)
-            ok = get_str(blob, off, rep->pragma_once_paths[i]);
+            ok = skip_str(blob, off);
         if (!ok)
             break;
 
-        u64 rkey = hash_u64(rep->state_hash ^ (static_cast<u64>(rep->header_sym) * 0x9e3779b97f4a7c15ULL));
-        cache.xfi_replays.emplace(rkey, std::move(rep));
+        u64 st   = (orig_state == k_precompile_seed) ? target_seed : orig_state;
+        u64 rkey = hash_u64(st ^ (static_cast<u64>(header_sym) * 0x9e3779b97f4a7c15ULL));
+        if (!cache.xfi_replays.contains(rkey)) {
+            cache.lazy_xfi_replays.emplace(
+                rkey,
+                shared_pp_cache_t::lazy_replay_entry_t{
+                    st,
+                    header_sym,
+                    blob.subspan(entry_start, off - entry_start),
+                    false,
+                });
+        }
         ++loaded;
     }
 

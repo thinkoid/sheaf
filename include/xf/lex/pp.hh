@@ -62,6 +62,7 @@ struct shared_pp_cache_t {
         u32                        base_lim              = 0u;
         std::vector<std::string>   extra_syms;
         std::vector<token_t>       tokens;
+        std::span<const token_t>   mmap_tokens;
         std::vector<macro_delta_t> macros;
         std::vector<sym_id_t>      pragma_once;
         std::vector<std::string>   pragma_once_paths;
@@ -73,18 +74,42 @@ struct shared_pp_cache_t {
         std::size_t                stdlib_end_rel        = 0u;
         u64                        stdlib_state_hash     = 0u;
         bool                       emitted_non_sys       = false;
+
+        std::span<const token_t> token_span() const noexcept {
+            return !mmap_tokens.empty() ? mmap_tokens : std::span<const token_t>(tokens);
+        }
     };
 
-    bool                                                                 enable_disk_cache = false;
+    struct lazy_replay_entry_t {
+        u64                  state_hash     = 0u;
+        sym_id_t             header_sym     = sym_invalid;
+        std::span<const u8>  entry_blob;
+        bool                 aligned_tokens = false;
+    };
+
+    bool                                                                 enable_disk_cache  = false;
+    bool                                                                 enable_xfi_record  = true;
+    bool                                                                 restrict_to_shared = false;
+    std::unordered_set<u64>                                              shared_chains;
+    std::unordered_set<std::string>                                      shared_top_disk_headers;
     std::mutex                                                           mu;
     std::unordered_map<std::string, disk_resolve_t>                      disk_resolve;
     std::unordered_map<std::string, std::shared_ptr<const std::string>>  file_texts;
     std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>         xfi_replays;
+    std::unordered_map<u64, lazy_replay_entry_t>                         lazy_xfi_replays;
     std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>         disk_replays;
     std::atomic<u64>                                                     xfi_replay_hits{0u};
     std::atomic<u64>                                                     xfi_replay_misses{0u};
     std::atomic<u64>                                                     disk_replay_hits{0u};
     std::atomic<u64>                                                     disk_replay_misses{0u};
+
+    bool should_record_chain(u64 chain_hash) const noexcept {
+        return !restrict_to_shared || shared_chains.contains(chain_hash);
+    }
+
+    bool should_record_top_disk(const std::string& path) const noexcept {
+        return !restrict_to_shared || shared_top_disk_headers.contains(path);
+    }
 };
 
 // Serialize/hydrate pre-expanded clean stdlib replays for `.xfi` v4.

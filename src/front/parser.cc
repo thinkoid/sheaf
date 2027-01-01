@@ -4846,6 +4846,7 @@ expr_t* parser_t::parse_primary_expr() {
                                     if (!prev_serr)
                                         m_sema.clear_spec_error();
                                     tx.rollback();
+                                    m_sema.recycle_transient_decl(sig);
                                     if (ok) {
                                         if (decl_t* fn = instantiate_func_template(cand, eargs, lsp, false)) {
                                             expr_t* ref = m_sema.make_decl_ref_direct(fn, lsp);
@@ -5240,6 +5241,7 @@ expr_t* parser_t::parse_primary_expr() {
                             if (!prev_serr)
                                 m_sema.clear_spec_error();
                             tx.rollback();
+                            m_sema.recycle_transient_decl(sig);
                             if (ok) {
                                 if (decl_t* fn = instantiate_func_template(cand, eargs, lsp, false))
                                     return m_sema.make_decl_ref_direct(fn, lsp);

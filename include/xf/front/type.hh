@@ -185,11 +185,19 @@ struct base_path_t {
 
 struct record_decl_t {
     sym_id_t       name        = sym_invalid;
+    u32            anon_id     = 0;
     span_t         span{};
     ns_decl_t*     parent_ns   = nullptr;
     record_decl_t* parent_rec  = nullptr;
     decl_t*        parent_func = nullptr;
-    u32            anon_id     = 0;
+
+    u64 size    = 0;
+    u64 dsize   = 0; // data size before tail padding
+    u64 nvsize  = 0; // non-virtual subobject size (for Itanium base layout)
+    u32 align   = 1u;
+    u32 nvalign = 1u;
+    u32 no_def_epoch = 0u;
+    u16 pack_align   = 0u; // active #pragma pack(N), 0 = natural alignment
 
     bool is_union                  = false;
     bool is_class                  = false;
@@ -218,61 +226,48 @@ struct record_decl_t {
     bool vmi_diamond_shaped        = false;
     bool is_frozen                 = false;
     bool is_defining               = false;
-    u16  pack_align                = 0u; // active #pragma pack(N), 0 = natural alignment
-    u32  no_def_epoch              = 0u;
 
-    u32 align   = 1u;
-    u64 size    = 0;
-    u64 dsize   = 0; // data size before tail padding
-    u64 nvsize  = 0; // non-virtual subobject size (for Itanium base layout)
-    u32 nvalign = 1u;
-
-    field_t*        fields              = nullptr;
-    u32             field_count         = 0;
-    base_spec_t*    bases               = nullptr;
-    u32             base_count          = 0;
-    vbase_entry_t*  vbases              = nullptr;
-    u32             vbase_count         = 0;
-    record_decl_t*  primary_base        = nullptr;
-    decl_t**        methods             = nullptr;
-    u32             method_count        = 0;
-    decl_t**        static_members      = nullptr;
-    u32             static_member_count = 0;
-    decl_t**        nested_decls        = nullptr;
-    u32             nested_decl_count   = 0;
-    record_decl_t** friend_classes          = nullptr;
-    u32             friend_class_count      = 0;
-    sym_id_t*       friend_class_tmpls      = nullptr;
-    u32             friend_class_tmpl_count = 0;
-    decl_t**        friend_funcs            = nullptr;
-    u32             friend_func_count       = 0;
-
-    decl_t*          dtor         = nullptr;
-    decl_t*          default_ctor = nullptr;
-    decl_t*          copy_ctor    = nullptr;
-    decl_t*          move_ctor    = nullptr;
-    decl_t*          copy_assign  = nullptr;
-    decl_t*          move_assign  = nullptr;
-    vtable_layout_t*      vtable    = nullptr;
-    type_t*               self_type = nullptr;
-    decl_t*               self_decl = nullptr;
-    const record_decl_t*  frozen_orig = nullptr;
-    template_inst_info_t* tmpl_info = nullptr;
-    template_decl_t**     member_templates      = nullptr;
-    u32                   member_template_count = 0;
+    field_t*              fields             = nullptr;
+    base_spec_t*          bases              = nullptr;
+    vbase_entry_t*        vbases             = nullptr;
+    record_decl_t*        primary_base       = nullptr;
+    decl_t**              methods            = nullptr;
+    decl_t**              static_members     = nullptr;
+    decl_t**              nested_decls       = nullptr;
+    record_decl_t**       friend_classes     = nullptr;
+    sym_id_t*             friend_class_tmpls = nullptr;
+    decl_t**              friend_funcs       = nullptr;
+    decl_t*               dtor               = nullptr;
+    decl_t*               default_ctor       = nullptr;
+    decl_t*               copy_ctor          = nullptr;
+    decl_t*               move_ctor          = nullptr;
+    decl_t*               copy_assign        = nullptr;
+    decl_t*               move_assign        = nullptr;
+    vtable_layout_t*      vtable             = nullptr;
+    type_t*               self_type          = nullptr;
+    decl_t*               self_decl          = nullptr;
+    const record_decl_t*  frozen_orig        = nullptr;
+    template_inst_info_t* tmpl_info          = nullptr;
+    template_decl_t**     member_templates   = nullptr;
+    u32*                  field_hash         = nullptr;
+    u32*                  method_hash        = nullptr;
 
     // 64-bit bloom filters for O(1) negative base-hierarchy and member-name checks.
     u64 base_bloom   = 0;
     u64 member_bloom = 0;
 
-    // Lazy open-addressing FieldIndex (records with >= 8 fields).
-    u32* field_hash      = nullptr;
-    u32  field_hash_mask = 0;
-
-    // Lazy open-addressing MethodIndex (records with >= 8 methods).
-    // Slots store 1-based index into m_method_buckets (or methods[] grouped head).
-    u32* method_hash      = nullptr;
-    u32  method_hash_mask = 0;
+    u32 field_count             = 0;
+    u32 base_count              = 0;
+    u32 vbase_count             = 0;
+    u32 method_count            = 0;
+    u32 static_member_count     = 0;
+    u32 nested_decl_count       = 0;
+    u32 friend_class_count      = 0;
+    u32 friend_class_tmpl_count = 0;
+    u32 friend_func_count       = 0;
+    u32 member_template_count   = 0;
+    u32 field_hash_mask         = 0;
+    u32 method_hash_mask        = 0;
 
     bool is_trivial_for_calls() const noexcept {
         return is_trivial_abi && is_trivially_destructible;

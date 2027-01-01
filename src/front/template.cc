@@ -8468,7 +8468,7 @@ decl_t* parser_t::instantiate_func_template(template_decl_t*                tmpl
                                         (d.type->flags & tyf_variadic) != 0, false, d.type->flags);
     }
 
-    bool    is_transient_sig = (fill_existing == nullptr && signature_only && !m_sema.in_unevaluated());
+    bool    is_transient_sig = (fill_existing == nullptr && signature_only);
     decl_t* fn               = fill_existing != nullptr
                                    ? fill_existing
                                    : (is_transient_sig
@@ -8495,7 +8495,7 @@ decl_t* parser_t::instantiate_func_template(template_decl_t*                tmpl
     }
 
     template_inst_info_t* ti = fill_existing != nullptr ? fill_existing->tmpl_info : nullptr;
-    if (fill_existing == nullptr && (!signature_only || m_sema.in_unevaluated())) {
+    if (fill_existing == nullptr && !signature_only) {
         ti             = m_sema.tu().sema_arena.make<template_inst_info_t>();
         ti->primary    = tmpl;
         ti->arg_count  = static_cast<u32>(args.size());
@@ -9635,9 +9635,12 @@ decl_t* parser_t::resolve_func_template_call(template_decl_t*                tmp
             if (!prev_serr)
                 m_sema.clear_spec_error();
             tx.rollback();
-            if (!sfinae_ok && m_sema.persist_epoch() == saved_ep) {
-                m_sema.tu().sema_arena.rewind(sema_mark);
-                m_sema.tu().ast_arena.rewind(ast_mark);
+            if (!sfinae_ok) {
+                m_sema.recycle_transient_decl(sig_fn);
+                if (m_sema.persist_epoch() == saved_ep) {
+                    m_sema.tu().sema_arena.rewind(sema_mark);
+                    m_sema.tu().ast_arena.rewind(ast_mark);
+                }
             }
             // tx rolls back any scope/name mutations automatically; surviving sig_fn->type lives in arena!
         }
@@ -9705,7 +9708,10 @@ decl_t* parser_t::resolve_func_template_call(template_decl_t*                tmp
                     // or on equal specificity prefer the definition over a forward declaration!
                     if (ic.deduce_spec > u.deduce_spec
                         || (ic.deduce_spec == u.deduce_spec && !tmpl_has_body(u.tmpl) && tmpl_has_body(ic.tmpl))) {
+                        m_sema.recycle_transient_decl(u.sig_fn);
                         u = std::move(ic);
+                    } else {
+                        m_sema.recycle_transient_decl(ic.sig_fn);
                     }
                     merged = true;
                     break;
@@ -9864,10 +9870,30 @@ decl_t* parser_t::resolve_func_template_call(template_decl_t*                tmp
         return nullptr;
     }
 
+    auto promote_winner_sig = [&](const inst_cand_t& w, bool attach_ti) -> decl_t* {
+        decl_t* pfn = m_sema.make_decl(decl_kind_t::func_decl, w.sig_fn->name, w.sig_fn->span, w.sig_fn->type);
+        *pfn        = *w.sig_fn;
+        pfn->cxx_flags &= ~df_transient_tparam;
+        if (attach_ti && pfn->tmpl_info == nullptr && w.tmpl != nullptr) {
+            auto* ti      = m_sema.tu().sema_arena.make<template_inst_info_t>();
+            ti->primary   = w.tmpl;
+            ti->arg_count = static_cast<u32>(w.deduced.size());
+            if (!w.deduced.empty()) {
+                ti->args = m_sema.tu().sema_arena.alloc_array<template_arg_t>(w.deduced.size());
+                std::memcpy(ti->args, w.deduced.data(), w.deduced.size() * sizeof(template_arg_t));
+            }
+            pfn->tmpl_info = ti;
+        }
+        return pfn;
+    };
+
     if (sig_only && cands[winner_idx].sig_fn != nullptr) {
+        decl_t* res_fn = promote_winner_sig(cands[winner_idx], m_sema.in_unevaluated());
+        for (const auto& ic : cands)
+            m_sema.recycle_transient_decl(ic.sig_fn);
         if (out_extra_cands != nullptr)
-            out_extra_cands->push_back(cands[winner_idx].sig_fn);
-        return cands[winner_idx].sig_fn;
+            out_extra_cands->push_back(res_fn);
+        return res_fn;
     }
 
     // In unevaluated contexts (`decltype`, `sizeof`, `noexcept`, `requires`), ISO C++ [temp.inst]/4
@@ -9877,9 +9903,12 @@ decl_t* parser_t::resolve_func_template_call(template_decl_t*                tmp
         && !cands[winner_idx].sig_fn->is_constexpr()
         && (cands[winner_idx].sig_fn->cxx_flags & df_consteval) == 0
         && !cands[winner_idx].sig_fn->type->fn.ret->contains_auto()) {
+        decl_t* res_fn = promote_winner_sig(cands[winner_idx], true);
+        for (const auto& ic : cands)
+            m_sema.recycle_transient_decl(ic.sig_fn);
         if (out_extra_cands != nullptr)
-            out_extra_cands->push_back(cands[winner_idx].sig_fn);
-        return cands[winner_idx].sig_fn;
+            out_extra_cands->push_back(res_fn);
+        return res_fn;
     }
 
     // ISO C++ [temp.inst] + [over.match.best]: if competing non-template candidates exist,

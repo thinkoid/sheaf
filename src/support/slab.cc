@@ -20,7 +20,7 @@ namespace xf {
 
 namespace {
 
-inline constexpr std::size_t slab_chunk_size = 2u * 1024u * 1024u;
+inline constexpr std::size_t slab_chunk_size = 256u * 1024u;
 inline constexpr std::size_t slab_refill_cap = 4096u;
 
 void poison_region(void* p, std::size_t n) noexcept {
@@ -74,10 +74,6 @@ struct alignas(64) slab_pool_t {
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED)
             std::abort();
-
-#ifdef MADV_HUGEPAGE
-        ::madvise(mem, slab_chunk_size, MADV_HUGEPAGE);
-#endif
 
         auto* c        = static_cast<slab_chunk_t*>(mem);
         c->next        = chunks;

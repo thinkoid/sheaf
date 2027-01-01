@@ -42,6 +42,12 @@ public:
     u32              base_offset(file_id_t id) const noexcept;
     u32              file_count() const noexcept { return static_cast<u32>(m_files.size()); }
 
+    void clear() noexcept {
+        m_files.clear();
+        m_files.shrink_to_fit();
+        m_next_offset = 1u;
+    }
+
 private:
     struct file_entry_t {
         std::string              name;
