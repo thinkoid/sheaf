@@ -1550,6 +1550,24 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         return any;
     };
 
+    auto unwrap_array_record = [&](type_t* ty, u64& out_cnt, record_decl_t*& out_rec) -> bool {
+        out_cnt = 1u;
+        out_rec = nullptr;
+        if (ty == nullptr || !ty->is_array())
+            return false;
+        while (ty != nullptr && ty->is_array()) {
+            if ((ty->flags & tyf_incomplete_array) != 0 || ty->arr.count == 0u)
+                return false;
+            out_cnt *= ty->arr.count;
+            ty = ty->arr.elem;
+        }
+        if (ty != nullptr && ty->is_record() && ty->record != nullptr) {
+            out_rec = m_tu.types.resolve_record(ty->record);
+            return out_rec != nullptr;
+        }
+        return false;
+    };
+
     for (u32 fi = 0; fi < rec->field_count; ++fi) {
         const field_t&     f    = rec->fields[fi];
         u32                fptr = f.byte_offset == 0u ? m_this_val
@@ -1565,13 +1583,51 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         } else if ((is_default_copy || is_default_move) && copy_src_ptr != invalid_id) {
             u32 sf = f.byte_offset == 0u ? copy_src_ptr
                                          : emit_gep_bytes(copy_src_ptr, emit_const_int(val_ty_t::i64, f.byte_offset));
-            decl_t* sub_ctor = nullptr;
+            decl_t*        sub_ctor   = nullptr;
+            u64            arr_cnt    = 0u;
+            record_decl_t* arr_rec    = nullptr;
+            bool           is_rec_arr = unwrap_array_record(f.type, arr_cnt, arr_rec);
             if (f.type->is_record() && f.type->record != nullptr && !f.type->record->is_trivially_copyable) {
                 sub_ctor = (is_default_move && f.type->record->move_ctor != nullptr && !f.type->record->move_ctor->is_deleted())
                                ? f.type->record->move_ctor
                                : f.type->record->copy_ctor;
+            } else if (is_rec_arr && !arr_rec->is_trivially_copyable) {
+                sub_ctor = (is_default_move && arr_rec->move_ctor != nullptr && !arr_rec->move_ctor->is_deleted())
+                               ? arr_rec->move_ctor
+                               : arr_rec->copy_ctor;
             }
-            if (sub_ctor != nullptr && !sub_ctor->is_deleted()) {
+            if (is_rec_arr && sub_ctor != nullptr && !sub_ctor->is_deleted()) {
+                u32 cid    = ensure_ctor(sub_ctor, ctor_kind_t::complete);
+                u64 es     = std::max<u64>(1u, arr_rec->size);
+                u32 i_slot = emit_entry_alloca(8u, 8u);
+                emit_store(emit_const_int(val_ty_t::i64, 0u), i_slot, 8u);
+                u32 cond_bb = cur_fn().add_block("arr_cp_cond");
+                u32 body_bb = cur_fn().add_block("arr_cp_body");
+                u32 done_bb = cur_fn().add_block("arr_cp_done");
+                emit_br(cond_bb);
+
+                m_cur_bb = cond_bb;
+                u32 iv   = emit_load(val_ty_t::i64, i_slot, 8u);
+                u32 cmp  = emit_binop(op_t::icmp_ult, val_ty_t::i1, iv, emit_const_int(val_ty_t::i64, arr_cnt));
+                emit_cond_br(cmp, body_bb, done_bb);
+
+                m_cur_bb = body_bb;
+                u32 off  = emit_binop(op_t::mul, val_ty_t::i64, iv, emit_const_int(val_ty_t::i64, es));
+                u32 dep  = emit_gep_bytes(fptr, off);
+                u32 sep  = emit_gep_bytes(sf, off);
+                inst_t cc;
+                cc.op        = op_t::call;
+                cc.ty        = val_ty_t::void_ty;
+                cc.target_id = cid;
+                add_op(cc, dep);
+                add_op(cc, sep);
+                emit_call_or_invoke(std::move(cc), sub_ctor->type == nullptr
+                                                       || (sub_ctor->type->flags & tyf_noexcept) == 0);
+                emit_store(emit_binop(op_t::add, val_ty_t::i64, iv, emit_const_int(val_ty_t::i64, 1u)), i_slot, 8u);
+                emit_br(cond_bb);
+
+                m_cur_bb = done_bb;
+            } else if (!is_rec_arr && sub_ctor != nullptr && !sub_ctor->is_deleted()) {
                 u32    cid = ensure_ctor(sub_ctor, ctor_kind_t::complete);
                 inst_t cc;
                 cc.op        = op_t::call;
@@ -1596,6 +1652,35 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
                 if (decl_t* fdc = m_tu.record_default_ctor(frec); fdc != nullptr) {
                     lower_construct_at(fptr, fdc, {});
                     emit_temp_cleanups();
+                }
+            }
+        } else if (!rec->is_union) {
+            u64            arr_cnt = 0u;
+            record_decl_t* frec    = nullptr;
+            if (unwrap_array_record(f.type, arr_cnt, frec) && !frec->is_trivial) {
+                if (decl_t* fdc = m_tu.record_default_ctor(frec); fdc != nullptr) {
+                    u64 es     = std::max<u64>(1u, frec->size);
+                    u32 i_slot = emit_entry_alloca(8u, 8u);
+                    emit_store(emit_const_int(val_ty_t::i64, 0u), i_slot, 8u);
+                    u32 cond_bb = cur_fn().add_block("arr_ctor_cond");
+                    u32 body_bb = cur_fn().add_block("arr_ctor_body");
+                    u32 done_bb = cur_fn().add_block("arr_ctor_done");
+                    emit_br(cond_bb);
+
+                    m_cur_bb = cond_bb;
+                    u32 iv   = emit_load(val_ty_t::i64, i_slot, 8u);
+                    u32 cmp  = emit_binop(op_t::icmp_ult, val_ty_t::i1, iv, emit_const_int(val_ty_t::i64, arr_cnt));
+                    emit_cond_br(cmp, body_bb, done_bb);
+
+                    m_cur_bb = body_bb;
+                    u32 off  = emit_binop(op_t::mul, val_ty_t::i64, iv, emit_const_int(val_ty_t::i64, es));
+                    u32 ep   = emit_gep_bytes(fptr, off);
+                    lower_construct_at(ep, fdc, {});
+                    emit_temp_cleanups();
+                    emit_store(emit_binop(op_t::add, val_ty_t::i64, iv, emit_const_int(val_ty_t::i64, 1u)), i_slot, 8u);
+                    emit_br(cond_bb);
+
+                    m_cur_bb = done_bb;
                 }
             }
         }
@@ -1751,6 +1836,52 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
                     ci.target_id = df;
                     add_op(ci, fp);
                     emit(std::move(ci));
+                }
+            } else if (f.type->is_array()) {
+                u64     arr_cnt = 1u;
+                type_t* et      = f.type;
+                while (et != nullptr && et->is_array()) {
+                    if ((et->flags & tyf_incomplete_array) != 0 || et->arr.count == 0u) {
+                        arr_cnt = 0u;
+                        break;
+                    }
+                    arr_cnt *= et->arr.count;
+                    et = et->arr.elem;
+                }
+                if (arr_cnt > 0u && et != nullptr && et->is_record() && et->record != nullptr) {
+                    record_decl_t* frec = m_tu.types.resolve_record(et->record);
+                    if (!frec->is_trivially_destructible && frec->dtor != nullptr) {
+                        u32 fp     = f.byte_offset == 0u ? m_this_val
+                                                         : emit_gep_bytes(m_this_val, emit_const_int(val_ty_t::i64, f.byte_offset));
+                        u32 df     = ensure_dtor(frec->dtor, dtor_kind_t::complete);
+                        u64 es     = std::max<u64>(1u, frec->size);
+                        u32 i_slot = emit_entry_alloca(8u, 8u);
+                        emit_store(emit_const_int(val_ty_t::i64, arr_cnt), i_slot, 8u);
+                        u32 cond_bb = cur_fn().add_block("arr_dtor_cond");
+                        u32 body_bb = cur_fn().add_block("arr_dtor_body");
+                        u32 done_bb = cur_fn().add_block("arr_dtor_done");
+                        emit_br(cond_bb);
+
+                        m_cur_bb = cond_bb;
+                        u32 iv   = emit_load(val_ty_t::i64, i_slot, 8u);
+                        u32 cmp  = emit_binop(op_t::icmp_ugt, val_ty_t::i1, iv, emit_const_int(val_ty_t::i64, 0u));
+                        emit_cond_br(cmp, body_bb, done_bb);
+
+                        m_cur_bb = body_bb;
+                        u32 dec  = emit_binop(op_t::sub, val_ty_t::i64, iv, emit_const_int(val_ty_t::i64, 1u));
+                        emit_store(dec, i_slot, 8u);
+                        u32 off  = emit_binop(op_t::mul, val_ty_t::i64, dec, emit_const_int(val_ty_t::i64, es));
+                        u32 ep   = emit_gep_bytes(fp, off);
+                        inst_t ci;
+                        ci.op        = op_t::call;
+                        ci.ty        = val_ty_t::void_ty;
+                        ci.target_id = df;
+                        add_op(ci, ep);
+                        emit(std::move(ci));
+                        emit_br(cond_bb);
+
+                        m_cur_bb = done_bb;
+                    }
                 }
             }
         }

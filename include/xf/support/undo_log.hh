@@ -74,6 +74,8 @@ public:
     };
 
     tx_guard_t begin() noexcept {
+        if (m_entries.capacity() == 0u)
+            m_entries.reserve(256u);
         return tx_guard_t(*this);
     }
 
@@ -81,7 +83,7 @@ public:
     void save(T& field) {
         static_assert(std::is_trivially_copyable_v<T> && sizeof(T) <= sizeof(u64),
                       "undo_log_t::save requires trivially copyable types <= 8 bytes");
-        if (m_depth == 0)
+        if (m_depth == 0) [[likely]]
             return;
 
         u64 raw = 0;

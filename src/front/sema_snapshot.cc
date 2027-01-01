@@ -47,6 +47,8 @@ void freeze_record(record_decl_t* r, type_system_t& ts) noexcept {
         freeze_decl(r->static_members[i], ts);
     for (u32 i = 0u; i < r->nested_decl_count; ++i)
         freeze_decl(r->nested_decls[i], ts);
+    for (u32 i = 0u; i < r->friend_class_count; ++i)
+        freeze_record(r->friend_classes[i], ts);
     for (u32 i = 0u; i < r->friend_func_count; ++i)
         freeze_decl(r->friend_funcs[i], ts);
     for (u32 i = 0u; i < r->member_template_count; ++i)
@@ -111,6 +113,8 @@ void freeze_tmpl(template_decl_t* t, type_system_t& ts) noexcept {
             }
             freeze_decl(e->res_decl, ts);
         }
+        freeze_tmpl(t->alias_target, ts);
+        freeze_tmpl(t->guides, ts);
         freeze_tmpl(t->ool_nested, ts);
         freeze_tmpl(t->ool_methods, ts);
         freeze_tmpl(t->ool_statics, ts);

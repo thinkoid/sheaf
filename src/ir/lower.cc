@@ -4344,6 +4344,12 @@ namespace {
 
 u64 self_user_ns() noexcept {
     struct rusage ru {};
+#ifdef RUSAGE_THREAD
+    if (::getrusage(RUSAGE_THREAD, &ru) == 0) {
+        return static_cast<u64>(ru.ru_utime.tv_sec) * 1'000'000'000ull
+             + static_cast<u64>(ru.ru_utime.tv_usec) * 1'000ull;
+    }
+#endif
     if (::getrusage(RUSAGE_SELF, &ru) != 0)
         return 0u;
 

@@ -535,7 +535,8 @@ struct structured_binding_data_t {
     bool     is_const      = false;
 };
 
-inline constexpr u8 decl_flag_frozen = 1u << 7;
+inline constexpr u8 decl_flag_frozen       = 1u << 7;
+inline constexpr u8 decl_flag_has_requires = 1u << 6;
 
 struct decl_t {
     decl_kind_t    kind           = decl_kind_t::var_decl;

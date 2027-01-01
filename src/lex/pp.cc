@@ -836,6 +836,8 @@ void preprocessor_t::seed_predefined_macros() {
 u32 preprocessor_t::intern_hide_set(const hide_set_t& hs) {
     if (hs.empty())
         return 0u;
+    if (hs.size() == 1u && (hs[0] & 0x80000000u) == 0u)
+        return 0x80000000u | hs[0];
 
     m_hide_sets.push_back(hs);
 
@@ -843,6 +845,14 @@ u32 preprocessor_t::intern_hide_set(const hide_set_t& hs) {
 }
 
 u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
+    // Fast path: 98% of macro expansions have empty incoming hide sets -> encode single sym inline!
+    if (hs_a == 0u && hs_b == 0u) {
+        if (add_sym == sym_invalid)
+            return 0u;
+        if ((add_sym & 0x80000000u) == 0u)
+            return 0x80000000u | add_sym;
+    }
+
     hide_set_t merged;
     auto       push_unique = [&merged](sym_id_t s) {
         for (sym_id_t existing : merged) {
@@ -852,14 +862,19 @@ u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
         merged.push_back(s);
     };
 
-    if (hs_a > 0 && hs_a < m_hide_sets.size()) {
-        for (sym_id_t s : m_hide_sets[hs_a])
-            push_unique(s);
-    }
-    if (hs_b > 0 && hs_b < m_hide_sets.size()) {
-        for (sym_id_t s : m_hide_sets[hs_b])
-            push_unique(s);
-    }
+    auto add_hs = [&](u32 h) {
+        if (h == 0u)
+            return;
+        if ((h & 0x80000000u) != 0u) {
+            push_unique(h & 0x7FFFFFFFu);
+        } else if (h < m_hide_sets.size()) {
+            for (sym_id_t s : m_hide_sets[h])
+                push_unique(s);
+        }
+    };
+
+    add_hs(hs_a);
+    add_hs(hs_b);
     if (add_sym != sym_invalid)
         push_unique(add_sym);
 
@@ -867,7 +882,11 @@ u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
 }
 
 bool preprocessor_t::hidden_in(u32 hs_idx, sym_id_t sym) const noexcept {
-    if (hs_idx == 0 || hs_idx >= m_hide_sets.size())
+    if (hs_idx == 0u)
+        return false;
+    if ((hs_idx & 0x80000000u) != 0u)
+        return (hs_idx & 0x7FFFFFFFu) == sym;
+    if (hs_idx >= m_hide_sets.size())
         return false;
 
     for (sym_id_t s : m_hide_sets[hs_idx]) {
@@ -1154,16 +1173,20 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
                                    bool                     in_if_expr) {
     small_vec_t<token_t, 16> pending;
     std::size_t              in_pos = 0;
+    const token_t* const     in_ptr = input.data();
+    const std::size_t        in_len = input.size();
+    if (out.empty() && in_len > 64u)
+        out.reserve(in_len);
 
     auto has_next = [&]() noexcept -> bool {
-        return !pending.empty() || in_pos < input.size();
+        return !pending.empty() || in_pos < in_len;
     };
 
     auto peek_next = [&]() noexcept -> token_t {
         if (!pending.empty())
             return pending.back();
 
-        return input[in_pos];
+        return in_ptr[in_pos];
     };
 
     auto pop_next = [&]() noexcept -> token_t {
@@ -1173,7 +1196,7 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
             return t;
         }
 
-        return input[in_pos++];
+        return in_ptr[in_pos++];
     };
 
     auto push_front = [&](std::span<const token_t> toks) {
@@ -1182,6 +1205,22 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
     };
 
     while (has_next()) {
+        // Fast-copy run when pending is empty: bypass macro machinery for non-idents and non-macro idents.
+        if (pending.empty()) {
+            while (in_pos < in_len) {
+                token_t tok = in_ptr[in_pos];
+                if (tok.kind == tok_kind_t::ident && !tok.no_expand()) {
+                    if ((!in_if_expr && tok.sym == sym_pp_pragma_op) || lookup_macro(tok.sym) != nullptr)
+                        break;
+                }
+                tok.aux = 0u;
+                out.push_back(tok);
+                ++in_pos;
+            }
+            if (in_pos >= in_len)
+                break;
+        }
+
         token_t tok = pop_next();
 
         // Handle _Pragma("...") anywhere outside #if expressions (expanding macro args inside parens!).
@@ -1325,17 +1364,20 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
             continue;
         }
 
-        std::vector<std::vector<token_t>> raw_args;
-        std::vector<token_t>              cur_arg;
-        u32                               paren_depth = 1u;
-        token_t                           close_tok{};
-        bool                              closed      = false;
+        // Flatten raw arguments into stack small_vec_t buffers to avoid nested vector heap churn.
+        small_vec_t<token_t, 32> raw_toks;
+        small_vec_t<u32, 8>      raw_off;
+        small_vec_t<u32, 8>      raw_len;
+        u32                      cur_arg_start = 0u;
+        u32                      paren_depth   = 1u;
+        token_t                  close_tok{};
+        bool                     closed        = false;
 
         while (has_next()) {
             token_t t = pop_next();
             if (t.kind == tok_kind_t::l_paren) {
                 ++paren_depth;
-                cur_arg.push_back(t);
+                raw_toks.push_back(t);
             } else if (t.kind == tok_kind_t::r_paren) {
                 --paren_depth;
                 if (paren_depth == 0) {
@@ -1343,12 +1385,13 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
                     closed    = true;
                     break;
                 }
-                cur_arg.push_back(t);
+                raw_toks.push_back(t);
             } else if (t.kind == tok_kind_t::comma && paren_depth == 1u) {
-                raw_args.push_back(std::move(cur_arg));
-                cur_arg.clear();
+                raw_off.push_back(cur_arg_start);
+                raw_len.push_back(static_cast<u32>(raw_toks.size()) - cur_arg_start);
+                cur_arg_start = static_cast<u32>(raw_toks.size());
             } else {
-                cur_arg.push_back(t);
+                raw_toks.push_back(t);
             }
         }
 
@@ -1358,65 +1401,81 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
             continue;
         }
 
-        if (!cur_arg.empty() || !raw_args.empty())
-            raw_args.push_back(std::move(cur_arg));
-
-        // Bind fixed parameters and variadic tail.
-        std::vector<std::vector<token_t>> bound_raw(def.params.size());
-        for (std::size_t p = 0; p < def.params.size(); ++p) {
-            if (p < raw_args.size())
-                bound_raw[p] = raw_args[p];
+        if (raw_toks.size() > cur_arg_start || !raw_off.empty()) {
+            raw_off.push_back(cur_arg_start);
+            raw_len.push_back(static_cast<u32>(raw_toks.size()) - cur_arg_start);
         }
 
-        std::vector<token_t> va_raw;
-        if (def.is_variadic && raw_args.size() > def.params.size()) {
-            for (std::size_t a = def.params.size(); a < raw_args.size(); ++a) {
-                if (a > def.params.size())
+        const std::size_t n_raw    = raw_off.size();
+        const std::size_t n_params = def.params.size();
+
+        small_vec_t<token_t, 16> va_raw;
+        if (def.is_variadic && n_raw > n_params) {
+            for (std::size_t a = n_params; a < n_raw; ++a) {
+                if (a > n_params)
                     va_raw.push_back(token_t{tok_kind_t::comma, tf_none, 1u, tok.offset, sym_invalid, 0u, 0});
-                va_raw.insert(va_raw.end(), raw_args[a].begin(), raw_args[a].end());
+                u32 off = raw_off[a];
+                u32 len = raw_len[a];
+                for (u32 k = 0u; k < len; ++k)
+                    va_raw.push_back(raw_toks[off + k]);
             }
         }
 
-        // Lazy cache for expanded arguments.
-        std::vector<std::vector<token_t>> bound_exp(def.params.size());
-        std::vector<bool>                 bound_exp_done(def.params.size(), false);
-        std::vector<token_t>              va_exp;
-        bool                              va_exp_done = false;
+        // Lazy cache for expanded arguments in a single flat vector + small_vec_t slice metadata.
+        std::vector<token_t> exp_pool;
+        small_vec_t<u32, 8>  bound_exp_off;
+        small_vec_t<u32, 8>  bound_exp_len;
+        small_vec_t<u8, 8>   bound_exp_done;
+        bound_exp_off.resize(n_params, 0u);
+        bound_exp_len.resize(n_params, 0u);
+        bound_exp_done.resize(n_params, 0u);
+        u32  va_exp_off  = 0u;
+        u32  va_exp_len  = 0u;
+        bool va_exp_done = false;
 
         auto get_param_index = [&](sym_id_t s) noexcept -> int {
-            for (std::size_t p = 0; p < def.params.size(); ++p) {
+            for (std::size_t p = 0; p < n_params; ++p) {
                 if (def.params[p] == s)
                     return static_cast<int>(p);
             }
             if (def.is_variadic && s == def.va_param)
-                return static_cast<int>(def.params.size());
+                return static_cast<int>(n_params);
 
             return -1;
         };
 
-        auto get_raw_arg = [&](int pi) -> const std::vector<token_t>& {
-            if (pi == static_cast<int>(def.params.size()))
-                return va_raw;
-
-            return bound_raw[static_cast<std::size_t>(pi)];
+        auto get_raw_arg = [&](int pi) noexcept -> std::span<const token_t> {
+            if (pi == static_cast<int>(n_params))
+                return std::span<const token_t>(va_raw.data(), va_raw.size());
+            std::size_t idx = static_cast<std::size_t>(pi);
+            if (idx >= n_raw)
+                return {};
+            return std::span<const token_t>(raw_toks.data() + raw_off[idx], raw_len[idx]);
         };
 
-        auto get_exp_arg = [&](int pi) -> const std::vector<token_t>& {
-            if (pi == static_cast<int>(def.params.size())) {
+        auto get_exp_arg = [&](int pi) -> std::span<const token_t> {
+            if (pi == static_cast<int>(n_params)) {
                 if (!va_exp_done) {
-                    expand_stream(va_raw, ctx, va_exp, false);
+                    va_exp_off = static_cast<u32>(exp_pool.size());
+                    if (!va_raw.empty())
+                        expand_stream(std::span<const token_t>(va_raw.data(), va_raw.size()), ctx, exp_pool, false);
+                    va_exp_len  = static_cast<u32>(exp_pool.size()) - va_exp_off;
                     va_exp_done = true;
                 }
-                return va_exp;
+                return std::span<const token_t>(exp_pool.data() + va_exp_off, va_exp_len);
             }
 
             std::size_t idx = static_cast<std::size_t>(pi);
             if (!bound_exp_done[idx]) {
-                expand_stream(bound_raw[idx], ctx, bound_exp[idx], false);
-                bound_exp_done[idx] = true;
+                bound_exp_off[idx] = static_cast<u32>(exp_pool.size());
+                std::span<const token_t> raw_sp = get_raw_arg(pi);
+                if (!raw_sp.empty())
+                    expand_stream(raw_sp, ctx, exp_pool, false);
+                bound_exp_len[idx]  = static_cast<u32>(exp_pool.size()) - bound_exp_off[idx];
+                bound_exp_done[idx] = 1u;
             }
 
-            return bound_exp[idx];
+            return std::span<const token_t>(exp_pool.data() + bound_exp_off[idx], bound_exp_len[idx]);
         };
 
         // Substitute body tokens (including #, ##, and C++20/C23 __VA_OPT__).
@@ -3156,7 +3215,8 @@ std::span<const token_t> preprocessor_t::preprocess_file_view(file_id_t         
     root_ctx.search_idx     = -1;
 
     std::size_t want_cap = m_cfg.cpp_mode && m_cfg.header_image != nullptr
-                               ? std::max<std::size_t>(fast_buf.size() + 64u, 262144u)
+                               ? std::max<std::size_t>(fast_buf.size() + 64u,
+                                                       fast_buf.size() >= 1024u ? 524288u : 262144u)
                                : fast_buf.size() + 64u;
     if (slow_buf.capacity() < want_cap)
         slow_buf.reserve(want_cap);

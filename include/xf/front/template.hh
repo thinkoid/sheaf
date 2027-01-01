@@ -151,17 +151,26 @@ struct template_decl_t {
     template_decl_t*       alias_target     = nullptr;
     template_spec_t*       specs            = nullptr;
     template_decl_t*       guides           = nullptr;
-    template_inst_entry_t* insts            = nullptr;
-    template_decl_t*       ool_nested       = nullptr;
-    template_decl_t*       ool_methods      = nullptr;
-    template_decl_t*       ool_statics      = nullptr;
-    sym_id_t               ool_nested_rec   = sym_invalid;
-    u32                    ool_lparen       = 0;
-    u32                    ool_eq_pos       = 0;
-    u32                    ool_spec_start   = 0;
-    u32                    ool_spec_end     = 0;
-    bool                   ool_is_dtor      = false;
-    bool                   is_frozen        = false;
+    template_inst_entry_t*  insts           = nullptr;
+    template_inst_entry_t** inst_hash_slots = nullptr;
+    u32                     inst_hash_cap   = 0;
+    u32                     inst_count      = 0;
+    template_decl_t*        ool_nested      = nullptr;
+    template_decl_t*        ool_methods     = nullptr;
+    template_decl_t*        ool_statics     = nullptr;
+    sym_id_t                ool_nested_rec  = sym_invalid;
+    u32                     ool_lparen      = 0;
+    u32                     ool_eq_pos      = 0;
+    u32                     ool_spec_start  = 0;
+    u32                     ool_spec_end    = 0;
+    u32                     deduce_lp_off       = 0; // offset from decl_tok_start + 1 (0 = uncached)
+    u32                     deduce_rp_off       = 0;
+    u16                     deduce_min_args     = 0;
+    u16                     deduce_max_args     = 0xFFFFu;
+    mutable u64             odr_def_hash        = 0; // cached hash_token_spellings for decl_tok range
+    mutable u64             odr_cls_sample_hash = 0; // cached hash_token_spellings for 64-tok class prefix
+    bool                    ool_is_dtor         = false;
+    bool                    is_frozen       = false;
 
     // Captured enclosing template bindings for member templates inside class templates.
     template_param_t*      enclosing_params = nullptr;

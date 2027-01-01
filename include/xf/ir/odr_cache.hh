@@ -1,8 +1,9 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <memory>
-#include <shared_mutex>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -220,21 +221,56 @@ public:
     odr_stats_t stats() const noexcept;
 
 private:
-    static std::string make_sym_key(std::string_view sym, u64 lookup_digest, u64 dialect_flags);
+    static constexpr std::size_t k_num_shards = 64u;
 
-    mutable std::shared_mutex                                             m_mu;
-    std::unordered_map<odr_key_t, std::shared_ptr<const odr_entry_t>, odr_key_hash_t> m_entries;
-    std::unordered_map<std::string, std::shared_ptr<const odr_entry_t>>               m_by_sym;
-    mutable std::shared_mutex                                             m_cg_mu;
-    std::unordered_map<odr_compiled_key_t, std::shared_ptr<const odr_compiled_entry_t>, odr_compiled_key_hash_t> m_compiled;
-    std::atomic<u64>                                                      m_sema_skips{0u};
-    std::atomic<u64>                                                      m_ir_hits{0u};
-    std::atomic<u64>                                                      m_ir_misses{0u};
-    std::atomic<u64>                                                      m_published{0u};
-    std::atomic<u64>                                                      m_loaded{0u};
-    std::atomic<u64>                                                      m_cg_published{0u};
-    std::atomic<u64>                                                      m_cg_hits{0u};
-    std::atomic<u64>                                                      m_cg_misses{0u};
+    struct alignas(64) entry_shard_t {
+        struct slot_t {
+            u64                                hash = 0u;
+            std::shared_ptr<const odr_entry_t> ent;
+        };
+        mutable std::mutex  mu;
+        std::vector<slot_t> slots;
+        std::size_t         count = 0u;
+
+        bool        contains_view(u64 h, u64 def_hash, std::string_view sym, u64 lookup_digest, u64 dialect_flags) const noexcept;
+        std::shared_ptr<const odr_entry_t> find_key(u64 h, const odr_key_t& k) const;
+        bool        insert_entry(u64 h, const std::shared_ptr<const odr_entry_t>& ent);
+    };
+
+    struct alignas(64) sym_shard_t {
+        struct slot_t {
+            u64                                hash = 0u;
+            std::shared_ptr<const odr_entry_t> ent;
+        };
+        mutable std::mutex  mu;
+        std::vector<slot_t> slots;
+        std::size_t         count = 0u;
+
+        bool        contains_sym(u64 h, std::string_view sym, u64 lookup_digest, u64 dialect_flags) const noexcept;
+        std::shared_ptr<const odr_entry_t> find_sym(u64 h, std::string_view sym, u64 lookup_digest, u64 dialect_flags) const;
+        void        insert_sym(u64 h, std::shared_ptr<const odr_entry_t> ent);
+    };
+
+    struct alignas(64) cg_shard_t {
+        mutable std::mutex mu;
+        std::unordered_map<odr_compiled_key_t, std::shared_ptr<const odr_compiled_entry_t>,
+                           odr_compiled_key_hash_t>
+            compiled;
+    };
+
+    static std::size_t shard_of_hash(std::size_t h) noexcept { return (h ^ (h >> 16)) & (k_num_shards - 1u); }
+
+    std::array<entry_shard_t, k_num_shards> m_entry_shards;
+    std::array<sym_shard_t, k_num_shards>   m_sym_shards;
+    std::array<cg_shard_t, k_num_shards>    m_cg_shards;
+    std::atomic<u64>                        m_sema_skips{0u};
+    std::atomic<u64>                        m_ir_hits{0u};
+    std::atomic<u64>                        m_ir_misses{0u};
+    std::atomic<u64>                        m_published{0u};
+    std::atomic<u64>                        m_loaded{0u};
+    std::atomic<u64>                        m_cg_published{0u};
+    std::atomic<u64>                        m_cg_hits{0u};
+    std::atomic<u64>                        m_cg_misses{0u};
 };
 
 // Deterministic symbol-resolved dump of a function (used by XF_VERIFY_MEMO to cross-check

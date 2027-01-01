@@ -1,6 +1,5 @@
 #include "xf/ir/odr_cache.hh"
 
-#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -10,17 +9,11 @@
 #include <unistd.h>
 
 #include "xf/support/hash.hh"
+#include "xf/support/small_vec.hh"
 
 namespace xf::ir {
 
 namespace {
-
-void append_hex(std::string& out, u64 v) {
-    char buf[16];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, 16);
-    if (ec == std::errc())
-        out.append(buf, static_cast<std::size_t>(ptr - buf));
-}
 
 void dump_abi_arg(std::ostringstream& os, const abi_arg_t& a) {
     os << static_cast<u32>(a.kind) << ':' << static_cast<u32>(a.direct_ty) << ":[";
@@ -182,16 +175,165 @@ std::size_t odr_key_hash_t::operator()(const odr_key_t& k) const noexcept {
     return static_cast<std::size_t>(h);
 }
 
-std::string odr_cache_t::make_sym_key(std::string_view sym, u64 lookup_digest, u64 dialect_flags) {
-    std::string out;
-    out.reserve(sym.size() + 36u);
-    out.append(sym);
-    out.push_back('|');
-    append_hex(out, lookup_digest);
-    out.push_back('|');
-    append_hex(out, dialect_flags);
+static u64 hash_odr_view(u64 def_hash, std::string_view sym, u64 lookup_digest, u64 dialect_flags) noexcept {
+    u64 h = hash_u64(def_hash);
+    h     = hash_u64(h ^ hash_str(sym));
+    h     = hash_u64(h ^ lookup_digest);
+    h     = hash_u64(h ^ dialect_flags);
+    return h == 0u ? 1u : h;
+}
 
-    return out;
+static u64 hash_odr_sym(std::string_view sym, u64 lookup_digest, u64 dialect_flags) noexcept {
+    u64 h = hash_str(sym);
+    h     = hash_u64(h ^ lookup_digest);
+    h     = hash_u64(h ^ dialect_flags);
+    return h == 0u ? 1u : h;
+}
+
+bool odr_cache_t::sym_shard_t::contains_sym(u64 h, std::string_view sym,
+                                            u64 lookup_digest, u64 dialect_flags) const noexcept {
+    if (slots.empty())
+        return false;
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        const slot_t& sl = slots[idx];
+        if (sl.hash == 0u)
+            return false;
+        if (sl.hash == h) {
+            const odr_key_t& k = sl.ent->key;
+            if (k.visible_lookup_digest == lookup_digest && k.dialect_flags == dialect_flags
+                && k.canonical_sym == sym) {
+                return true;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+std::shared_ptr<const odr_entry_t> odr_cache_t::sym_shard_t::find_sym(u64 h, std::string_view sym,
+                                                                      u64 lookup_digest, u64 dialect_flags) const {
+    if (slots.empty())
+        return nullptr;
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        const slot_t& sl = slots[idx];
+        if (sl.hash == 0u)
+            return nullptr;
+        if (sl.hash == h) {
+            const odr_key_t& k = sl.ent->key;
+            if (k.visible_lookup_digest == lookup_digest && k.dialect_flags == dialect_flags
+                && k.canonical_sym == sym) {
+                return sl.ent;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+void odr_cache_t::sym_shard_t::insert_sym(u64 h, std::shared_ptr<const odr_entry_t> ent) {
+    if (slots.empty() || (count + 1u) * 2u > slots.size()) {
+        std::size_t         ncap = slots.empty() ? 64u : slots.size() * 2u;
+        std::vector<slot_t> nslots(ncap);
+        std::size_t         nmask = ncap - 1u;
+        for (slot_t& old : slots) {
+            if (old.hash == 0u)
+                continue;
+            std::size_t ni = static_cast<std::size_t>(old.hash) & nmask;
+            while (nslots[ni].hash != 0u)
+                ni = (ni + 1u) & nmask;
+            nslots[ni] = std::move(old);
+        }
+        slots.swap(nslots);
+    }
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        slot_t& sl = slots[idx];
+        if (sl.hash == 0u) {
+            sl.hash = h;
+            sl.ent  = std::move(ent);
+            ++count;
+            return;
+        }
+        if (sl.hash == h) {
+            const odr_key_t& k  = sl.ent->key;
+            const odr_key_t& nk = ent->key;
+            if (k.visible_lookup_digest == nk.visible_lookup_digest && k.dialect_flags == nk.dialect_flags
+                && k.canonical_sym == nk.canonical_sym) {
+                return;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+bool odr_cache_t::entry_shard_t::contains_view(u64 h, u64 def_hash, std::string_view sym,
+                                               u64 lookup_digest, u64 dialect_flags) const noexcept {
+    if (slots.empty())
+        return false;
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        const slot_t& sl = slots[idx];
+        if (sl.hash == 0u)
+            return false;
+        if (sl.hash == h) {
+            const odr_key_t& k = sl.ent->key;
+            if (k.template_def_hash == def_hash && k.visible_lookup_digest == lookup_digest
+                && k.dialect_flags == dialect_flags && k.canonical_sym == sym) {
+                return true;
+            }
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+std::shared_ptr<const odr_entry_t> odr_cache_t::entry_shard_t::find_key(u64 h, const odr_key_t& key) const {
+    if (slots.empty())
+        return nullptr;
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        const slot_t& sl = slots[idx];
+        if (sl.hash == 0u)
+            return nullptr;
+        if (sl.hash == h && sl.ent->key == key)
+            return sl.ent;
+        idx = (idx + 1u) & mask;
+    }
+}
+
+bool odr_cache_t::entry_shard_t::insert_entry(u64 h, const std::shared_ptr<const odr_entry_t>& ent) {
+    if (slots.empty() || (count + 1u) * 2u > slots.size()) {
+        std::size_t         ncap = slots.empty() ? 64u : slots.size() * 2u;
+        std::vector<slot_t> nslots(ncap);
+        std::size_t         nmask = ncap - 1u;
+        for (slot_t& old : slots) {
+            if (old.hash == 0u)
+                continue;
+            std::size_t ni = static_cast<std::size_t>(old.hash) & nmask;
+            while (nslots[ni].hash != 0u)
+                ni = (ni + 1u) & nmask;
+            nslots[ni] = std::move(old);
+        }
+        slots.swap(nslots);
+    }
+    std::size_t mask = slots.size() - 1u;
+    std::size_t idx  = static_cast<std::size_t>(h) & mask;
+    for (;;) {
+        slot_t& sl = slots[idx];
+        if (sl.hash == 0u) {
+            sl.hash = h;
+            sl.ent  = ent;
+            ++count;
+            return true;
+        }
+        if (sl.hash == h && sl.ent->key == ent->key)
+            return false;
+        idx = (idx + 1u) & mask;
+    }
 }
 
 bool odr_cache_t::contains(u64 def_hash, std::string_view canonical_sym,
@@ -199,37 +341,39 @@ bool odr_cache_t::contains(u64 def_hash, std::string_view canonical_sym,
     if (empty() || def_hash == 0u || canonical_sym.empty())
         return false;
 
-    odr_key_t key{def_hash, std::string(canonical_sym), lookup_digest, dialect_flags};
-    std::shared_lock lk(m_mu);
+    u64                  h  = hash_odr_view(def_hash, canonical_sym, lookup_digest, dialect_flags);
+    std::size_t          si = shard_of_hash(static_cast<std::size_t>(h));
+    const entry_shard_t& sh = m_entry_shards[si];
+    std::lock_guard      lk(sh.mu);
 
-    return m_entries.find(key) != m_entries.end();
+    return sh.contains_view(h, def_hash, canonical_sym, lookup_digest, dialect_flags);
 }
 
 std::shared_ptr<const odr_entry_t> odr_cache_t::lookup(const odr_key_t& key) const {
     if (empty() || key.template_def_hash == 0u || key.canonical_sym.empty())
         return nullptr;
 
-    std::shared_lock lk(m_mu);
-    auto             it = m_entries.find(key);
-    if (it == m_entries.end())
-        return nullptr;
+    u64                  h  = hash_odr_view(key.template_def_hash, key.canonical_sym,
+                                            key.visible_lookup_digest, key.dialect_flags);
+    std::size_t          si = shard_of_hash(static_cast<std::size_t>(h));
+    const entry_shard_t& sh = m_entry_shards[si];
+    std::lock_guard      lk(sh.mu);
 
-    return it->second;
+    return sh.find_key(h, key);
 }
 
 std::shared_ptr<const odr_entry_t> odr_cache_t::lookup_by_sym(std::string_view canonical_sym,
                                                               u64              lookup_digest,
                                                               u64              dialect_flags) const {
-    if (canonical_sym.empty())
+    if (empty() || canonical_sym.empty())
         return nullptr;
 
-    std::string      skey = make_sym_key(canonical_sym, lookup_digest, dialect_flags);
-    std::shared_lock lk(m_mu);
-    auto             it = m_by_sym.find(skey);
-    if (it == m_by_sym.end())
-        return nullptr;
+    u64                sh_h = hash_odr_sym(canonical_sym, lookup_digest, dialect_flags);
+    std::size_t        si   = shard_of_hash(static_cast<std::size_t>(sh_h));
+    const sym_shard_t& sh   = m_sym_shards[si];
+    std::lock_guard    lk(sh.mu);
 
-    return it->second;
+    return sh.find_sym(sh_h, canonical_sym, lookup_digest, dialect_flags);
 }
 
 void odr_cache_t::publish_from_module(const module_t&                           mod,
@@ -295,19 +439,24 @@ void odr_cache_t::publish_from_module(const module_t&                           
 
     // Step 2: fixpoint prune — every defined callee referenced by an eligible function must itself
     // be in `eligible` (or already published in the cache) so cached closures are 100% self-contained!
-    std::unordered_set<std::string> already_cached_syms;
-    {
-        std::shared_lock lk(m_mu);
+    std::vector<u8> callee_cached(mod.funcs.size(), 0u);
+    if (!empty()) {
+        std::vector<u8> callee_checked(mod.funcs.size(), 0u);
         for (u32 fid : eligible) {
             const odr_key_t& k = cand_keys.at(fid);
             for (const inst_t& ins : mod.funcs[fid].insts) {
                 if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
                     && ins.target_id != invalid_id && ins.target_id < mod.funcs.size()) {
                     const func_t& callee = mod.funcs[ins.target_id];
-                    if (!callee.is_declaration && !eligible.contains(ins.target_id)) {
-                        std::string sk = make_sym_key(callee.name, k.visible_lookup_digest, k.dialect_flags);
-                        if (m_by_sym.contains(sk))
-                            already_cached_syms.insert(std::move(sk));
+                    if (!callee.is_declaration && !eligible.contains(ins.target_id)
+                        && !callee_checked[ins.target_id]) {
+                        callee_checked[ins.target_id] = 1u;
+                        u64                sh_h = hash_odr_sym(callee.name, k.visible_lookup_digest, k.dialect_flags);
+                        std::size_t        si   = shard_of_hash(static_cast<std::size_t>(sh_h));
+                        const sym_shard_t& sh   = m_sym_shards[si];
+                        std::lock_guard    lk(sh.mu);
+                        if (sh.contains_sym(sh_h, callee.name, k.visible_lookup_digest, k.dialect_flags))
+                            callee_cached[ins.target_id] = 1u;
                     }
                 }
             }
@@ -318,20 +467,17 @@ void odr_cache_t::publish_from_module(const module_t&                           
     while (changed) {
         changed = false;
         for (auto it = eligible.begin(); it != eligible.end();) {
-            u32              fid  = *it;
-            const func_t&    fn   = mod.funcs[fid];
-            const odr_key_t& k    = cand_keys.at(fid);
-            bool             keep = true;
+            u32           fid  = *it;
+            const func_t& fn   = mod.funcs[fid];
+            bool          keep = true;
             for (const inst_t& ins : fn.insts) {
                 if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
                     && ins.target_id != invalid_id) {
                     const func_t& callee = mod.funcs[ins.target_id];
-                    if (!callee.is_declaration && !eligible.contains(ins.target_id)) {
-                        std::string sk = make_sym_key(callee.name, k.visible_lookup_digest, k.dialect_flags);
-                        if (!already_cached_syms.contains(sk)) {
-                            keep = false;
-                            break;
-                        }
+                    if (!callee.is_declaration && !eligible.contains(ins.target_id)
+                        && !callee_cached[ins.target_id]) {
+                        keep = false;
+                        break;
                     }
                 }
             }
@@ -347,55 +493,66 @@ void odr_cache_t::publish_from_module(const module_t&                           
     if (eligible.empty())
         return;
 
-    // Step 3: build module-independent entries outside the write lock!
+    // Step 3: build module-independent entries outside write locks, skipping already-cached keys!
     std::vector<std::shared_ptr<odr_entry_t>> built;
     built.reserve(eligible.size());
 
     for (u32 fid : eligible) {
+        const odr_key_t& k = cand_keys.at(fid);
+        if (contains(k.template_def_hash, k.canonical_sym, k.visible_lookup_digest, k.dialect_flags))
+            continue;
+
         auto ent  = std::make_shared<odr_entry_t>();
-        ent->key  = cand_keys.at(fid);
+        ent->key  = k;
         ent->func = to_odr_func(mod.funcs[fid]);
 
-        std::unordered_map<u32, u32> fn_remap;
-        std::unordered_map<u32, u32> gl_remap;
-        std::unordered_map<u32, u32> sig_remap;
+        struct id_pair_t {
+            u32 old_id = 0u;
+            u32 new_id = 0u;
+        };
+        small_vec_t<id_pair_t, 16> fn_remap;
+        small_vec_t<id_pair_t, 16> gl_remap;
+        small_vec_t<id_pair_t, 16> sig_remap;
 
         auto map_fn = [&](u32 old_fid) -> u32 {
             if (old_fid == invalid_id)
                 return invalid_id;
-            auto it = fn_remap.find(old_fid);
-            if (it != fn_remap.end())
-                return it->second;
+            for (const id_pair_t& kv : fn_remap) {
+                if (kv.old_id == old_fid)
+                    return kv.new_id;
+            }
             u32           nid = static_cast<u32>(ent->ref_funcs.size());
             const func_t& cf  = mod.funcs[old_fid];
             ent->ref_funcs.push_back(odr_func_ref_t{cf.name, to_odr_abi_sig(cf.sig),
                                                     !cf.is_declaration, cf.is_nounwind});
-            fn_remap[old_fid] = nid;
+            fn_remap.push_back(id_pair_t{old_fid, nid});
             return nid;
         };
 
         auto map_gl = [&](u32 old_gid) -> u32 {
             if (old_gid == invalid_id)
                 return invalid_id;
-            auto it = gl_remap.find(old_gid);
-            if (it != gl_remap.end())
-                return it->second;
+            for (const id_pair_t& kv : gl_remap) {
+                if (kv.old_id == old_gid)
+                    return kv.new_id;
+            }
             u32             nid = static_cast<u32>(ent->ref_globals.size());
             const global_t& cg  = mod.globals[old_gid];
             ent->ref_globals.push_back(odr_global_ref_t{cg.name, cg.is_const, cg.byte_size, cg.align, cg.visibility});
-            gl_remap[old_gid] = nid;
+            gl_remap.push_back(id_pair_t{old_gid, nid});
             return nid;
         };
 
         auto map_sig = [&](u32 old_sid) -> u32 {
             if (old_sid == invalid_id)
                 return invalid_id;
-            auto it = sig_remap.find(old_sid);
-            if (it != sig_remap.end())
-                return it->second;
+            for (const id_pair_t& kv : sig_remap) {
+                if (kv.old_id == old_sid)
+                    return kv.new_id;
+            }
             u32 nid = static_cast<u32>(ent->ref_sigs.size());
             ent->ref_sigs.push_back(to_odr_abi_sig(mod.sigs[old_sid]));
-            sig_remap[old_sid] = nid;
+            sig_remap.push_back(id_pair_t{old_sid, nid});
             return nid;
         };
 
@@ -420,19 +577,28 @@ void odr_cache_t::publish_from_module(const module_t&                           
         built.push_back(std::move(ent));
     }
 
-    // Step 4: commit under a single brief unique lock.
+    // Step 4: commit per-shard under brief locks.
     u64 added = 0u;
-    {
-        std::unique_lock lk(m_mu);
-        for (auto& ent : built) {
-            std::string skey = make_sym_key(ent->key.canonical_sym,
-                                            ent->key.visible_lookup_digest,
-                                            ent->key.dialect_flags);
-            auto [it, inserted] = m_entries.emplace(ent->key, ent);
-            if (inserted) {
-                m_by_sym.emplace(std::move(skey), it->second);
-                ++added;
-            }
+    for (auto& ent : built) {
+        u64                                h  = hash_odr_view(ent->key.template_def_hash, ent->key.canonical_sym,
+                                                              ent->key.visible_lookup_digest, ent->key.dialect_flags);
+        std::size_t                        ei = shard_of_hash(static_cast<std::size_t>(h));
+        entry_shard_t&                     es = m_entry_shards[ei];
+        std::shared_ptr<const odr_entry_t> stored = ent;
+        bool                               inserted = false;
+        {
+            std::lock_guard lk(es.mu);
+            inserted = es.insert_entry(h, stored);
+        }
+        if (inserted) {
+            u64          sh_h = hash_odr_sym(ent->key.canonical_sym,
+                                             ent->key.visible_lookup_digest,
+                                             ent->key.dialect_flags);
+            std::size_t  si   = shard_of_hash(static_cast<std::size_t>(sh_h));
+            sym_shard_t& ss   = m_sym_shards[si];
+            std::lock_guard lk(ss.mu);
+            ss.insert_sym(sh_h, std::move(stored));
+            ++added;
         }
     }
     if (added > 0u)
@@ -441,13 +607,13 @@ void odr_cache_t::publish_from_module(const module_t&                           
 
 odr_stats_t odr_cache_t::stats() const noexcept {
     odr_stats_t st;
-    {
-        std::shared_lock lk(m_mu);
-        st.entries = static_cast<u64>(m_entries.size());
+    for (const entry_shard_t& es : m_entry_shards) {
+        std::lock_guard lk(es.mu);
+        st.entries += static_cast<u64>(es.count);
     }
-    {
-        std::shared_lock lk(m_cg_mu);
-        st.cg_entries = static_cast<u64>(m_compiled.size());
+    for (const cg_shard_t& cs : m_cg_shards) {
+        std::lock_guard lk(cs.mu);
+        st.cg_entries += static_cast<u64>(cs.compiled.size());
     }
     st.sema_skips = m_sema_skips.load(std::memory_order_relaxed);
     st.ir_hits    = m_ir_hits.load(std::memory_order_relaxed);
@@ -672,11 +838,12 @@ struct odr_reader_t {
 
 bool odr_cache_t::save_file(const std::string& path) const {
     std::vector<std::shared_ptr<const odr_entry_t>> snap;
-    {
-        std::shared_lock lk(m_mu);
-        snap.reserve(m_entries.size());
-        for (const auto& [k, v] : m_entries)
-            snap.push_back(v);
+    for (const entry_shard_t& es : m_entry_shards) {
+        std::lock_guard lk(es.mu);
+        for (const auto& sl : es.slots) {
+            if (sl.hash != 0u)
+                snap.push_back(sl.ent);
+        }
     }
 
     odr_writer_t w;
@@ -894,16 +1061,27 @@ std::size_t odr_cache_t::load_file(const std::string& path) {
     if (!r.ok || r.pos != r.len)
         return 0u;
 
-    std::size_t      added = 0u;
-    std::unique_lock lk(m_mu);
+    std::size_t added = 0u;
     for (auto& ent : loaded) {
-        auto [it, inserted] = m_entries.emplace(ent->key, ent);
+        u64                                h      = hash_odr_view(ent->key.template_def_hash, ent->key.canonical_sym,
+                                                                  ent->key.visible_lookup_digest, ent->key.dialect_flags);
+        std::size_t                        ei     = shard_of_hash(static_cast<std::size_t>(h));
+        entry_shard_t&                     es     = m_entry_shards[ei];
+        std::shared_ptr<const odr_entry_t> stored = ent;
+        bool                               inserted = false;
+        {
+            std::lock_guard lk(es.mu);
+            inserted = es.insert_entry(h, stored);
+        }
         if (inserted) {
             ++added;
-            std::string skey = make_sym_key(ent->key.canonical_sym,
-                                            ent->key.visible_lookup_digest,
-                                            ent->key.dialect_flags);
-            m_by_sym.emplace(std::move(skey), ent);
+            u64          sh_h = hash_odr_sym(ent->key.canonical_sym,
+                                             ent->key.visible_lookup_digest,
+                                             ent->key.dialect_flags);
+            std::size_t  si   = shard_of_hash(static_cast<std::size_t>(sh_h));
+            sym_shard_t& ss   = m_sym_shards[si];
+            std::lock_guard lk(ss.mu);
+            ss.insert_sym(sh_h, std::move(stored));
         }
     }
     if (added > 0u)
@@ -924,9 +1102,11 @@ std::shared_ptr<const odr_compiled_entry_t> odr_cache_t::lookup_compiled(const o
     if (compiled_empty() || key.canonical_sym.empty())
         return nullptr;
 
-    std::shared_lock lk(m_cg_mu);
-    auto             it = m_compiled.find(key);
-    if (it == m_compiled.end())
+    std::size_t       ci = shard_of_hash(odr_compiled_key_hash_t{}(key));
+    const cg_shard_t& cs = m_cg_shards[ci];
+    std::lock_guard   lk(cs.mu);
+    auto              it = cs.compiled.find(key);
+    if (it == cs.compiled.end())
         return nullptr;
 
     return it->second;
@@ -936,11 +1116,13 @@ void odr_cache_t::publish_compiled(std::vector<std::shared_ptr<odr_compiled_entr
     if (entries.empty())
         return;
 
-    u64              added = 0u;
-    std::unique_lock lk(m_cg_mu);
+    u64 added = 0u;
     for (auto& ep : entries) {
         if (ep != nullptr && !ep->key.canonical_sym.empty()) {
-            if (m_compiled.emplace(ep->key, std::move(ep)).second)
+            std::size_t     ci = shard_of_hash(odr_compiled_key_hash_t{}(ep->key));
+            cg_shard_t&     cs = m_cg_shards[ci];
+            std::lock_guard lk(cs.mu);
+            if (cs.compiled.emplace(ep->key, std::move(ep)).second)
                 ++added;
         }
     }

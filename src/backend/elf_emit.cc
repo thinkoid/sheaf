@@ -1155,10 +1155,11 @@ private:
         std::vector<out_sec_t> out_secs(shstrtab_shndx + 1u);
 
         // Section 0: SHT_NULL (already zeroed).
-        // Group sections.
+        // Group sections (share one ".group" string in .shstrtab).
+        const u32 group_sh_name = groups.empty() ? 0u : add_shstr(".group");
         for (const group_info_t& gi : groups) {
             out_sec_t& os     = out_secs[gi.group_shndx];
-            os.hdr.sh_name    = add_shstr(".group");
+            os.hdr.sh_name    = group_sh_name;
             os.hdr.sh_type    = k_sht_group;
             os.hdr.sh_link    = symtab_shndx;
             os.hdr.sh_info    = handle_to_symidx[gi.sig_sym_handle];
@@ -1173,15 +1174,21 @@ private:
             os.hdr.sh_size = os.bytes.size();
         }
 
-        // User sections.
+        // User sections + relocation (.rela.*) sections: emit ".rela" + name once and tail-share name at off + 5!
         for (u32 si : active_secs) {
             const raw_section_t& sec = m_secs[si];
             out_sec_t&           os  = out_secs[sec.final_shndx];
-            os.hdr.sh_name           = add_shstr(sec.name);
-            os.hdr.sh_type           = sec.type;
-            os.hdr.sh_flags          = sec.flags;
-            os.hdr.sh_addralign      = sec.align;
-            os.hdr.sh_entsize        = sec.entsize;
+            if (sec.rela_shndx != 0u) {
+                u32 rela_name_off               = add_shstr(".rela" + sec.name);
+                out_secs[sec.rela_shndx].hdr.sh_name = rela_name_off;
+                os.hdr.sh_name                  = rela_name_off + 5u;
+            } else {
+                os.hdr.sh_name = add_shstr(sec.name);
+            }
+            os.hdr.sh_type      = sec.type;
+            os.hdr.sh_flags     = sec.flags;
+            os.hdr.sh_addralign = sec.align;
+            os.hdr.sh_entsize   = sec.entsize;
             if (sec.type == k_sht_nobits) {
                 os.hdr.sh_size = sec.nobits_sz;
             } else {
@@ -1190,13 +1197,11 @@ private:
             }
         }
 
-        // Relocation (.rela.*) sections.
         for (u32 si : active_secs) {
             const raw_section_t& sec = m_secs[si];
             if (sec.rela_shndx == 0u)
                 continue;
             out_sec_t& os       = out_secs[sec.rela_shndx];
-            os.hdr.sh_name      = add_shstr(".rela" + sec.name);
             os.hdr.sh_type      = k_sht_rela;
             os.hdr.sh_flags     = k_shf_info_link | (sec.comdat_group.empty() ? 0u : k_shf_group);
             os.hdr.sh_link      = symtab_shndx;

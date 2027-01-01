@@ -584,14 +584,17 @@ type_t* type_system_t::func_of(type_t*                  ret,
     }
     h ^= h >> 33;
 
+    std::size_t empty_idx = ~std::size_t{0};
     if (!m_func_table.empty()) {
         std::size_t mask = m_func_table.size() - 1u;
         std::size_t idx  = static_cast<std::size_t>(h) & mask;
         for (;;) {
             const func_slot_t& slot = m_func_table[idx];
             type_t*            cand = slot.ty;
-            if (cand == nullptr)
+            if (cand == nullptr) {
+                empty_idx = idx;
                 break;
+            }
             if (slot.hash == h && cand->fn.ret == ret && cand->flags == flags
                 && cand->fn.param_count == params.size()) {
                 bool eq = true;
@@ -630,7 +633,10 @@ type_t* type_system_t::func_of(type_t*                  ret,
     }
 
     if (m_func_table.empty() || (m_func_count + 1u) * 2u > m_func_table.size()) {
-        std::size_t              ncap = m_func_table.empty() ? 256u : m_func_table.size() * 2u;
+        std::size_t              ncap = m_func_table.empty() ? 4096u
+                                                             : (m_func_table.size() < 32768u
+                                                                    ? m_func_table.size() * 4u
+                                                                    : m_func_table.size() * 2u);
         std::vector<func_slot_t> ntab(ncap);
         std::size_t              nmask = ncap - 1u;
         for (const func_slot_t& old : m_func_table) {
@@ -642,13 +648,12 @@ type_t* type_system_t::func_of(type_t*                  ret,
             ntab[oi] = old;
         }
         m_func_table = std::move(ntab);
+        empty_idx    = static_cast<std::size_t>(h) & nmask;
+        while (m_func_table[empty_idx].ty != nullptr)
+            empty_idx = (empty_idx + 1u) & nmask;
     }
 
-    std::size_t mask = m_func_table.size() - 1u;
-    std::size_t idx  = static_cast<std::size_t>(h) & mask;
-    while (m_func_table[idx].ty != nullptr)
-        idx = (idx + 1u) & mask;
-    m_func_table[idx] = func_slot_t{h, f};
+    m_func_table[empty_idx] = func_slot_t{h, f};
     ++m_func_count;
     ++m_persist_epoch;
 

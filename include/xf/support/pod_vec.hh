@@ -7,6 +7,7 @@
 #include <span>
 #include <sys/mman.h>
 #include <type_traits>
+#include <unistd.h>
 
 #include "xf/support/types.hh"
 
@@ -139,6 +140,11 @@ private:
     static constexpr std::size_t mmap_threshold = 256u * 1024u;
     static constexpr std::size_t huge_size      = 2u * 1024u * 1024u;
 
+    static bool has_thp() noexcept {
+        static const bool thp = (::access("/sys/kernel/mm/transparent_hugepage/enabled", R_OK) == 0);
+        return thp;
+    }
+
     void reallocate(std::size_t new_cap) {
         std::size_t bytes     = new_cap * sizeof(T);
         T*          new_data  = nullptr;
@@ -146,8 +152,19 @@ private:
 
         if (bytes >= mmap_threshold) {
             std::size_t mapped = (bytes + 4095u) & ~std::size_t{4095};
-            void*       mem    = nullptr;
-            if (mapped >= huge_size) {
+#if defined(__linux__) && defined(MREMAP_MAYMOVE)
+            if (m_mapped_bytes > 0u) {
+                void* rem = ::mremap(m_data, m_mapped_bytes, mapped, MREMAP_MAYMOVE);
+                if (rem != MAP_FAILED) {
+                    m_data         = static_cast<T*>(rem);
+                    m_mapped_bytes = mapped;
+                    m_cap          = mapped / sizeof(T);
+                    return;
+                }
+            }
+#endif
+            void* mem = nullptr;
+            if (mapped >= huge_size && has_thp()) {
                 mapped             = (mapped + huge_size - 1u) & ~(huge_size - 1u);
                 std::size_t span   = mapped + huge_size;
                 void*       raw    = ::mmap(nullptr, span, PROT_READ | PROT_WRITE,

@@ -22,8 +22,11 @@ namespace xf {
 struct sema_snapshot_t;
 
 struct frozen_tmpl_ext_t {
-    template_inst_entry_t* insts          = nullptr;
-    template_spec_t*       specs          = nullptr;
+    template_inst_entry_t*  insts           = nullptr;
+    template_inst_entry_t** inst_hash_slots = nullptr;
+    u32                     inst_hash_cap   = 0;
+    u32                     inst_count      = 0;
+    template_spec_t*        specs           = nullptr;
     template_decl_t*       ool_nested     = nullptr;
     template_decl_t*       ool_methods    = nullptr;
     template_decl_t*       ool_statics    = nullptr;
@@ -430,8 +433,12 @@ public:
     void           add_using_decl(decl_t* target, sym_id_t name);
     void           add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target);
     ns_decl_t*     lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept;
-    decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
-    template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true) const noexcept;
+    decl_t*        lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true,
+                                       const ns_decl_t* skip_ns = nullptr) const noexcept;
+    decl_t*        lookup_tag_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true,
+                                           const ns_decl_t* skip_ns = nullptr) const noexcept;
+    template_decl_t* lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using = true,
+                                                  const ns_decl_t* skip_ns = nullptr) const noexcept;
     void             collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
                                                     std::vector<template_decl_t*>& out) const;
     void             collect_in_namespace(ns_decl_t* ns, sym_id_t name, std::vector<decl_t*>& out) const;
@@ -639,30 +646,13 @@ public:
         return (t != nullptr && t->is_frozen) ? t->insts : nullptr;
     }
 
-    void prepend_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent) {
-        if (t == nullptr || ent == nullptr)
-            return;
-        if (!t->is_frozen) {
-            ent->next = t->insts;
-            t->insts  = ent;
-        } else {
-            frozen_tmpl_ext_t& ext = get_or_add_frozen_tmpl_ext(t);
-            ent->next              = ext.insts;
-            ext.insts              = ent;
-        }
-    }
-
-    void pop_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent) noexcept {
-        if (t == nullptr || ent == nullptr)
-            return;
-        if (!t->is_frozen) {
-            if (t->insts == ent)
-                t->insts = ent->next;
-        } else if (frozen_tmpl_ext_t* ext = find_frozen_tmpl_ext(t); ext != nullptr) {
-            if (ext->insts == ent)
-                ext->insts = ent->next;
-        }
-    }
+    void prepend_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent);
+    void pop_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent) noexcept;
+    template_inst_entry_t* find_tmpl_inst(const template_decl_t*          t,
+                                          u64                             key,
+                                          std::span<const template_arg_t> args,
+                                          bool                            relax_hash,
+                                          bool                            want_decl) const noexcept;
 
     template_spec_t* tmpl_local_specs(const template_decl_t* t) const noexcept {
         if (t == nullptr)
@@ -969,6 +959,8 @@ public:
     }
     void push_active_inst(const template_decl_t* tmpl, u64 key) { m_active_insts.emplace_back(tmpl, key); }
     void pop_active_inst() noexcept { if (!m_active_insts.empty()) m_active_insts.pop_back(); }
+    u32  ns_scope_depth() const noexcept { return m_ns_scope_depth; }
+    void set_ns_scope_depth(u32 d) noexcept { m_ns_scope_depth = d; }
     void set_current_ns(ns_decl_t* ns) noexcept { m_current_ns = resolve_mutable_ns(ns); }
 
     // Access control & class finalization.
@@ -986,16 +978,18 @@ public:
         const token_t* toks  = nullptr;
         u32            count = 0;
     };
-    void set_decl_requires(const decl_t* d, std::span<const token_t> toks) {
+    void set_decl_requires(decl_t* d, std::span<const token_t> toks) {
         if (d == nullptr || toks.empty())
             return;
         bump_persist_epoch();
+        if ((d->flags & decl_flag_frozen) == 0u)
+            d->flags |= decl_flag_has_requires;
         token_t* copy = m_tu.sema_arena.alloc_array<token_t>(toks.size());
         std::memcpy(copy, toks.data(), toks.size() * sizeof(token_t));
         m_decl_requires[d] = decl_requires_t{copy, static_cast<u32>(toks.size())};
     }
     std::span<const token_t> decl_requires(const decl_t* d) const noexcept {
-        if (d == nullptr)
+        if (d == nullptr || (d->flags & decl_flag_has_requires) == 0u || m_decl_requires.empty())
             return {};
         auto it = m_decl_requires.find(d);
         if (it == m_decl_requires.end())
@@ -1206,6 +1200,7 @@ private:
     std::unordered_map<const void*, u32>                     m_scoped_anon_next;
     ns_decl_t*                        m_current_ns        = nullptr;
     u32                               m_depth             = 0;
+    u32                               m_ns_scope_depth    = 0;
     u32                               m_func_scope_depth  = 0;
     u32                               m_decl_seq          = 1u;
     u32                               m_phase1_max_seq    = 0u;

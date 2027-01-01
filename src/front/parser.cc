@@ -496,6 +496,9 @@ parser_t::decl_spec_t parser_t::parse_decl_specs(bool allow_ctor_no_type) {
 
         sym_id_t s = cur().sym;
 
+        // Fast bypass: 99% of user typedefs/records/identifiers have kw_flags(s) == kwf_none,
+        // skipping all ~55 keyword/storage/qualifier/builtin-type branches in a single load!
+        if (m_sema.kw_flags(s) != kwf_none) {
         if (s == m_syms.s___extension__) {
             advance();
             continue;
@@ -767,6 +770,7 @@ parser_t::decl_spec_t parser_t::parse_decl_specs(bool allow_ctor_no_type) {
             }
             continue;
         }
+        } // end kw_flags(s) != kwf_none
 
         // Typedef / class / enum / template-id / builtin-type-xform only if no other type specifier has been seen yet.
         bool any_ts = explicit_t != nullptr || saw_void || saw_bool || saw_char || saw_wchar

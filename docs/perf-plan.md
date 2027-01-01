@@ -331,3 +331,52 @@ user, `33.3%`).
 4. **Cold single-TU `.xfi` v4 regression**: eliminate the `+45 ms` / `+142 MB` RSS penalty of `--image libcxx_v4.xfi` on single-TU invocations via demand-paged / lean image loading.
 5. **Object bloat (`21.7 MB` vs `4.5 MB` at `-O2`; `60.1 MB` at `-O0`)**: inspect ELF sections, COMDAT/weak emission duplication, relocations, `.eh_frame`/DWARF, and code density.
 6. **Native `-O2` runtime parity (`sieve(2M)` / `stage2/xf` loops)**: lowest priority; alias-aware LICM, loop-strength reduction, and linear-scan call-splitting after compile-speed goals are met.
+
+### 5.4 Phase 8 Progress Results (Items 1, 3, 4, 5 Completed)
+
+Verified under GCC 16.2.1 (`debugoptimized`, 24/24 tests, 0 warnings), Clang
+23.1.7 (`address,undefined` + `XF_VERIFY_MEMO=1` + `mprotect(PROT_READ)` +
+`-Dwerror=true`, 24/24 tests, 0 warnings), 33-TU `-O2` determinism (`0/33` `.o`
+diffs across `-j0 == -j1 == --no-odr-cache == --no-sema-snapshot`), cross-target
+x86-64 `-O2` (`33/33` TUs clean in `857.8 ms` wall / `9.03 s` CPU), and full
+3-stage AArch64 `-O2` self-hosting (`stage2 == stage3`, `0/33` `.o` diffs and
+byte-identical `5.57 MB` linked binary).
+
+#### Implemented in Phase 8 (Items 1, 3, 4, 5)
+- **IR SSA optimizer & inliner (`src/ir/opt.cc`, `include/xf/ir/opt.hh`, `src/backend/native.cc`)**:
+  - Fixed quadratic $O(K \cdot P^2)$ `fn.add_phi_in` in `run_mem2reg` via exact per-block pre-allocated `fn.phi_pool` slices, hoisted `pushed` stack, and deduplicated DF pushes.
+  - Replaced full-function `std::vector<std::vector<u32>> users(ni)` in `run_sroa` with a candidate-alloca + direct-GEP pre-scan and sparse `small_vec_t` use lists; gated `run_empty_loop_elim` on `run_licm` back-edge detection; added lazy `rep` allocation in `run_const_and_copy_prop` (skips `apply_replacements` on in-place-only folds); coalesced `compact_func` calls in `run_simplify_cfg` and `run_targeted_inline`.
+  - Avoided deep-copying pure leaf callees in `run_targeted_inline` (`callee_view` points directly into `mod.funcs[fid]` when the callee calls no other eligible callee), replaced per-caller `std::unordered_map` `round_rep` with flat `small_vec_t`, restricted `caller_fids` to callers with eligible calls, propagated `pre_cleaned` / `caller_modified` into `optimize_func`, and widened `tiny_free` (`<= 16/20` insts) + single-caller discardable (`<= 32` insts) inlining to eliminate redundant `linkonce_odr` wrappers.
+  - Replaced `std::unordered_map` remaps in `native.cc:build_compiled_entry` with stack `small_vec_t`.
+- **Frontend parser, Sema, templates, and preprocessor (`include/xf/front/*`, `src/front/*`, `src/lex/pp.cc`)**:
+  - Eliminated `bind_reopened_ns_members` in `parse_namespace_def` via `m_ns_scope_depth` tracking and `lookup_tag_in_namespace`; added `skip_ns` to namespace lookups so `std` skips re-searching inline `std::__1`; merged `lookup_type`'s duplicate namespace walk.
+  - Added per-template open-addressed `inst_hash_slots` (`XF_VERIFY_MEMO`-checked), cached function-template deduction parameter bounds (`deduce_lp_off`/`deduce_rp_off`/`deduce_min_args`/`deduce_max_args`), `std::span` + `small_vec_t` deduction/matching buffers, `decl_flag_has_requires`, wired `member_bloom` + `method_hash` in `lookup_in_record`, raw `m_tok_ptr`/`m_tok_len` cursor in `parser_t`, `kw_flags` fast bypass in `parse_decl_specs`, single-probe insert in `type_system_t::func_of`, cached ODR token-spelling digests (`odr_hash.hh`), inline single-symbol PP hide sets, flat stack macro-argument slices, and direct non-macro scan in `pp.cc:expand_stream`.
+  - Fixed two compiler defects uncovered during `XF_VERIFY_MEMO` and 3-stage self-hosting verification: froze CTAD deduction guides (`t->guides`), `t->alias_target`, and `r->friend_classes` in `sema_snapshot.cc`, and implemented forward/reverse element loops for array-typed non-trivial record data members in `lower_cxx.cc` + `finalize_lazy_special_members` (`template.cc`).
+- **Parallel scaling, memory, ODR cache, and ELF size (`src/support/arena.cc`, `include/xf/support/pod_vec.hh`, `src/ir/odr_cache.cc`, `src/backend/elf_emit.cc`, `src/driver/main.cc`)**:
+  - Added lock-free `thread_local` arena chunk stash (`g_tls_chunk_max = 4`), `1 GiB` global pool, Linux `mremap` growth in `pod_vec_t`, and coalesced parallel `MADV_DONTNEED` teardown reusing already-live batch workers before `_Exit` (cutting `exit_group` teardown `162 -> 41 ms`).
+  - Sharded `odr_cache_t` across 64 cache-line-aligned shards with zero-allocation flat open-addressed `entry_shard_t` and `sym_shard_t` tables; disabled one-shot parallel batch `sema_snapshot` (retained for `-j1` and `--daemon`) and skipped serial `scan_leading`; replaced 33 `std::ifstream` opens in LPT ranking with `stat` + 2 KiB head reads; deduplicated `".group"` and tail-shared `".rela"` section names in `.shstrtab`.
+
+#### Controlled 33-TU `sheaf` Self-Build Comparison (`67k` LOC, AArch64 12-core, LPT 12-worker pool for Clang/GCC)
+
+| Mode (12 cores) | `3c21055` Baseline | Current `xf` | `clang++ 23.1.7` (LPT) | `g++ 16.2.1` (LPT) | `xf` vs `clang++` | `xf` vs `g++` |
+|---|---:|---:|---:|---:|---:|---:|
+| `-fsyntax-only` (`-j0 .xfi`) | `1.416 s` / `7.70 s` CPU | **`597.8 ms`** / `5.90 s` CPU | — | — | — | — |
+| `-c -O0` (`-j0 .xfi`) | `1.781 s` / `10.30 s` (`60.1 MB`) | **`821.9 ms`** / `8.18 s` (`46.62 MB`) | — | — | — | — |
+| `-c -O2` (`-j0 .xfi`, cool / warm) | `1.958 s` / `12.39 s` (`21.7 MB`) | **`864.8–907.9 ms`** / **`9.09–9.87 s`** (`10.65 MB`) | `8.183 s` / `80.31 s` (`4.78 MB`) | `15.357 s` / `155.55 s` (`4.70 MB`) | **`9.0x–9.5x` wall** / **`8.1x–8.8x` CPU** | **`16.9x–17.8x` wall** / **`15.8x–17.1x` CPU** |
+| `-c -O2` (`-j1 .xfi`) | `8.417 s` / `11.19 s` CPU | **`5.981 s`** / **`7.10 s`** CPU (`321 MB` RSS) | `80.31 s` CPU | `155.55 s` CPU | **`11.31x` CPU** | **`21.90x` CPU** |
+| Self-hosted `stage2/xf -j0 -O2` | `4.156 s` / `34.99 s` CPU (`7.87 MB` bin) | **`2.193 s`** / **`23.84 s`** CPU (`5.57 MB` bin) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`3.73x` wall** / `3.37x` CPU | **`7.00x` wall** / `6.52x` CPU |
+
+#### Controlled Single-TU `src/driver/main.cc` (Best of 3)
+
+| Compiler / Mode | Wall | CPU (`user / sys`) | Peak RSS | Ratio vs Clang / GCC |
+|---|---:|---:|---:|---|
+| `xf` cold `-fsyntax-only` | `582.2 ms` | `0.55 s` (`0.44 / 0.11`) | `189.2 MB` | — |
+| `xf` `--image libcxx_v4.xfi` `-fsyntax-only` | **`517.3 ms`** | **`0.50 s`** (`0.43 / 0.07`) | **`184.6 MB`** | Beats cold on wall, CPU, and RSS |
+| `xf` cold `-c -O2` | `682.1 ms` | `0.82 s` (`0.71 / 0.11`) | `215.1 MB` | — |
+| `xf` `--image libcxx_v4.xfi` `-c -O2` | **`606.8 ms`** | **`0.75 s`** (`0.62 / 0.14`) | **`212.7 MB`** | **`9.97x` wall vs Clang, `12.04x` vs GCC; `2.0x–2.4x` lower RSS** |
+| `clang++ 23.1.7` `-c -O2` | `6,050.4 ms` | `5.68 s` (`5.31 / 0.37`) | `426.2 MB` | `1.0x` |
+| `g++ 16.2.1` `-c -O2` | `7,303.8 ms` | `7.13 s` (`6.77 / 0.37`) | `518.2 MB` | `1.0x` |
+
+#### Remaining Phase 8 Items
+- **Item 2 (Cross-TU template instantiation sharing & persisted Sema)**: `g++ 16` is cleared at `16.9x–17.8x` wall / `15.8x–17.1x` CPU and single-TU / `-j1` vs `clang++ 23` are at `9.97x` wall / `11.31x` CPU; clearing `>= 10x` on parallel `-j0` CPU (`9.09–9.87 s` -> `<= 8.0 s`) and breaking the `5.90 s` 33-TU `-fsyntax-only` floor requires sharing instantiated `std::` class/function template Sema across TUs beyond the frozen header prefix.
+- **Item 6 (Native `-O2` runtime parity)**: alias-aware LICM, loop-strength reduction, and linear-scan call-splitting to further close the `stage2/xf` (`2.193 s`) and `sieve(2M)` loop codegen gap.

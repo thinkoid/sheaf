@@ -1,34 +1,27 @@
 #include "xf/support/arena.hh"
+#include "xf/support/thread_pool.hh"
 
+#include <algorithm>
 #include <cstdlib>
 #include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <vector>
 
 namespace xf {
 
 namespace {
 
-// Bounded thread-safe free list of 2 MiB hugepage-aligned chunks recycled across TUs.
-constexpr std::size_t g_chunk_pool_max = 64u; // up to 128 MiB across worker threads
+// Bounded thread-safe free list + per-thread lock-free stash of 2 MiB hugepage-aligned chunks
+// recycled across TUs without global mutex contention or munmap TLB shootdowns.
+constexpr std::size_t g_chunk_pool_max    = 512u; // up to 1 GiB recycled across batch waves without munmap TLB shootdowns
+constexpr std::size_t g_tls_chunk_max     = 4u;   // up to 8 MiB lock-free per worker thread
 
 std::mutex               g_chunk_pool_mu;
 arena_t::chunk_header_t* g_chunk_pool_head  = nullptr;
 std::size_t              g_chunk_pool_count = 0u;
 
-arena_t::chunk_header_t* pop_pooled_chunk() noexcept {
-    std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
-    arena_t::chunk_header_t*    c = g_chunk_pool_head;
-    if (c != nullptr) {
-        g_chunk_pool_head = c->next;
-        --g_chunk_pool_count;
-        c->next = nullptr;
-    }
-
-    return c;
-}
-
-void push_pooled_chunks(arena_t::chunk_header_t* head) noexcept {
+void push_global_chunks(arena_t::chunk_header_t* head) noexcept {
     arena_t::chunk_header_t* overflow = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
@@ -55,6 +48,64 @@ void push_pooled_chunks(arena_t::chunk_header_t* head) noexcept {
     }
 }
 
+struct tls_chunk_stash_t {
+    arena_t::chunk_header_t* head  = nullptr;
+    std::size_t              count = 0u;
+
+    ~tls_chunk_stash_t() noexcept {
+        if (head != nullptr) {
+            push_global_chunks(head);
+            head  = nullptr;
+            count = 0u;
+        }
+    }
+};
+
+tls_chunk_stash_t& tls_stash() noexcept {
+    thread_local tls_chunk_stash_t stash;
+    return stash;
+}
+
+arena_t::chunk_header_t* pop_pooled_chunk() noexcept {
+    tls_chunk_stash_t& st = tls_stash();
+    if (st.head != nullptr) {
+        arena_t::chunk_header_t* c = st.head;
+        st.head                    = c->next;
+        --st.count;
+        c->next = nullptr;
+        return c;
+    }
+
+    std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
+    arena_t::chunk_header_t*    c = g_chunk_pool_head;
+    if (c != nullptr) {
+        g_chunk_pool_head = c->next;
+        --g_chunk_pool_count;
+        c->next = nullptr;
+    }
+
+    return c;
+}
+
+void push_pooled_chunks(arena_t::chunk_header_t* head) noexcept {
+    tls_chunk_stash_t&       st   = tls_stash();
+    arena_t::chunk_header_t* rest = nullptr;
+    while (head != nullptr) {
+        arena_t::chunk_header_t* next = head->next;
+        if (!head->oversized && head->mapped_size == arena_chunk_size && st.count < g_tls_chunk_max) {
+            head->next = st.head;
+            st.head    = head;
+            ++st.count;
+        } else {
+            head->next = rest;
+            rest       = head;
+        }
+        head = next;
+    }
+    if (rest != nullptr)
+        push_global_chunks(rest);
+}
+
 std::size_t os_page_size() noexcept {
     static const std::size_t ps = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
 
@@ -63,6 +114,11 @@ std::size_t os_page_size() noexcept {
 
 std::size_t round_up(std::size_t n, std::size_t align) noexcept {
     return (n + align - 1u) & ~(align - 1u);
+}
+
+bool kernel_has_thp() noexcept {
+    static const bool has = (::access("/sys/kernel/mm/transparent_hugepage/enabled", R_OK) == 0);
+    return has;
 }
 
 void* map_hugepage_aligned(std::size_t bytes) noexcept {
@@ -84,7 +140,8 @@ void* map_hugepage_aligned(std::size_t bytes) noexcept {
 
     void* aligned = reinterpret_cast<void*>(aligned_addr);
 #ifdef MADV_HUGEPAGE
-    ::madvise(aligned, bytes, MADV_HUGEPAGE);
+    if (kernel_has_thp())
+        ::madvise(aligned, bytes, MADV_HUGEPAGE);
 #endif
 
     return aligned;
@@ -97,7 +154,7 @@ void* map_pages(std::size_t bytes) noexcept {
         return nullptr;
 
 #ifdef MADV_HUGEPAGE
-    if (bytes >= arena_chunk_size)
+    if (bytes >= arena_chunk_size && kernel_has_thp())
         ::madvise(p, bytes, MADV_HUGEPAGE);
 #endif
 
@@ -344,6 +401,74 @@ void arena_t::release() noexcept {
     m_bytes_allocated = 0;
     m_bytes_mapped    = 0;
     m_chunk_count     = 0;
+}
+
+void flush_thread_arena_stash() noexcept {
+    tls_chunk_stash_t& st = tls_stash();
+    if (st.head != nullptr) {
+        arena_t::chunk_header_t* h = st.head;
+        st.head                    = nullptr;
+        st.count                   = 0u;
+        push_global_chunks(h);
+    }
+}
+
+void release_arena_pool_parallel(u32 threads, const madvise_span_t* extra,
+                                 std::size_t extra_count) noexcept {
+    flush_thread_arena_stash();
+
+    struct raw_span_t {
+        std::uintptr_t addr = 0u;
+        std::size_t    len  = 0u;
+    };
+    std::vector<raw_span_t> raw;
+    {
+        std::lock_guard<std::mutex> lk(g_chunk_pool_mu);
+        raw.reserve(g_chunk_pool_count + extra_count);
+        while (g_chunk_pool_head != nullptr) {
+            raw.push_back(raw_span_t{reinterpret_cast<std::uintptr_t>(g_chunk_pool_head),
+                                     g_chunk_pool_head->mapped_size});
+            g_chunk_pool_head = g_chunk_pool_head->next;
+        }
+        g_chunk_pool_count = 0u;
+    }
+    for (std::size_t i = 0u; i < extra_count; ++i) {
+        if (extra[i].addr != nullptr && extra[i].len > 0u)
+            raw.push_back(raw_span_t{reinterpret_cast<std::uintptr_t>(extra[i].addr), extra[i].len});
+    }
+    if (raw.empty())
+        return;
+
+    // Sort and coalesce contiguous chunks so we issue ~16-24 large madvise() calls instead of ~400,
+    // cutting cross-core TLB shootdowns while still giving every live worker a ~32 MiB slice.
+    std::sort(raw.begin(), raw.end(), [](const raw_span_t& a, const raw_span_t& b) {
+        return a.addr < b.addr;
+    });
+
+    constexpr std::size_t   k_slice_max = 32u * 1024u * 1024u;
+    std::vector<raw_span_t> slices;
+    slices.reserve(32u);
+    std::size_t i = 0u;
+    while (i < raw.size()) {
+        std::uintptr_t start = raw[i].addr;
+        std::uintptr_t end   = start + raw[i].len;
+        ++i;
+        while (i < raw.size() && raw[i].addr == end) {
+            end += raw[i].len;
+            ++i;
+        }
+        while (start < end) {
+            std::size_t take = std::min<std::size_t>(end - start, k_slice_max);
+            slices.push_back(raw_span_t{start, take});
+            start += take;
+        }
+    }
+
+    thread_pool_t::global().parallel_for(slices.size(), threads, [&](std::size_t idx) {
+#ifdef MADV_DONTNEED
+        ::madvise(reinterpret_cast<void*>(slices[idx].addr), slices[idx].len, MADV_DONTNEED);
+#endif
+    });
 }
 
 } // namespace xf

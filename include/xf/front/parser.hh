@@ -12,6 +12,8 @@ class parser_t {
 public:
     parser_t(std::span<const token_t> tokens, sema_t& sema) noexcept
         : m_toks(tokens),
+          m_tok_ptr(tokens.data()),
+          m_tok_len(tokens.size()),
           m_sema(sema),
           m_syms(sema.parser_syms()),
           m_prev_active_parser(sema.active_parser()) {
@@ -158,17 +160,26 @@ private:
     static inline constexpr token_t s_eof_tok{tok_kind_t::eof, tf_none, 0u, 0u, sym_invalid, 0u, 0};
 
     const token_t& cur() const noexcept {
-        return m_pos < m_toks.size() ? m_toks[m_pos] : s_eof_tok;
+        return m_pos < m_tok_len ? m_tok_ptr[m_pos] : s_eof_tok;
     }
-    const token_t& peek(std::size_t ahead = 1u) const noexcept {
+    const token_t& peek() const noexcept {
+        std::size_t idx = m_pos + 1u;
+        if (idx < m_tok_len) {
+            if (m_tok_ptr[idx].kind != tok_kind_t::pragma) [[likely]]
+                return m_tok_ptr[idx];
+            return peek(1u);
+        }
+        return s_eof_tok;
+    }
+    const token_t& peek(std::size_t ahead) const noexcept {
         std::size_t idx = m_pos;
-        while (ahead > 0u && idx < m_toks.size()) {
+        while (ahead > 0u && idx < m_tok_len) {
             ++idx;
-            while (idx < m_toks.size() && m_toks[idx].kind == tok_kind_t::pragma)
+            while (idx < m_tok_len && m_tok_ptr[idx].kind == tok_kind_t::pragma)
                 ++idx;
             --ahead;
         }
-        return idx < m_toks.size() ? m_toks[idx] : s_eof_tok;
+        return idx < m_tok_len ? m_tok_ptr[idx] : s_eof_tok;
     }
     tok_kind_t     kind() const noexcept { return cur().kind; }
     bool           at_eof() const noexcept { return cur().kind == tok_kind_t::eof; }
@@ -207,20 +218,28 @@ private:
             m_cur_pack = v;
         }
     }
-    void consume_pragmas() noexcept {
-        while (m_pos < m_toks.size() && m_toks[m_pos].kind == tok_kind_t::pragma) {
-            apply_pragma_tok(m_toks[m_pos]);
+    void consume_pragmas_slow() noexcept {
+        while (m_pos < m_tok_len && m_tok_ptr[m_pos].kind == tok_kind_t::pragma) {
+            apply_pragma_tok(m_tok_ptr[m_pos]);
             ++m_pos;
         }
     }
+    void consume_pragmas() noexcept {
+        if (m_pos < m_tok_len && m_tok_ptr[m_pos].kind == tok_kind_t::pragma) [[unlikely]]
+            consume_pragmas_slow();
+    }
 
     const token_t& advance() noexcept {
-        const token_t& t = cur();
-        if (m_pos < m_toks.size() && t.kind != tok_kind_t::eof) {
-            ++m_pos;
-            consume_pragmas();
+        if (m_pos < m_tok_len) [[likely]] {
+            const token_t& t = m_tok_ptr[m_pos];
+            if (t.kind != tok_kind_t::eof) [[likely]] {
+                ++m_pos;
+                if (m_pos < m_tok_len && m_tok_ptr[m_pos].kind == tok_kind_t::pragma) [[unlikely]]
+                    consume_pragmas_slow();
+            }
+            return t;
         }
-        return t;
+        return s_eof_tok;
     }
     bool           match(tok_kind_t k) noexcept {
         if (kind() == k) {
@@ -330,6 +349,8 @@ private:
     expr_t* parse_string_lits();
 
     std::span<const token_t> m_toks;
+    const token_t*           m_tok_ptr            = nullptr;
+    std::size_t              m_tok_len            = 0;
     sema_t&                  m_sema;
     const parser_syms_t&     m_syms;
     parser_t*                m_prev_active_parser = nullptr;

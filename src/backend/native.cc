@@ -15,6 +15,7 @@
 #include "native_common.hh"
 #include "xf/ir/opt.hh"
 #include "xf/support/hash.hh"
+#include "xf/support/small_vec.hh"
 #include "xf/support/thread_pool.hh"
 
 namespace xf::backend {
@@ -183,32 +184,38 @@ std::shared_ptr<ir::odr_compiled_entry_t> build_compiled_entry(const ir::odr_com
     ent->code                        = cf.code;
     ent->asm_text                    = cf.asm_text;
 
-    std::unordered_map<u32, u32> fn_remap;
-    std::unordered_map<u32, u32> gl_remap;
+    struct cg_id_pair_t {
+        u32 old_id = 0u;
+        u32 new_id = 0u;
+    };
+    small_vec_t<cg_id_pair_t, 16> fn_remap;
+    small_vec_t<cg_id_pair_t, 16> gl_remap;
 
     auto map_fn = [&](u32 old_fid) -> u32 {
         if (old_fid >= mod.funcs.size() || mod.funcs[old_fid].linkage == ir::linkage_t::internal)
             return ir::invalid_id;
-        auto it = fn_remap.find(old_fid);
-        if (it != fn_remap.end())
-            return it->second;
+        for (const cg_id_pair_t& kv : fn_remap) {
+            if (kv.old_id == old_fid)
+                return kv.new_id;
+        }
         u32               nid = static_cast<u32>(ent->ref_funcs.size());
         const ir::func_t& f   = mod.funcs[old_fid];
         ent->ref_funcs.push_back(ir::odr_func_ref_t{f.name, to_odr_abi_sig(f.sig), !f.is_declaration});
-        fn_remap[old_fid] = nid;
+        fn_remap.push_back(cg_id_pair_t{old_fid, nid});
         return nid;
     };
 
     auto map_gl = [&](u32 old_gid) -> u32 {
         if (old_gid >= mod.globals.size() || mod.globals[old_gid].linkage == ir::linkage_t::internal)
             return ir::invalid_id;
-        auto it = gl_remap.find(old_gid);
-        if (it != gl_remap.end())
-            return it->second;
+        for (const cg_id_pair_t& kv : gl_remap) {
+            if (kv.old_id == old_gid)
+                return kv.new_id;
+        }
         u32                 nid = static_cast<u32>(ent->ref_globals.size());
         const ir::global_t& g   = mod.globals[old_gid];
         ent->ref_globals.push_back(ir::odr_global_ref_t{g.name, g.is_const, g.byte_size, g.align, g.visibility});
-        gl_remap[old_gid] = nid;
+        gl_remap.push_back(cg_id_pair_t{old_gid, nid});
         return nid;
     };
 
@@ -424,8 +431,9 @@ native_result_t compile_native(ir::module_t& mod, const native_options_t& opts) 
         n_threads   = hc > 0u ? hc : 1u;
     }
 
+    std::vector<u8> pre_cleaned;
     if (opts.opt_level >= 2u)
-        res.opt_stats.inlined_calls = ir::run_module_inline_and_strip(mod, n_threads);
+        res.opt_stats.inlined_calls = ir::run_module_inline_and_strip(mod, n_threads, &pre_cleaned);
 
     // 2. Collect surviving defined functions and probe compiled-code ODR cache BEFORE per-function opt/codegen.
     std::vector<u32> def_fids;
@@ -476,8 +484,11 @@ native_result_t compile_native(ir::module_t& mod, const native_options_t& opts) 
             }
         }
 
-        if (opts.opt_level > 0u)
-            per_fn_stats[idx] = ir::optimize_func(fn, opts.opt_level);
+        if (opts.opt_level > 0u) {
+            u32  fid     = def_fids[idx];
+            bool cleaned = (fid < pre_cleaned.size() && pre_cleaned[fid] != 0u);
+            per_fn_stats[idx] = ir::optimize_func(fn, opts.opt_level, cleaned);
+        }
         ir::split_critical_edges(fn);
         if (mod.target.arch == ir::arch_t::aarch64)
             compiled[idx] = detail::codegen_aarch64(mod, fn, opts.opt_level, opts.emit_asm);

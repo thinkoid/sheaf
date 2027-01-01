@@ -1,3 +1,5 @@
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -846,8 +848,6 @@ int run_compile(const std::vector<std::string>& args,
     xf::ir::odr_cache_t& shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
     xf::shared_pp_cache_t  local_pp_cache;
     local_pp_cache.enable_disk_cache       = (src_jobs.size() > 1u);
-    local_pp_cache.enable_xfi_record       = (src_jobs.size() > 1u);
-    local_pp_cache.restrict_to_shared      = (src_jobs.size() > 1u);
     const bool has_precompiled_replays     = (has_image && img_ptr->replay_count() > 0u
                                               && raw_defines.empty() && base_pp_cfg.undefs.empty()
                                               && !no_stdinc && cpp_std_ver == 202302u);
@@ -857,8 +857,15 @@ int run_compile(const std::vector<std::string>& args,
                                                         ? &local_pp_cache
                                                         : nullptr);
     shared_sema_cache_t    local_sema_cache;
-    shared_sema_cache_t*   shared_sema_cache = (!no_sema_snapshot && mode != driver_mode_t::preprocess
-                                                && has_image && (src_jobs.size() > 1u || daemon_ctx != nullptr))
+    // In parallel one-shot batch mode, header parsing takes ~27 ms while building + remapping a
+    // one-shot prefix snapshot costs more wall/CPU than direct parsing; keep snapshots active in
+    // warm daemon mode and serial (-j1) batch mode.
+    const bool             want_sema_snap = (!no_sema_snapshot && mode != driver_mode_t::preprocess
+                                             && has_image
+                                             && (daemon_ctx != nullptr || (src_jobs.size() > 1u && jobs == 1u)));
+    local_pp_cache.enable_xfi_record       = want_sema_snap;
+    local_pp_cache.restrict_to_shared      = (src_jobs.size() > 1u);
+    shared_sema_cache_t*   shared_sema_cache = want_sema_snap
                                                    ? (daemon_ctx != nullptr ? &daemon_ctx->sema_cache
                                                                             : &local_sema_cache)
                                                    : nullptr;
@@ -954,8 +961,7 @@ int run_compile(const std::vector<std::string>& args,
     // shared by >= 2 TUs (e.g. `ir.hh`, `type.hh`, `native_common.hh`, `<string>`, `<vector>`).
     std::unordered_map<xf::u64, std::size_t> shared_chain_counts;
     std::vector<std::vector<xf::u64>>        job_chains;
-    if (daemon_ctx == nullptr && src_jobs.size() > 1u
-        && (shared_sema_cache != nullptr || (shared_pp_cache != nullptr && has_image))) {
+    if (daemon_ctx == nullptr && src_jobs.size() > 1u && shared_sema_cache != nullptr) {
         const xf::u64 base_chain_seed = has_image
                                             ? xf::hash_u64(base_cli_digest ^ base_dialect_flags ^ img_ptr->stdlib_hash())
                                             : 0u;
@@ -1100,7 +1106,7 @@ int run_compile(const std::vector<std::string>& args,
         }
     } slow_tok_pool;
     slow_tok_pool.max_keep = (effective_jobs > 1u)
-                                 ? std::max<std::size_t>(2u, effective_jobs / 2u)
+                                 ? std::max<std::size_t>(4u, (effective_jobs * 3u) / 4u)
                                  : 1u;
 
     auto batch_t0      = std::chrono::steady_clock::now();
@@ -1254,7 +1260,7 @@ int run_compile(const std::vector<std::string>& args,
                 }
             } slow_tok_guard(slow_tok_pool);
             std::vector<xf::token_t>&                     slow_toks = slow_tok_guard.buf;
-            std::vector<xf::token_t>                      suff_toks;
+            xf::pod_vec_t<xf::token_t>                    suff_toks;
             std::span<const xf::token_t>                  toks;
             bool                                          pp_state_clean   = false;
             std::size_t                                   pp_all_inc_end   = 0u;
@@ -1512,7 +1518,7 @@ int run_compile(const std::vector<std::string>& args,
                     std::vector<xf::sym_id_t> sym_remap(interner.size() + 1u, xf::sym_invalid);
                     xf::u32                   base_lim = interner.base_size();
                     std::size_t               suff_len = toks.size() - mounted_snap->prefix_tok_count;
-                    suff_toks.resize(suff_len);
+                    suff_toks.resize_uninit(suff_len);
                     for (std::size_t k = 0u; k < suff_len; ++k) {
                         xf::token_t t = toks[mounted_snap->prefix_tok_count + k];
                         t.aux         = 0u;
@@ -1552,7 +1558,7 @@ int run_compile(const std::vector<std::string>& args,
                         tu_ptr.reset();
                         mounted_snap.reset();
                         post_interner.reset();
-                        std::vector<xf::token_t>().swap(suff_toks);
+                        suff_toks.release();
                     } else {
                         if (snap_diag.has_errors()) {
                             std::string err_s_txt = snap_err.str();
@@ -1789,20 +1795,30 @@ int run_compile(const std::vector<std::string>& args,
         }
     } else {
         // Longest-Processing-Time-First (LPT) dispatch by source size + direct #include count
-        // keeps header-heavy TUs (e.g. driver/main.cc) in wave 0 without displacing large TUs.
+        // using single-syscall stat + 2 KiB head read (avoids 33 std::ifstream opens before wave 0).
         std::vector<std::pair<std::uintmax_t, std::size_t>> ranked;
         ranked.reserve(src_jobs.size());
+        char hdr_buf[2048];
         for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
-            std::error_code ec;
-            std::uintmax_t  sz   = fs::file_size(src_jobs[i].path, ec);
-            std::uintmax_t  incs = 0u;
-            std::ifstream   ifs(src_jobs[i].path);
-            std::string     line;
-            for (int ln = 0; ln < 96 && std::getline(ifs, line); ++ln) {
-                if (line.find("#include") != std::string::npos)
-                    ++incs;
+            struct stat    st {};
+            std::uintmax_t sz   = (::stat(src_jobs[i].path.c_str(), &st) == 0)
+                                      ? static_cast<std::uintmax_t>(st.st_size)
+                                      : 0u;
+            std::uintmax_t incs = 0u;
+            int            fd   = ::open(src_jobs[i].path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                ssize_t n = ::read(fd, hdr_buf, sizeof(hdr_buf));
+                ::close(fd);
+                if (n > 0) {
+                    std::string_view sv(hdr_buf, static_cast<std::size_t>(n));
+                    std::size_t      pos = 0u;
+                    while ((pos = sv.find("#include", pos)) != std::string_view::npos) {
+                        ++incs;
+                        pos += 8u;
+                    }
+                }
             }
-            ranked.emplace_back((ec ? 0u : sz) + incs * 4096u, i);
+            ranked.emplace_back(sz + incs * 4096u, i);
         }
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
@@ -1841,6 +1857,14 @@ int run_compile(const std::vector<std::string>& args,
             }
         } help_guard(daemon_ctx == nullptr);
 
+        const bool want_parallel_madvise =
+#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer)) \
+    && !defined(__SANITIZE_THREAD__) && !(defined(__has_feature) && __has_feature(thread_sanitizer))
+            (fast_exit && daemon_ctx == nullptr && std::getenv("XF_NO_FAST_EXIT") == nullptr);
+#else
+            false;
+#endif
+
         std::vector<std::thread> workers;
         workers.reserve(effective_jobs);
         for (xf::u32 w = 0u; w < effective_jobs; ++w) {
@@ -1852,10 +1876,31 @@ int run_compile(const std::vector<std::string>& args,
                     compile_one(ranked[slot].second);
                 }
                 if (daemon_ctx == nullptr) {
-                    if (active_workers.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+                    if (want_parallel_madvise)
+                        xf::flush_thread_arena_stash();
+                    if (active_workers.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                        if (want_parallel_madvise) {
+                            std::vector<xf::madvise_span_t> extra_spans;
+                            {
+                                std::lock_guard<std::mutex> lk(slow_tok_pool.mu);
+                                extra_spans.reserve(slow_tok_pool.pool.size());
+                                for (const auto& v : slow_tok_pool.pool) {
+                                    if (v.capacity() >= 16384u) {
+                                        std::uintptr_t p0 = reinterpret_cast<std::uintptr_t>(v.data());
+                                        std::uintptr_t p1 = p0 + v.capacity() * sizeof(xf::token_t);
+                                        std::uintptr_t a0 = (p0 + 4095u) & ~std::uintptr_t{4095};
+                                        std::uintptr_t a1 = p1 & ~std::uintptr_t{4095};
+                                        if (a1 > a0)
+                                            extra_spans.push_back(xf::madvise_span_t{reinterpret_cast<void*>(a0), a1 - a0});
+                                    }
+                                }
+                            }
+                            xf::release_arena_pool_parallel(effective_jobs, extra_spans.data(), extra_spans.size());
+                        }
                         xf::thread_pool_t::global().finish_batch_helping();
-                    else
+                    } else {
                         xf::thread_pool_t::global().help_batch_until_done();
+                    }
                 } else {
                     active_workers.fetch_sub(1u, std::memory_order_relaxed);
                 }

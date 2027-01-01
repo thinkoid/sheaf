@@ -554,8 +554,10 @@ void parser_t::parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline) {
         }
     }
 
-    // Populate lexical scope with existing members of reopened namespace (including frozen CoW base).
-    m_sema.bind_reopened_ns_members(m_sema.current_ns());
+    // Track innermost namespace scope depth so reopened namespaces resolve in O(1) via ns_hash_find
+    // without copying all existing namespace members into lexical binding_t/UndoLog chains.
+    const u32 prev_ns_depth = m_sema.ns_scope_depth();
+    m_sema.set_ns_scope_depth(m_sema.scope_depth());
 
     expect(tok_kind_t::l_brace, "'{'");
     while (!at_eof() && kind() != tok_kind_t::r_brace) {
@@ -566,6 +568,7 @@ void parser_t::parse_namespace_decl(std::vector<decl_t*>& out, bool is_inline) {
     }
     expect(tok_kind_t::r_brace, "'}'");
 
+    m_sema.set_ns_scope_depth(prev_ns_depth);
     for (u32 i = 0; i < depth_pushed; ++i) {
         m_sema.pop_scope();
         m_sema.leave_namespace();
@@ -1879,7 +1882,7 @@ type_t* parser_t::parse_cxx_class_spec(bool is_union, bool is_class, lazy_method
                 else if (fd.qual_scope.ns != nullptr)
                     existing = m_sema.lookup_in_namespace(fd.qual_scope.ns, fd.name, true);
                 else
-                    existing = m_sema.lookup_ordinary(fd.name);
+                    existing = m_sema.lookup_unqualified(fd.name);
                 if (existing != nullptr) {
                     for (decl_t* c = existing; c != nullptr; c = c->next_overload)
                         friend_funcs.push_back(c);

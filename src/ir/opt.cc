@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xf/support/hash.hh"
+#include "xf/support/small_vec.hh"
 #include "xf/support/thread_pool.hh"
 
 namespace xf::ir {
@@ -426,16 +427,51 @@ u32 run_sroa(func_t& fn) {
 
     u32 ni = static_cast<u32>(fn.insts.size());
 
-    // Build use lists per instruction.
-    std::vector<std::vector<u32>> users(ni);
+    // Fast pre-scan: SROA can only split an entry alloca that is targeted by at least one
+    // `gep_bytes` instruction; bail out with zero heap use-list allocations otherwise!
+    std::vector<u32> inst_to_uidx(ni, invalid_id);
+    std::vector<u32> tracked_ids;
+    tracked_ids.reserve(entry_allocas.size() * 2u);
+    for (u32 aid : entry_allocas) {
+        inst_to_uidx[aid] = static_cast<u32>(tracked_ids.size());
+        tracked_ids.push_back(aid);
+    }
+
+    bool any_alloca_gep = false;
     for (const block_t& b : fn.blocks) {
         for (u32 iid : b.insts) {
             const inst_t& ins = fn.insts[iid];
-            for (u32 op : fn.inst_ops(ins))
-                users[op].push_back(iid);
+            if (ins.op == op_t::gep_bytes && ins.op_count() == 2u) {
+                u32 base = fn.inst_op(ins, 0u);
+                if (base < ni && inst_to_uidx[base] != invalid_id) {
+                    any_alloca_gep = true;
+                    if (inst_to_uidx[iid] == invalid_id) {
+                        inst_to_uidx[iid] = static_cast<u32>(tracked_ids.size());
+                        tracked_ids.push_back(iid);
+                    }
+                }
+            }
+        }
+    }
+    if (!any_alloca_gep)
+        return 0u;
+
+    // Build use lists ONLY for candidate allocas and their direct GEPs (instead of all `ni` insts).
+    std::vector<small_vec_t<u32, 4>> users(tracked_ids.size());
+    for (const block_t& b : fn.blocks) {
+        for (u32 iid : b.insts) {
+            const inst_t& ins = fn.insts[iid];
+            for (u32 op : fn.inst_ops(ins)) {
+                u32 ui = (op < ni) ? inst_to_uidx[op] : invalid_id;
+                if (ui != invalid_id)
+                    users[ui].push_back(iid);
+            }
             if (ins.op == op_t::phi) {
-                for (const phi_incoming_t& inc : fn.phi_in(ins))
-                    users[inc.val_id].push_back(iid);
+                for (const phi_incoming_t& inc : fn.phi_in(ins)) {
+                    u32 ui = (inc.val_id < ni) ? inst_to_uidx[inc.val_id] : invalid_id;
+                    if (ui != invalid_id)
+                        users[ui].push_back(iid);
+                }
             }
         }
     }
@@ -458,7 +494,7 @@ u32 run_sroa(func_t& fn) {
         std::vector<u32>         geps_to_kill;
 
         auto inspect_ptr_users = [&](u32 ptr_id, u64 base_off, bool allow_gep) -> bool {
-            for (u32 uid : users[ptr_id]) {
+            for (u32 uid : users[inst_to_uidx[ptr_id]]) {
                 const inst_t& u    = fn.insts[uid];
                 auto          uops = fn.inst_ops(u);
                 if (u.op == op_t::load && !u.is_volatile() && uops.size() == 1u && uops[0] == ptr_id) {
@@ -480,7 +516,7 @@ u32 run_sroa(func_t& fn) {
                         return false;
                     u64 sub_off = base_off + static_cast<u64>(off_signed);
                     geps_to_kill.push_back(uid);
-                    for (u32 gu : users[uid]) {
+                    for (u32 gu : users[inst_to_uidx[uid]]) {
                         const inst_t& gu_ins = fn.insts[gu];
                         auto          gu_ops = fn.inst_ops(gu_ins);
                         if (gu_ins.op == op_t::load && !gu_ins.is_volatile()
@@ -748,7 +784,8 @@ u32 run_mem2reg(func_t& fn) {
             for (u32 p : dom.preds[b]) {
                 u32 runner = p;
                 while (runner != invalid_id && runner != dom.idom[b]) {
-                    df[runner].push_back(b);
+                    if (df[runner].empty() || df[runner].back() != b)
+                        df[runner].push_back(b);
                     if (runner == 0u)
                         break;
                     runner = dom.idom[runner];
@@ -803,8 +840,26 @@ u32 run_mem2reg(func_t& fn) {
                 }
             }
         }
-        for (u32 f = 0u; f < dom.nb; ++f)
-            prepend_block_insts(fn.blocks[f], block_new_phis[f]);
+        std::size_t extra_phi_in = 0u;
+        for (u32 f = 0u; f < dom.nb; ++f) {
+            if (!block_new_phis[f].empty()) {
+                prepend_block_insts(fn.blocks[f], block_new_phis[f]);
+                extra_phi_in += block_new_phis[f].size() * dom.preds[f].size();
+            }
+        }
+        if (extra_phi_in > 0u) {
+            u32 base_off = static_cast<u32>(fn.phi_pool.size());
+            fn.phi_pool.resize(base_off + extra_phi_in);
+            for (u32 f = 0u; f < dom.nb; ++f) {
+                u32 np = static_cast<u32>(dom.preds[f].size());
+                if (np == 0u || block_new_phis[f].empty())
+                    continue;
+                for (u32 pid : block_new_phis[f]) {
+                    fn.insts[pid].set_extra(base_off, 0u);
+                    base_off += np;
+                }
+            }
+        }
     }
 
     // Materialize one undef value per type in entry block for uninitialized reads (batched prefix).
@@ -840,9 +895,11 @@ u32 run_mem2reg(func_t& fn) {
         }
     }
 
-    // Dominator-tree DFS rename pass.
+    // Dominator-tree DFS rename pass (shared pushed stack + O(1) pre-allocated phi_pool fill).
+    std::vector<u32> pushed;
+    pushed.reserve(na * 2u);
     auto rename = [&](auto&& self, u32 b) -> void {
-        std::vector<u32> pushed;
+        const std::size_t mark = pushed.size();
 
         for (u32 iid : fn.blocks[b].insts) {
             const inst_t& ins = fn.insts[iid];
@@ -877,16 +934,20 @@ u32 run_mem2reg(func_t& fn) {
             if (s >= dom.nb)
                 continue;
             for (u32 pid : block_new_phis[s]) {
-                u32 ai = phi_to_aidx[pid - ni];
-                fn.add_phi_in(fn.insts[pid], phi_incoming_t{b, resolve_rep(rep, val_stack[ai].back())});
+                u32     ai  = phi_to_aidx[pid - ni];
+                inst_t& ins = fn.insts[pid];
+                fn.phi_pool[ins.extra_off() + ins.extra_len] =
+                    phi_incoming_t{b, resolve_rep(rep, val_stack[ai].back())};
+                ins.extra_len += 1u;
             }
         }
 
         for (u32 child : dom.dom_children[b])
             self(self, child);
 
-        for (auto it = pushed.rbegin(); it != pushed.rend(); ++it)
-            val_stack[*it].pop_back();
+        for (std::size_t k = pushed.size(); k > mark; --k)
+            val_stack[pushed[k - 1u]].pop_back();
+        pushed.resize(mark);
     };
 
     rename(rename, 0u);
@@ -989,8 +1050,9 @@ u32 run_simplify_cfg(func_t& fn) {
     if (fn.blocks.size() <= 1u)
         return 0u;
 
-    u32  changes = 0u;
-    bool again   = true;
+    u32  changes      = 0u;
+    bool again        = true;
+    bool need_compact = false;
 
     while (again) {
         again            = false;
@@ -1043,7 +1105,8 @@ u32 run_simplify_cfg(func_t& fn) {
         // 2. Prune unreachable blocks and clean stale phi incomings (only if CFG changed or dead blocks exist).
         if (folded_term) {
             compact_func(fn);
-        } else {
+            need_compact = false;
+        } else if (!need_compact) {
             // Fast BFS reachability check to see if any block is unreachable.
             u32              nb = static_cast<u32>(fn.blocks.size());
             std::vector<u8>  reach(nb, 0u);
@@ -1073,13 +1136,14 @@ u32 run_simplify_cfg(func_t& fn) {
         u32              nb = static_cast<u32>(fn.blocks.size());
         std::vector<u32> pred_count(nb, 0u);
         for (u32 bi = 0u; bi < nb; ++bi) {
+            if (fn.blocks[bi].insts.empty())
+                continue;
             for_each_succ(fn, bi, [&](u32 s) {
                 if (s < nb)
                     ++pred_count[s];
             });
         }
 
-        bool merged_any = false;
         for (u32 bi = 0u; bi < nb; ++bi) {
             block_t& a = fn.blocks[bi];
             if (a.insts.empty())
@@ -1125,14 +1189,14 @@ u32 run_simplify_cfg(func_t& fn) {
 
                 pred_count[target] = 0u;
                 ++changes;
-                merged_any = true;
-                again      = true;
+                need_compact = true;
+                again        = true;
             }
         }
-
-        if (merged_any)
-            compact_func(fn);
     }
+
+    if (need_compact)
+        compact_func(fn);
 
     return changes;
 }
@@ -1142,14 +1206,30 @@ u32 run_simplify_cfg(func_t& fn) {
 // ---------------------------------------------------------------------------
 
 u32 run_const_and_copy_prop(func_t& fn) {
-    u32              ni = static_cast<u32>(fn.insts.size());
-    std::vector<u32> rep(ni);
-    for (u32 i = 0u; i < ni; ++i)
-        rep[i] = i;
+    std::vector<u32> rep;
+    bool             any_rep = false;
 
     u32              folded  = 0u;
     bool             changed = true;
     std::vector<u32> entry_consts;
+
+    auto set_rep = [&](u32 old_id, u32 new_id) {
+        if (!any_rep) {
+            u32 ni = static_cast<u32>(fn.insts.size());
+            rep.resize(ni);
+            for (u32 i = 0u; i < ni; ++i)
+                rep[i] = i;
+            any_rep = true;
+        } else if (rep.size() < fn.insts.size()) {
+            u32 old_sz = static_cast<u32>(rep.size());
+            rep.resize(fn.insts.size());
+            for (u32 i = old_sz; i < rep.size(); ++i)
+                rep[i] = i;
+        }
+        rep[old_id] = new_id;
+        ++folded;
+        changed = true;
+    };
 
     auto make_const_int_inplace = [&](inst_t& ins, u64 v) {
         ins.op = op_t::const_int;
@@ -1169,7 +1249,7 @@ u32 run_const_and_copy_prop(func_t& fn) {
 
     while (changed) {
         changed = false;
-        if (rep.size() < fn.insts.size()) {
+        if (any_rep && rep.size() < fn.insts.size()) {
             u32 old_sz = static_cast<u32>(rep.size());
             rep.resize(fn.insts.size());
             for (u32 i = old_sz; i < rep.size(); ++i)
@@ -1178,10 +1258,12 @@ u32 run_const_and_copy_prop(func_t& fn) {
 
         for (u32 bi = 0u; bi < fn.blocks.size(); ++bi) {
             for (u32 iid : fn.blocks[bi].insts) {
-                if (resolve_rep(rep, iid) != iid)
-                    continue;
-                for (u32& op : fn.inst_ops(fn.insts[iid]))
-                    op = resolve_rep(rep, op);
+                if (any_rep) {
+                    if (resolve_rep(rep, iid) != iid)
+                        continue;
+                    for (u32& op : fn.inst_ops(fn.insts[iid]))
+                        op = resolve_rep(rep, op);
+                }
 
                 // Constant folding for 1..64-bit integer binary ops.
                 if (fn.insts[iid].op_count() == 2u && is_int_ty(fn.insts[iid].ty)
@@ -1283,48 +1365,40 @@ u32 run_const_and_copy_prop(func_t& fn) {
                     // Boolean comparison simplifications (eliminates frontend zext(i1)->icmp_ne(0) chains).
                     if (iop == op_t::icmp_ne && c_const && cv == 0u) {
                         if (a.ty == val_ty_t::i1) {
-                            rep[iid] = op0;
-                            ++folded;
-                            changed = true;
+                            set_rep(iid, op0);
                             continue;
                         }
                         if (a.op == op_t::zext && a.op_count() == 1u
                             && fn.insts[fn.inst_op(a, 0u)].ty == val_ty_t::i1) {
-                            rep[iid] = fn.inst_op(a, 0u);
-                            ++folded;
-                            changed = true;
+                            set_rep(iid, fn.inst_op(a, 0u));
                             continue;
                         }
                     } else if (iop == op_t::icmp_eq && c_const && cv == 1u) {
                         if (a.ty == val_ty_t::i1) {
-                            rep[iid] = op0;
-                            ++folded;
-                            changed = true;
+                            set_rep(iid, op0);
                             continue;
                         }
                         if (a.op == op_t::zext && a.op_count() == 1u
                             && fn.insts[fn.inst_op(a, 0u)].ty == val_ty_t::i1) {
-                            rep[iid] = fn.inst_op(a, 0u);
-                            ++folded;
-                            changed = true;
+                            set_rep(iid, fn.inst_op(a, 0u));
                             continue;
                         }
                     }
 
                     // Algebraic identities & strength reduction.
                     if (iop == op_t::add) {
-                        if (c_const && cv == 0u) { rep[iid] = op0; ++folded; changed = true; continue; }
-                        if (a_const && av == 0u) { rep[iid] = op1; ++folded; changed = true; continue; }
+                        if (c_const && cv == 0u) { set_rep(iid, op0); continue; }
+                        if (a_const && av == 0u) { set_rep(iid, op1); continue; }
                     } else if (iop == op_t::sub) {
-                        if (c_const && cv == 0u) { rep[iid] = op0; ++folded; changed = true; continue; }
+                        if (c_const && cv == 0u) { set_rep(iid, op0); continue; }
                         if (op0 == op1) { make_const_int_inplace(fn.insts[iid], 0u); continue; }
                     } else if (iop == op_t::mul) {
                         if ((c_const && cv == 0u) || (a_const && av == 0u)) {
                             make_const_int_inplace(fn.insts[iid], 0u);
                             continue;
                         }
-                        if (c_const && cv == 1u) { rep[iid] = op0; ++folded; changed = true; continue; }
-                        if (a_const && av == 1u) { rep[iid] = op1; ++folded; changed = true; continue; }
+                        if (c_const && cv == 1u) { set_rep(iid, op0); continue; }
+                        if (a_const && av == 1u) { set_rep(iid, op1); continue; }
                         if (c_const && cv > 1u && std::has_single_bit(cv)) {
                             u32 sh           = static_cast<u32>(std::countr_zero(cv));
                             u32 cid          = alloc_entry_const_int(fn, entry_consts, ity, sh);
@@ -1344,7 +1418,7 @@ u32 run_const_and_copy_prop(func_t& fn) {
                             continue;
                         }
                     } else if (iop == op_t::udiv && c_const && cv > 0u && std::has_single_bit(cv)) {
-                        if (cv == 1u) { rep[iid] = op0; ++folded; changed = true; continue; }
+                        if (cv == 1u) { set_rep(iid, op0); continue; }
                         u32 sh           = static_cast<u32>(std::countr_zero(cv));
                         u32 cid          = alloc_entry_const_int(fn, entry_consts, ity, sh);
                         fn.insts[iid].op = op_t::lshr;
@@ -1365,20 +1439,18 @@ u32 run_const_and_copy_prop(func_t& fn) {
                             make_const_int_inplace(fn.insts[iid], 0u);
                             continue;
                         }
-                        if (op0 == op1) { rep[iid] = op0; ++folded; changed = true; continue; }
+                        if (op0 == op1) { set_rep(iid, op0); continue; }
                     } else if (iop == op_t::or_op) {
-                        if (c_const && cv == 0u) { rep[iid] = op0; ++folded; changed = true; continue; }
-                        if (a_const && av == 0u) { rep[iid] = op1; ++folded; changed = true; continue; }
-                        if (op0 == op1) { rep[iid] = op0; ++folded; changed = true; continue; }
+                        if (c_const && cv == 0u) { set_rep(iid, op0); continue; }
+                        if (a_const && av == 0u) { set_rep(iid, op1); continue; }
+                        if (op0 == op1) { set_rep(iid, op0); continue; }
                     } else if (iop == op_t::xor_op) {
-                        if (c_const && cv == 0u) { rep[iid] = op0; ++folded; changed = true; continue; }
-                        if (a_const && av == 0u) { rep[iid] = op1; ++folded; changed = true; continue; }
+                        if (c_const && cv == 0u) { set_rep(iid, op0); continue; }
+                        if (a_const && av == 0u) { set_rep(iid, op1); continue; }
                         if (op0 == op1) { make_const_int_inplace(fn.insts[iid], 0u); continue; }
                     } else if ((iop == op_t::shl || iop == op_t::lshr || iop == op_t::ashr)
                                && c_const && cv == 0u) {
-                        rep[iid] = op0;
-                        ++folded;
-                        changed = true;
+                        set_rep(iid, op0);
                         continue;
                     } else if (op0 == op1) {
                         if (iop == op_t::icmp_eq || iop == op_t::icmp_sle
@@ -1429,9 +1501,7 @@ u32 run_const_and_copy_prop(func_t& fn) {
                     if ((ins.op == op_t::trunc || ins.op == op_t::zext || ins.op == op_t::sext
                          || ins.op == op_t::bitcast || ins.op == op_t::fptrunc || ins.op == op_t::fpext)
                         && src.ty == ins.ty) {
-                        rep[iid] = s0;
-                        ++folded;
-                        changed = true;
+                        set_rep(iid, s0);
                         continue;
                     }
                     if (src.op == op_t::const_int && src.ty != val_ty_t::i128
@@ -1460,15 +1530,11 @@ u32 run_const_and_copy_prop(func_t& fn) {
                     inst_t& ins = fn.insts[iid];
                     auto    ops = fn.inst_ops(ins);
                     if (ops[1] == ops[2]) {
-                        rep[iid] = ops[1];
-                        ++folded;
-                        changed = true;
+                        set_rep(iid, ops[1]);
                         continue;
                     }
                     if (fn.insts[ops[0]].op == op_t::const_int) {
-                        rep[iid] = (fn.insts[ops[0]].imm_u64() & 1u) != 0u ? ops[1] : ops[2];
-                        ++folded;
-                        changed = true;
+                        set_rep(iid, (fn.insts[ops[0]].imm_u64() & 1u) != 0u ? ops[1] : ops[2]);
                         continue;
                     }
                 }
@@ -1479,9 +1545,7 @@ u32 run_const_and_copy_prop(func_t& fn) {
                     u32           off_id  = fn.inst_op(fn.insts[iid], 1u);
                     const inst_t& off     = fn.insts[off_id];
                     if (off.op == op_t::const_int && mask_int(off.imm_u64(), off.ty) == 0u) {
-                        rep[iid] = base_id;
-                        ++folded;
-                        changed = true;
+                        set_rep(iid, base_id);
                         continue;
                     }
                     const inst_t& base = fn.insts[base_id];
@@ -1506,7 +1570,7 @@ u32 run_const_and_copy_prop(func_t& fn) {
     if (!entry_consts.empty())
         prepend_block_insts(fn.blocks[0u], entry_consts);
 
-    if (folded > 0u) {
+    if (any_rep) {
         if (rep.size() < fn.insts.size()) {
             u32 old_sz = static_cast<u32>(rep.size());
             rep.resize(fn.insts.size());
@@ -1922,7 +1986,9 @@ u32 run_dce(func_t& fn) {
 // Pass 8: Loop-Invariant Code Motion (pure non-trapping ops to preheader)
 // ---------------------------------------------------------------------------
 
-u32 run_licm(func_t& fn) {
+u32 run_licm(func_t& fn, bool* out_has_loops = nullptr) {
+    if (out_has_loops != nullptr)
+        *out_has_loops = false;
     if (fn.blocks.size() < 2u)
         return 0u;
 
@@ -1938,6 +2004,8 @@ u32 run_licm(func_t& fn) {
     }
     if (header_latches.empty())
         return 0u;
+    if (out_has_loops != nullptr)
+        *out_has_loops = true;
 
     u32 hoisted = 0u;
 
@@ -2929,25 +2997,47 @@ bool is_inline_eligible(const func_t& callee, u32 call_sites) {
     return true;
 }
 
-bool inline_call_site(func_t&                        caller,
-                      const func_t&                  callee,
-                      u32                            call_bb,
-                      std::size_t                    call_pos,
-                      std::unordered_map<u32, u32>&  round_rep,
-                      bool&                          out_split_block,
-                      std::size_t&                   out_next_pos) {
+struct inline_rep_entry_t {
+    u32 old_id = 0u;
+    u32 new_id = 0u;
+};
+
+using inline_rep_vec_t = small_vec_t<inline_rep_entry_t, 16>;
+
+u32 lookup_inline_rep(const inline_rep_vec_t& rrep, u32 v) noexcept {
+    if (rrep.empty())
+        return v;
+    for (int hop = 0; hop < 16; ++hop) {
+        bool found = false;
+        for (const inline_rep_entry_t& e : rrep) {
+            if (e.old_id == v && e.new_id != v) {
+                v     = e.new_id;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+            break;
+    }
+    return v;
+}
+
+bool inline_call_site(func_t&           caller,
+                      const func_t&     callee,
+                      u32               call_bb,
+                      std::size_t       call_pos,
+                      inline_rep_vec_t& round_rep,
+                      bool&             out_split_block,
+                      std::size_t&      out_next_pos) {
     out_split_block            = false;
     out_next_pos               = call_pos;
     u32              call_iid  = caller.blocks[call_bb].insts[call_pos];
     inst_t           call_copy = caller.insts[call_iid];
     auto             raw_cops  = caller.inst_ops(call_copy);
-    std::vector<u32> call_ops(raw_cops.begin(), raw_cops.end());
-    if (!round_rep.empty()) {
-        for (u32& v : call_ops) {
-            for (auto it = round_rep.find(v); it != round_rep.end() && it->second != v; it = round_rep.find(v))
-                v = it->second;
-        }
-    }
+    small_vec_t<u32, 8> call_ops;
+    call_ops.reserve(raw_cops.size());
+    for (u32 v : raw_cops)
+        call_ops.push_back(lookup_inline_rep(round_rep, v));
 
     bool has_sret_ret   = (callee.sig.ret.kind == abi_kind_t::sret);
     bool has_coerce_ret = (callee.sig.ret.kind == abi_kind_t::coerce);
@@ -3109,7 +3199,7 @@ bool inline_call_site(func_t&                        caller,
 
         out_next_pos = call_pos + spliced_insts.size() + (call_bb == 0u ? entry_allocas.size() : 0u);
         if (ret_val != invalid_id)
-            round_rep[call_iid] = ret_val;
+            round_rep.push_back(inline_rep_entry_t{call_iid, ret_val});
         return true;
     }
 
@@ -3310,17 +3400,17 @@ bool inline_call_site(func_t&                        caller,
             caller.set_phi_in(phi, ret_incomings);
             ret_val = insert_inst_before(caller, cont_bb, 0u, phi);
         }
-        round_rep[call_iid] = ret_val;
+        round_rep.push_back(inline_rep_entry_t{call_iid, ret_val});
     }
 
     return true;
 }
 
-bool inline_tiny_invoke_site(func_t&                       caller,
-                             const func_t&                 callee,
-                             u32                           call_bb,
-                             std::size_t                   call_pos,
-                             std::unordered_map<u32, u32>& round_rep) {
+bool inline_tiny_invoke_site(func_t&           caller,
+                             const func_t&     callee,
+                             u32               call_bb,
+                             std::size_t       call_pos,
+                             inline_rep_vec_t& round_rep) {
     if (callee.blocks.size() != 1u || callee.blocks[0u].insts.empty()
         || callee.insts[callee.blocks[0u].insts.back()].op != op_t::ret) {
         return false;
@@ -3332,16 +3422,13 @@ bool inline_tiny_invoke_site(func_t&                       caller,
     inst_t           inv_copy = caller.insts[inv_iid];
     if (inv_copy.op != op_t::invoke || call_pos + 1u != caller.blocks[call_bb].insts.size())
         return false;
-    u32              norm_bb  = inv_copy.bb_true();
-    u32              lpad_bb  = inv_copy.bb_false();
-    auto             raw_cops = caller.inst_ops(inv_copy);
-    std::vector<u32> call_ops(raw_cops.begin(), raw_cops.end());
-    if (!round_rep.empty()) {
-        for (u32& v : call_ops) {
-            for (auto it = round_rep.find(v); it != round_rep.end() && it->second != v; it = round_rep.find(v))
-                v = it->second;
-        }
-    }
+    u32                 norm_bb  = inv_copy.bb_true();
+    u32                 lpad_bb  = inv_copy.bb_false();
+    auto                raw_cops = caller.inst_ops(inv_copy);
+    small_vec_t<u32, 8> call_ops;
+    call_ops.reserve(raw_cops.size());
+    for (u32 v : raw_cops)
+        call_ops.push_back(lookup_inline_rep(round_rep, v));
 
     bool has_sret_ret = (callee.sig.ret.kind == abi_kind_t::sret);
     std::vector<const abi_arg_t*> non_ignore_params;
@@ -3467,7 +3554,7 @@ bool inline_tiny_invoke_site(func_t&                       caller,
 
     const inst_t& ret_ins = callee.insts[cinsts.back()];
     if (callee.sig.ret.kind == abi_kind_t::direct && ret_ins.op_count() > 0u)
-        round_rep[inv_iid] = val_map[callee.inst_op(ret_ins, 0u)];
+        round_rep.push_back(inline_rep_entry_t{inv_iid, val_map[callee.inst_op(ret_ins, 0u)]});
 
     return true;
 }
@@ -3488,10 +3575,13 @@ void pre_inline_clean(func_t& fn) {
 
 void strip_dead_funcs(module_t& mod);
 
-u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threads) {
+u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, std::vector<u8>& pre_cleaned,
+                        std::vector<u8>& caller_modified, u32 n_threads) {
     u32              nf = static_cast<u32>(mod.funcs.size());
     std::vector<u32> call_counts(nf, 0u);
     was_inlined.assign(nf, 0u);
+    pre_cleaned.assign(nf, 0u);
+    caller_modified.assign(nf, 0u);
 
     for (const func_t& fn : mod.funcs) {
         if (fn.is_declaration)
@@ -3515,6 +3605,7 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
         if (call_counts[fid] > 0u && !fn.is_declaration && !fn.blocks.empty()
             && fn.personality_fn == invalid_id && fn.insts.size() <= 160u) {
             clean_fids.push_back(fid);
+            pre_cleaned[fid] = 1u;
         }
     }
     thread_pool_t::global().parallel_for(clean_fids.size(), n_threads, [&](std::size_t idx) {
@@ -3659,11 +3750,12 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
 
         std::vector<u8> eligible(nf, 0u);
         std::vector<u8> tiny_free(nf, 0u);
+        std::vector<u8> single_discardable(nf, 0u);
         for (u32 fid = 0u; fid < nf; ++fid) {
             if (call_counts[fid] > 0u && is_inline_eligible(mod.funcs[fid], call_counts[fid])) {
-                const func_t& cf = mod.funcs[fid];
-                bool is_tiny_free = false;
-                if (cf.blocks.size() == 1u && cf.insts.size() <= 10u) {
+                const func_t& cf          = mod.funcs[fid];
+                bool          is_tiny_free = false;
+                if (cf.blocks.size() == 1u && cf.insts.size() <= 20u) {
                     u32  ncalls    = 0u;
                     bool has_alloc = false;
                     for (u32 iid : cf.blocks[0u].insts) {
@@ -3673,34 +3765,83 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
                         else if (op == op_t::alloca_op)
                             has_alloc = true;
                     }
-                    if (!has_alloc && ncalls <= 1u)
+                    if (!has_alloc && ((ncalls == 0u && cf.insts.size() <= 20u)
+                                       || (ncalls == 1u && cf.insts.size() <= 16u))) {
                         is_tiny_free = true;
+                    }
                 }
-                if (wave >= 2 && !is_tiny_free)
+                const bool is_single_disc = (call_counts[fid] == 1u && cf.insts.size() <= 32u
+                                             && (cf.linkage == linkage_t::internal
+                                                 || cf.linkage == linkage_t::linkonce_odr));
+                if (wave >= 2 && !is_tiny_free && !is_single_disc)
                     continue;
-                eligible[fid]  = 1u;
-                tiny_free[fid] = is_tiny_free ? 1u : 0u;
+                eligible[fid]           = 1u;
+                tiny_free[fid]          = is_tiny_free ? 1u : 0u;
+                single_discardable[fid] = is_single_disc ? 1u : 0u;
             }
         }
 
-        std::vector<func_t> snapshots;
-        std::vector<u32>    snap_idx(nf, invalid_id);
+        // Only deep-copy an eligible callee if it itself calls another eligible callee (and thus
+        // could be mutated during this wave); pure leaf callees are read directly without copying!
+        std::vector<const func_t*> callee_view(nf, nullptr);
+        std::vector<func_t>        snapshots;
+        std::vector<u32>           snap_fids;
+        bool                       any_eligible = false;
         for (u32 fid = 0u; fid < nf; ++fid) {
-            if (eligible[fid]) {
-                snap_idx[fid] = static_cast<u32>(snapshots.size());
-                snapshots.push_back(mod.funcs[fid]);
+            if (!eligible[fid])
+                continue;
+            any_eligible = true;
+            const func_t& cf       = mod.funcs[fid];
+            bool          may_edit = false;
+            for (const block_t& b : cf.blocks) {
+                for (u32 iid : b.insts) {
+                    const inst_t& ins = cf.insts[iid];
+                    if ((ins.op == op_t::call || ins.op == op_t::invoke)
+                        && ins.target_id < nf && ins.target_id != fid && eligible[ins.target_id]) {
+                        may_edit = true;
+                        break;
+                    }
+                }
+                if (may_edit)
+                    break;
             }
+            if (may_edit)
+                snap_fids.push_back(fid);
+            else
+                callee_view[fid] = &cf;
         }
-        if (snapshots.empty())
+        if (!any_eligible)
             break;
+        snapshots.reserve(snap_fids.size());
+        for (u32 fid : snap_fids) {
+            snapshots.push_back(mod.funcs[fid]);
+            callee_view[fid] = &snapshots.back();
+        }
 
         std::vector<u32> caller_fids;
         caller_fids.reserve(nf);
         for (u32 fid = 0u; fid < nf; ++fid) {
             const func_t& fn = mod.funcs[fid];
-            if (!fn.is_declaration && !fn.blocks.empty())
+            if (fn.is_declaration || fn.blocks.empty())
+                continue;
+            bool has_elig = false;
+            for (const block_t& b : fn.blocks) {
+                for (u32 iid : b.insts) {
+                    const inst_t& ins = fn.insts[iid];
+                    if ((ins.op == op_t::call || ins.op == op_t::invoke)
+                        && ins.target_id < nf && ins.target_id != fid && eligible[ins.target_id]) {
+                        has_elig = true;
+                        break;
+                    }
+                }
+                if (has_elig)
+                    break;
+            }
+            if (has_elig)
                 caller_fids.push_back(fid);
         }
+        if (caller_fids.empty())
+            break;
 
         std::vector<u32>              per_caller_inlined(caller_fids.size(), 0u);
         std::vector<std::vector<u32>> per_caller_callees(caller_fids.size());
@@ -3767,12 +3908,11 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
             u32 local_inlined = 0u;
 
             for (int round = 0; round < 2; ++round) {
-                std::vector<u8>              in_loop_bb = compute_loop_blocks(caller);
-                bool                         did_one    = false;
-                std::unordered_map<u32, u32> round_rep;
+                std::vector<u8>  in_loop_bb;
+                bool             computed_loops = false;
+                bool             did_one        = false;
+                inline_rep_vec_t round_rep;
                 for (u32 bi = 0u; bi < caller.blocks.size(); ++bi) {
-                    const bool bb_in_loop = (bi < in_loop_bb.size() && in_loop_bb[bi] != 0u);
-                    const u32  site_limit = bb_in_loop ? max_callee_loop : max_callee_cold;
                     for (std::size_t pos = 0u; pos < caller.blocks[bi].insts.size(); ) {
                         u32           iid = caller.blocks[bi].insts[pos];
                         const inst_t& ins = caller.insts[iid];
@@ -3782,8 +3922,9 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
                             continue;
                         }
                         u32           callee_fid = ins.target_id;
-                        const func_t& callee     = snapshots[snap_idx[callee_fid]];
+                        const func_t& callee     = *callee_view[callee_fid];
                         const bool    is_tiny    = (tiny_free[callee_fid] != 0u);
+                        const bool    is_single  = (single_discardable[callee_fid] != 0u);
                         if (ins.op == op_t::invoke) {
                             if (is_tiny && inline_tiny_invoke_site(caller, callee, bi, pos, round_rep)) {
                                 per_caller_callees[idx].push_back(callee_fid);
@@ -3794,17 +3935,24 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
                             ++pos;
                             continue;
                         }
-                        if (!is_tiny
-                            && (callee.insts.size() > growth_budget || callee.insts.size() > site_limit
-                                || (!bb_in_loop && cold_leaf_only && callee.blocks.size() > 1u))) {
-                            ++pos;
-                            continue;
+                        if (!is_tiny && !is_single) {
+                            if (!computed_loops) {
+                                in_loop_bb     = compute_loop_blocks(caller);
+                                computed_loops = true;
+                            }
+                            const bool bb_in_loop = (bi < in_loop_bb.size() && in_loop_bb[bi] != 0u);
+                            const u32  site_limit = bb_in_loop ? max_callee_loop : max_callee_cold;
+                            if (callee.insts.size() > growth_budget || callee.insts.size() > site_limit
+                                || (!bb_in_loop && cold_leaf_only && callee.blocks.size() > 1u)) {
+                                ++pos;
+                                continue;
+                            }
                         }
                         bool        split_bb = false;
                         std::size_t next_pos = pos;
                         if (inline_call_site(caller, callee, bi, pos, round_rep, split_bb, next_pos)) {
                             per_caller_callees[idx].push_back(callee_fid);
-                            if (!is_tiny)
+                            if (!is_tiny && !is_single)
                                 growth_budget -= static_cast<u32>(callee.insts.size());
                             ++local_inlined;
                             did_one = true;
@@ -3823,23 +3971,26 @@ u32 run_targeted_inline(module_t& mod, std::vector<u8>& was_inlined, u32 n_threa
                     std::vector<u32> rep(ni);
                     for (u32 i = 0u; i < ni; ++i)
                         rep[i] = i;
-                    for (const auto& [old_id, new_id] : round_rep)
-                        rep[old_id] = new_id;
+                    for (const inline_rep_entry_t& e : round_rep)
+                        rep[e.old_id] = e.new_id;
                     apply_replacements(caller, rep);
                 }
-                compact_func(caller);
             }
 
-            if (local_inlined > 0u && wave == 0 && caller.personality_fn == invalid_id
-                && caller.insts.size() <= 240u) {
-                pre_inline_clean(caller);
+            if (local_inlined > 0u) {
+                compact_func(caller);
+                if (wave == 0 && caller.personality_fn == invalid_id && caller.insts.size() <= 240u)
+                    pre_inline_clean(caller);
             }
             per_caller_inlined[idx] = local_inlined;
         });
 
         u32 wave_inlined = 0u;
         for (std::size_t idx = 0u; idx < caller_fids.size(); ++idx) {
-            wave_inlined += per_caller_inlined[idx];
+            if (per_caller_inlined[idx] > 0u) {
+                wave_inlined += per_caller_inlined[idx];
+                caller_modified[caller_fids[idx]] = 1u;
+            }
             for (u32 cfid : per_caller_callees[idx])
                 was_inlined[cfid] = 1u;
         }
@@ -3956,19 +4107,26 @@ void strip_dead_funcs(module_t& mod) {
     }
 }
 
-opt_stats_t optimize_func_single(func_t& fn, u32 opt_level) {
+opt_stats_t optimize_func_single(func_t& fn, u32 opt_level, bool already_pre_cleaned = false) {
     opt_stats_t st;
     if (fn.is_declaration || fn.blocks.empty())
         return st;
 
-    st.cfg_merges       += run_simplify_cfg(fn);
-    st.sroa_splits      += run_sroa(fn);
-    st.promoted_allocas += run_mem2reg(fn);
-    st.cfg_merges       += run_simplify_cfg(fn);
-    st.folded_insts     += run_const_and_copy_prop(fn);
-    st.gvn_elim         += run_gvn(fn);
-    st.dce_elim         += run_dce(fn);
-    st.cfg_merges       += run_simplify_cfg(fn);
+    if (!already_pre_cleaned) {
+        if (fn.blocks.size() > 1u)
+            st.cfg_merges += run_simplify_cfg(fn);
+        st.sroa_splits      += run_sroa(fn);
+        st.promoted_allocas += run_mem2reg(fn);
+        if (fn.blocks.size() > 1u)
+            st.cfg_merges += run_simplify_cfg(fn);
+        st.folded_insts += run_const_and_copy_prop(fn);
+    }
+    u32 g1 = run_gvn(fn);
+    st.gvn_elim += g1;
+    if (!already_pre_cleaned || g1 > 0u)
+        st.dce_elim += run_dce(fn);
+    if (fn.blocks.size() > 1u)
+        st.cfg_merges += run_simplify_cfg(fn);
 
     if (opt_level >= 2u) {
         u32 tre = run_tail_rec_elim(fn);
@@ -3976,15 +4134,17 @@ opt_stats_t optimize_func_single(func_t& fn, u32 opt_level) {
         if (tre > 0u) {
             st.folded_insts += run_const_and_copy_prop(fn);
             st.dce_elim     += run_dce(fn);
-            st.cfg_merges   += run_simplify_cfg(fn);
+            if (fn.blocks.size() > 1u)
+                st.cfg_merges += run_simplify_cfg(fn);
         }
 
-        u32 dse1        = run_dse_and_load_fwd(fn);
-        u32 cp2         = run_const_and_copy_prop(fn);
-        u32 licm        = run_licm(fn);
-        u32 gvn2        = (dse1 > 0u || cp2 > 0u || licm > 0u || tre > 0u) ? run_gvn(fn) : 0u;
-        u32 dse2        = (cp2 > 0u || licm > 0u || gvn2 > 0u) ? run_dse_and_load_fwd(fn) : 0u;
-        u32 mid_changes = tre + dse1 + cp2 + licm + gvn2 + dse2;
+        u32  dse1        = run_dse_and_load_fwd(fn);
+        u32  cp2         = (dse1 > 0u || !already_pre_cleaned) ? run_const_and_copy_prop(fn) : 0u;
+        bool has_loops   = false;
+        u32  licm        = (fn.blocks.size() > 1u) ? run_licm(fn, &has_loops) : 0u;
+        u32  gvn2        = (dse1 > 0u || cp2 > 0u || licm > 0u || tre > 0u) ? run_gvn(fn) : 0u;
+        u32  dse2        = (cp2 > 0u || licm > 0u || gvn2 > 0u) ? run_dse_and_load_fwd(fn) : 0u;
+        u32  mid_changes = tre + dse1 + cp2 + licm + gvn2 + dse2;
 
         st.dse_elim     += dse1 + dse2;
         st.folded_insts += cp2;
@@ -4006,7 +4166,7 @@ opt_stats_t optimize_func_single(func_t& fn, u32 opt_level) {
             }
         }
 
-        u32 eloops = run_empty_loop_elim(fn);
+        u32 eloops = (has_loops || mid_changes > 0u) ? run_empty_loop_elim(fn) : 0u;
         st.empty_loops_elim += eloops;
         if (eloops > 0u) {
             st.dce_elim   += run_dce(fn);
@@ -4042,12 +4202,14 @@ void compact_func(func_t& fn) {
     reach[0u] = 1u;
     queue.push_back(0u);
 
-    std::vector<std::vector<u32>> preds(nb);
+    const bool                    has_phis = !fn.phi_pool.empty();
+    std::vector<std::vector<u32>> preds(has_phis ? nb : 0u);
     for (std::size_t qi = 0u; qi < queue.size(); ++qi) {
         u32 b = queue[qi];
         for_each_succ(fn, b, [&](u32 s) {
             if (s < nb) {
-                preds[s].push_back(b);
+                if (has_phis)
+                    preds[s].push_back(b);
                 if (!reach[s]) {
                     reach[s] = 1u;
                     queue.push_back(s);
@@ -4518,23 +4680,32 @@ void lower_va_arg_func(func_t& fn, arch_t arch) {
     compact_func(fn);
 }
 
-u32 run_module_inline_and_strip(module_t& mod, u32 threads) {
+u32 run_module_inline_and_strip(module_t& mod, u32 threads, std::vector<u8>* out_pre_cleaned) {
     if (threads == 0u) {
         unsigned hc = std::thread::hardware_concurrency();
         threads     = hc > 0u ? hc : 1u;
     }
     std::vector<u8> was_inlined;
-    u32             inlined = run_targeted_inline(mod, was_inlined, threads);
+    std::vector<u8> pre_cleaned;
+    std::vector<u8> caller_modified;
+    u32             inlined = run_targeted_inline(mod, was_inlined, pre_cleaned, caller_modified, threads);
     strip_dead_funcs(mod);
+    if (out_pre_cleaned != nullptr) {
+        out_pre_cleaned->assign(pre_cleaned.size(), 0u);
+        for (std::size_t i = 0u; i < pre_cleaned.size(); ++i) {
+            if (pre_cleaned[i] != 0u && (i >= caller_modified.size() || caller_modified[i] == 0u))
+                (*out_pre_cleaned)[i] = 1u;
+        }
+    }
 
     return inlined;
 }
 
-opt_stats_t optimize_func(func_t& fn, u32 opt_level) {
+opt_stats_t optimize_func(func_t& fn, u32 opt_level, bool already_pre_cleaned) {
     if (opt_level == 0u)
         return {};
 
-    return optimize_func_single(fn, opt_level);
+    return optimize_func_single(fn, opt_level, already_pre_cleaned);
 }
 
 opt_stats_t optimize_module(module_t& mod, const opt_options_t& opts) {
@@ -4549,9 +4720,11 @@ opt_stats_t optimize_module(module_t& mod, const opt_options_t& opts) {
     }
 
     // 1. Module-level targeted inlining + dead internal/linkonce_odr stripping at -O2+.
+    std::vector<u8> was_inlined;
+    std::vector<u8> pre_cleaned;
+    std::vector<u8> caller_modified;
     if (opts.opt_level >= 2u) {
-        std::vector<u8> was_inlined;
-        total.inlined_calls = run_targeted_inline(mod, was_inlined, n_threads);
+        total.inlined_calls = run_targeted_inline(mod, was_inlined, pre_cleaned, caller_modified, n_threads);
         strip_dead_funcs(mod);
     }
 
@@ -4566,7 +4739,10 @@ opt_stats_t optimize_module(module_t& mod, const opt_options_t& opts) {
     std::vector<opt_stats_t> per_fn(def_fids.size());
 
     thread_pool_t::global().parallel_for(def_fids.size(), n_threads, [&](std::size_t idx) {
-        per_fn[idx] = optimize_func_single(mod.funcs[def_fids[idx]], opts.opt_level);
+        u32  fid     = def_fids[idx];
+        bool cleaned = (fid < pre_cleaned.size() && pre_cleaned[fid] != 0u
+                        && (fid >= caller_modified.size() || caller_modified[fid] == 0u));
+        per_fn[idx]  = optimize_func_single(mod.funcs[fid], opts.opt_level, cleaned);
     });
 
     if (opts.opt_level >= 2u)

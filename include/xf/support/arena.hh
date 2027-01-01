@@ -145,4 +145,17 @@ private:
     bool            m_read_only       = false;
 };
 
+// Flush calling thread's local arena chunk stash into the global pool.
+void flush_thread_arena_stash() noexcept;
+
+// Discard physical pages of pooled idle arena chunks (plus optional extra ranges) in parallel
+// via coalesced MADV_DONTNEED spans before fast-exit so exit_group() does not tear down ~1 GiB
+// single-threaded.
+struct madvise_span_t {
+    void*       addr = nullptr;
+    std::size_t len  = 0u;
+};
+void release_arena_pool_parallel(u32 threads, const madvise_span_t* extra = nullptr,
+                                 std::size_t extra_count = 0u) noexcept;
+
 } // namespace xf

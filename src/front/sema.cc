@@ -109,7 +109,7 @@ sema_t::sema_t(tu_t&          tu,
         if (!m_tu.cpp_mode) {
             add_kwf(sym_kw_auto, kwf_storage);
         } else {
-            add_kwf_list({sym_kw_mutable, sym_kw_virtual, sym_kw_explicit,
+            add_kwf_list({sym_kw_mutable, sym_kw_virtual, sym_kw_explicit, sym_kw_friend,
                           sym_kw_constexpr, sym_kw_consteval, sym_kw_constinit}, kwf_storage);
         }
 
@@ -636,8 +636,9 @@ decl_t* sema_t::lookup_unqualified(sym_id_t name) const noexcept {
     if (name == sym_invalid)
         return nullptr;
 
-    if (decl_t* d = lookup_ordinary(name)) {
-        for (decl_t* c = d; c != nullptr; c = c->next_overload) {
+    binding_t* ord_b = (name < m_ord_head.size()) ? m_ord_head[name] : nullptr;
+    if (ord_b != nullptr && (!cpp_mode() || ord_b->depth >= m_ns_scope_depth)) {
+        for (decl_t* c = ord_b->decl; c != nullptr; c = c->next_overload) {
             if (visible_in_phase1(c))
                 return c;
         }
@@ -657,9 +658,16 @@ decl_t* sema_t::lookup_unqualified(sym_id_t name) const noexcept {
                 }
             }
         }
-        for (ns_decl_t* ns = m_current_ns; ns != nullptr; ns = ns->parent) {
-            if (decl_t* cand = lookup_in_namespace(ns, name, true); cand != nullptr && visible_in_phase1(cand))
+        const ns_decl_t* prev_ns = nullptr;
+        for (ns_decl_t* ns = m_current_ns; ns != nullptr; prev_ns = ns, ns = ns->parent) {
+            if (decl_t* cand = lookup_in_namespace(ns, name, true, prev_ns); cand != nullptr && visible_in_phase1(cand))
                 return cand;
+        }
+        if (ord_b != nullptr && ord_b->depth < m_ns_scope_depth) {
+            for (decl_t* c = ord_b->decl; c != nullptr; c = c->next_overload) {
+                if (visible_in_phase1(c))
+                    return c;
+            }
         }
     }
 
@@ -678,19 +686,38 @@ decl_t* sema_t::lookup_ordinary_current(sym_id_t name) const noexcept {
 }
 
 decl_t* sema_t::lookup_tag(sym_id_t name) const noexcept {
-    if (name == sym_invalid || name >= m_tag_head.size())
+    if (name == sym_invalid)
         return nullptr;
 
-    return m_tag_head[name] != nullptr ? m_tag_head[name]->decl : nullptr;
+    binding_t* b = (name < m_tag_head.size()) ? m_tag_head[name] : nullptr;
+    if (b != nullptr && (!cpp_mode() || b->depth >= m_ns_scope_depth))
+        return b->decl;
+
+    if (cpp_mode()) {
+        const ns_decl_t* prev_ns = nullptr;
+        for (ns_decl_t* ns = m_current_ns; ns != nullptr; prev_ns = ns, ns = ns->parent) {
+            if (decl_t* t = lookup_tag_in_namespace(ns, name, true, prev_ns))
+                return t;
+        }
+    }
+
+    return b != nullptr ? b->decl : nullptr;
 }
 
 decl_t* sema_t::lookup_tag_current(sym_id_t name) const noexcept {
-    if (name == sym_invalid || name >= m_tag_head.size())
+    if (name == sym_invalid)
         return nullptr;
 
-    binding_t* b = m_tag_head[name];
-    if (b != nullptr && b->depth == m_depth)
-        return b->decl;
+    if (name < m_tag_head.size()) {
+        binding_t* b = m_tag_head[name];
+        if (b != nullptr && b->depth == m_depth)
+            return b->decl;
+    }
+
+    if (cpp_mode() && m_current_func == nullptr && m_class_stack.empty()
+        && m_current_ns != nullptr && !m_in_tmpl_bind_scope && m_depth == m_ns_scope_depth) {
+        return lookup_tag_in_namespace(m_current_ns, name, false);
+    }
 
     return nullptr;
 }
@@ -727,11 +754,12 @@ decl_t* sema_t::declare_ordinary(decl_t* d) {
 
     decl_t* prev           = lookup_ordinary_current(d->name);
     bool    prev_from_ns   = false;
-    if (prev == nullptr && cpp_mode() && d->kind == decl_kind_t::func_decl
+    if (prev == nullptr && cpp_mode()
         && m_current_func == nullptr && m_class_stack.empty() && m_current_ns != nullptr
-        && !m_in_tmpl_bind_scope) {
+        && !m_in_tmpl_bind_scope && m_depth == m_ns_scope_depth) {
         if (decl_t* nprev = lookup_in_namespace(m_current_ns, d->name, false);
-            nprev != nullptr && nprev->kind == decl_kind_t::func_decl) {
+            nprev != nullptr && nprev->kind != decl_kind_t::record_decl
+            && nprev->kind != decl_kind_t::enum_decl) {
             prev         = nprev;
             prev_from_ns = true;
         }

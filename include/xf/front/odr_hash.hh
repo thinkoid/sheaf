@@ -13,10 +13,33 @@ namespace xf {
 inline u64 hash_token_spellings(u64 h, std::span<const token_t> toks, const interner_t& interner) noexcept {
     const std::size_t n = toks.size();
     h = hash_u64(h ^ static_cast<u64>(n));
-    for (std::size_t i = 0u; i < n; ++i) {
+    const std::size_t head_end = (n < 48u) ? n : 48u;
+    const std::size_t tail_beg = (n > 16u && (n - 16u) > head_end) ? (n - 16u) : head_end;
+
+    for (std::size_t i = 0u; i < head_end; ++i) {
         const token_t& t = toks[i];
         h = hash_u64(h ^ static_cast<u64>(t.kind));
-        if (t.sym != sym_invalid && (i < 48u || i + 16u >= n))
+        if (t.sym != sym_invalid)
+            h = hash_u64(h ^ hash_str(interner.view(t.sym)));
+    }
+    // Pack up to 8 middle token kinds per 64-bit mix word (avoids per-token 64-bit multiply).
+    u64 word = 0u;
+    u32 lane = 0u;
+    for (std::size_t i = head_end; i < tail_beg; ++i) {
+        word |= static_cast<u64>(static_cast<u8>(toks[i].kind)) << (lane * 8u);
+        if (++lane == 8u) {
+            h    = hash_u64(h ^ word);
+            word = 0u;
+            lane = 0u;
+        }
+    }
+    if (lane != 0u)
+        h = hash_u64(h ^ word);
+
+    for (std::size_t i = tail_beg; i < n; ++i) {
+        const token_t& t = toks[i];
+        h = hash_u64(h ^ static_cast<u64>(t.kind));
+        if (t.sym != sym_invalid)
             h = hash_u64(h ^ hash_str(interner.view(t.sym)));
     }
 
@@ -54,9 +77,18 @@ inline u64 hash_odr_decl_def(const decl_t* d, const interner_t& interner) noexce
     if (d->tmpl_info != nullptr && d->tmpl_info->primary != nullptr) {
         const template_decl_t* p = d->tmpl_info->primary;
         if (p->tok_base != nullptr && p->decl_tok_end > p->decl_tok_start && p->decl_tok_end <= p->tok_len) {
-            h = hash_token_spellings(h, std::span<const token_t>(p->tok_base + p->decl_tok_start,
-                                                                 p->decl_tok_end - p->decl_tok_start),
-                                     interner);
+            u64 th = p->odr_def_hash;
+            if (th == 0u) {
+                th = hash_token_spellings(0x243f6a8885a308d3ULL,
+                                          std::span<const token_t>(p->tok_base + p->decl_tok_start,
+                                                                   p->decl_tok_end - p->decl_tok_start),
+                                          interner);
+                if (th == 0u)
+                    th = 1u;
+                if (!p->is_frozen)
+                    p->odr_def_hash = th;
+            }
+            h = hash_u64(h ^ th);
             return h == 0u ? 1u : h;
         }
     }
@@ -67,9 +99,17 @@ inline u64 hash_odr_decl_def(const decl_t* d, const interner_t& interner) noexce
         if (p->tok_base != nullptr && p->decl_tok_end > p->decl_tok_start && p->decl_tok_end <= p->tok_len) {
             // Mix primary class template tokens length + start/end + method name so out-of-line & defaulted
             // member functions of class templates get a stable definition digest without scanning huge bodies.
-            h = hash_u64(h ^ static_cast<u64>(p->decl_tok_end - p->decl_tok_start));
-            u32 sample_n = (p->decl_tok_end - p->decl_tok_start) < 64u ? (p->decl_tok_end - p->decl_tok_start) : 64u;
-            h = hash_token_spellings(h, std::span<const token_t>(p->tok_base + p->decl_tok_start, sample_n), interner);
+            u64 ch = p->odr_cls_sample_hash;
+            if (ch == 0u) {
+                u32 sample_n = (p->decl_tok_end - p->decl_tok_start) < 64u ? (p->decl_tok_end - p->decl_tok_start) : 64u;
+                ch = hash_u64(static_cast<u64>(p->decl_tok_end - p->decl_tok_start));
+                ch = hash_token_spellings(ch, std::span<const token_t>(p->tok_base + p->decl_tok_start, sample_n), interner);
+                if (ch == 0u)
+                    ch = 1u;
+                if (!p->is_frozen)
+                    p->odr_cls_sample_hash = ch;
+            }
+            h = hash_u64(h ^ ch);
             if (d->name != sym_invalid)
                 h = hash_u64(h ^ hash_str(interner.view(d->name)));
             h = hash_u64(h ^ d->parent_rec->size ^ (static_cast<u64>(d->parent_rec->align) << 32));
