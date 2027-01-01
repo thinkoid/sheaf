@@ -25,6 +25,78 @@ public:
     thread_pool_t(const thread_pool_t&)            = delete;
     thread_pool_t& operator=(const thread_pool_t&) = delete;
 
+    void begin_batch_helping() noexcept {
+        std::lock_guard lk(m_mu);
+        m_batch_helping = true;
+        m_batch_done    = false;
+        m_batch_works.clear();
+    }
+
+    void finish_batch_helping() noexcept {
+        {
+            std::lock_guard lk(m_mu);
+            m_batch_done = true;
+        }
+        m_cv.notify_all();
+    }
+
+    void end_batch_helping() noexcept {
+        std::lock_guard lk(m_mu);
+        m_batch_helping = false;
+        m_batch_done    = false;
+        m_batch_works.clear();
+    }
+
+    void help_batch_until_done() {
+        bool& in_w    = in_worker_flag();
+        bool  prev_in = in_w;
+        in_w          = true;
+        m_waiting_helpers.fetch_add(1u, std::memory_order_acq_rel);
+        for (;;) {
+            batch_work_t* work = nullptr;
+            {
+                std::unique_lock lk(m_mu);
+                m_cv.wait(lk, [&]() {
+                    if (m_batch_done)
+                        return true;
+                    for (batch_work_t* w : m_batch_works) {
+                        if (w->next->load(std::memory_order_relaxed) < w->count)
+                            return true;
+                    }
+                    return false;
+                });
+                if (m_batch_done)
+                    break;
+                std::size_t best_rem = 0u;
+                for (batch_work_t* w : m_batch_works) {
+                    std::size_t cur = w->next->load(std::memory_order_relaxed);
+                    if (cur < w->count && (w->count - cur) > best_rem) {
+                        best_rem = w->count - cur;
+                        work     = w;
+                    }
+                }
+                if (work == nullptr)
+                    continue;
+                ++work->active_helpers;
+            }
+
+            for (;;) {
+                std::size_t idx = work->next->fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= work->count)
+                    break;
+                work->tramp(work->ctx, idx);
+            }
+
+            {
+                std::lock_guard lk(m_mu);
+                if (--work->active_helpers == 0u)
+                    m_done_cv.notify_all();
+            }
+        }
+        m_waiting_helpers.fetch_sub(1u, std::memory_order_acq_rel);
+        in_w = prev_in;
+    }
+
     template <typename Fn>
     void parallel_for(std::size_t count, u32 max_threads, Fn&& fn) {
         if (count == 0u)
@@ -36,6 +108,38 @@ public:
             return;
         }
 
+        if (m_batch_helping) {
+            std::atomic<std::size_t> next_i{0u};
+            using fn_t   = std::remove_reference_t<Fn>;
+            void* fn_ctx = const_cast<void*>(static_cast<const void*>(&fn));
+            batch_work_t work{count, &next_i, &call_tramp<fn_t>, fn_ctx, 0u};
+            {
+                std::lock_guard lk(m_mu);
+                m_batch_works.push_back(&work);
+            }
+            if (m_waiting_helpers.load(std::memory_order_acquire) > 0u)
+                m_cv.notify_all();
+
+            bool prev_in = in_w;
+            in_w         = true;
+            for (;;) {
+                std::size_t idx = next_i.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= count)
+                    break;
+                fn(idx);
+            }
+            in_w = prev_in;
+
+            {
+                std::unique_lock lk(m_mu);
+                auto it = std::find(m_batch_works.begin(), m_batch_works.end(), &work);
+                if (it != m_batch_works.end())
+                    m_batch_works.erase(it);
+                m_done_cv.wait(lk, [&]() { return work.active_helpers == 0u; });
+            }
+            return;
+        }
+
         u32 want_workers = std::min<u32>(max_threads, static_cast<u32>(count)) - 1u;
         if (want_workers == 0u) {
             for (std::size_t i = 0u; i < count; ++i)
@@ -43,7 +147,12 @@ public:
             return;
         }
 
-        std::unique_lock dispatch_lk(m_dispatch_mu);
+        std::unique_lock dispatch_lk(m_dispatch_mu, std::try_to_lock);
+        if (!dispatch_lk.owns_lock()) {
+            for (std::size_t i = 0u; i < count; ++i)
+                fn(i);
+            return;
+        }
         ensure_workers(want_workers);
 
         std::atomic<std::size_t> next_i{0u};
@@ -164,6 +273,14 @@ private:
         m_workers.clear();
     }
 
+    struct batch_work_t {
+        std::size_t               count          = 0u;
+        std::atomic<std::size_t>* next           = nullptr;
+        void (*tramp)(void*, std::size_t)        = nullptr;
+        void*                     ctx            = nullptr;
+        u32                       active_helpers = 0u;
+    };
+
     std::mutex                        m_dispatch_mu;
     std::mutex                        m_mu;
     std::condition_variable           m_cv;
@@ -177,6 +294,10 @@ private:
     void (*m_cur_tramp)(void*, std::size_t)             = nullptr;
     void*                             m_cur_ctx         = nullptr;
     bool                              m_stop            = false;
+    bool                              m_batch_helping   = false;
+    bool                              m_batch_done      = false;
+    std::atomic<u32>                  m_waiting_helpers{0u};
+    std::vector<batch_work_t*>        m_batch_works;
 };
 
 } // namespace xf

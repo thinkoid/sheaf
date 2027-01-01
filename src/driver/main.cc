@@ -45,6 +45,7 @@
 #include "xf/support/hash.hh"
 #include "xf/support/interner.hh"
 #include "xf/support/source_map.hh"
+#include "xf/support/thread_pool.hh"
 #include "xf/support/undo_log.hh"
 
 namespace {
@@ -232,9 +233,14 @@ struct temp_dir_t {
 
     temp_dir_t() = default;
     ~temp_dir_t() {
+        cleanup();
+    }
+
+    void cleanup() {
         if (!path.empty()) {
             std::error_code ec;
             fs::remove_all(path, ec);
+            path.clear();
         }
     }
 
@@ -434,7 +440,8 @@ int run_compile(const std::vector<std::string>& args,
                 const std::string&              base_cwd,
                 std::ostream&                   out_s,
                 std::ostream&                   err_s,
-                daemon_state_t*                 daemon_ctx) {
+                daemon_state_t*                 daemon_ctx,
+                bool                            fast_exit = false) {
     xf::source_map_t  sm;
     xf::diag_engine_t diag(sm, &err_s);
 
@@ -909,6 +916,37 @@ int run_compile(const std::vector<std::string>& args,
     std::vector<tu_outcome_t> outcomes(src_jobs.size());
     const int                 self_rusage_who = (effective_jobs > 1u) ? RUSAGE_THREAD : RUSAGE_SELF;
 
+    // Resolve C++ stdlib system include dirs once for the whole batch instead of per TU.
+    std::vector<std::string> cxx_sys_dirs;
+    if (!no_stdinc && any_cpp) {
+        std::error_code ec;
+        if (stdlib_choice == "libc++" && fs::is_directory("/usr/include/c++/v1", ec)) {
+            cxx_sys_dirs.emplace_back("/usr/include/c++/v1");
+        } else if (fs::is_directory("/usr/include/c++", ec)) {
+            std::string best_ver;
+            for (const auto& entry : fs::directory_iterator("/usr/include/c++", ec)) {
+                if (!entry.is_directory(ec))
+                    continue;
+                std::string fn = entry.path().filename().string();
+                if (!fn.empty() && fn[0] >= '0' && fn[0] <= '9' && fn > best_ver)
+                    best_ver = fn;
+            }
+            if (!best_ver.empty()) {
+                std::string base = "/usr/include/c++/" + best_ver;
+                cxx_sys_dirs.push_back(base);
+                for (const auto& sub : fs::directory_iterator(base, ec)) {
+                    std::error_code sub_ec;
+                    if (sub.is_directory(sub_ec)
+                        && fs::is_regular_file(sub.path() / "bits" / "c++config.h", sub_ec)) {
+                        cxx_sys_dirs.push_back(sub.path().string());
+                        break;
+                    }
+                }
+                cxx_sys_dirs.push_back(base + "/backward");
+            }
+        }
+    }
+
     // In one-shot batch mode, recursively pre-scan each TU's leading `#include` chain (before
     // the first real token) so we build frozen Sema snapshots for every nested prefix shared by
     // >= 2 TUs (e.g. `ir.hh`, `type.hh`, `native_common.hh`, `<string>`, `<vector>`, `<atomic>`).
@@ -1011,6 +1049,9 @@ int run_compile(const std::vector<std::string>& args,
     xf::u64 batch_u0   = rusage_user_ns(RUSAGE_SELF);
     xf::u64 batch_cu0  = rusage_user_ns(RUSAGE_CHILDREN);
 
+    std::atomic<std::size_t> next_job{0u};
+    std::atomic<xf::u32>     active_workers{effective_jobs};
+
     auto compile_one = [&](std::size_t job_i) {
         const src_job_t&   job        = src_jobs[job_i];
         const std::string& input_path = job.path;
@@ -1106,40 +1147,10 @@ int run_compile(const std::vector<std::string>& args,
 
         pp_cfg.cpp_mode    = std_explicit ? explicit_cpp : is_cpp_source_ext(input_path);
         pp_cfg.cpp_std_ver = cpp_std_ver;
-        if (pp_cfg.cpp_mode) {
-            if (!no_stdinc) {
-                std::error_code          ec;
-                std::vector<std::string> cxx_sys;
-                if (stdlib_choice == "libc++" && fs::is_directory("/usr/include/c++/v1", ec)) {
-                    cxx_sys.emplace_back("/usr/include/c++/v1");
-                } else if (fs::is_directory("/usr/include/c++", ec)) {
-                    std::string best_ver;
-                    for (const auto& entry : fs::directory_iterator("/usr/include/c++", ec)) {
-                        if (!entry.is_directory(ec))
-                            continue;
-                        std::string fn = entry.path().filename().string();
-                        if (!fn.empty() && fn[0] >= '0' && fn[0] <= '9' && fn > best_ver)
-                            best_ver = fn;
-                    }
-                    if (!best_ver.empty()) {
-                        std::string base = "/usr/include/c++/" + best_ver;
-                        cxx_sys.push_back(base);
-                        for (const auto& sub : fs::directory_iterator(base, ec)) {
-                            std::error_code sub_ec;
-                            if (sub.is_directory(sub_ec)
-                                && fs::is_regular_file(sub.path() / "bits" / "c++config.h", sub_ec)) {
-                                cxx_sys.push_back(sub.path().string());
-                                break;
-                            }
-                        }
-                        cxx_sys.push_back(base + "/backward");
-                    }
-                }
-                if (!cxx_sys.empty()) {
-                    cxx_sys.insert(cxx_sys.end(), pp_cfg.system_dirs.begin(), pp_cfg.system_dirs.end());
-                    pp_cfg.system_dirs = std::move(cxx_sys);
-                }
-            }
+        if (pp_cfg.cpp_mode && !cxx_sys_dirs.empty()) {
+            std::vector<std::string> cxx_sys = cxx_sys_dirs;
+            cxx_sys.insert(cxx_sys.end(), pp_cfg.system_dirs.begin(), pp_cfg.system_dirs.end());
+            pp_cfg.system_dirs = std::move(cxx_sys);
         }
         if (has_image) {
             bool img_is_cpp = (img_ptr->dialect_flags() & xf::xfi_df_cpp) != 0u;
@@ -1562,7 +1573,7 @@ int run_compile(const std::vector<std::string>& args,
         nopts.opt_level  = opt_num;
         nopts.pic        = opt_pic;
         nopts.debug_info = emit_debug_info;
-        nopts.threads    = (effective_jobs > 1u) ? 1u : 0u;
+        nopts.threads    = (daemon_ctx != nullptr && effective_jobs > 1u) ? 1u : 0u;
         nopts.emit_asm   = (mode == driver_mode_t::compile_asm);
         if (tu_odr_ok)
             nopts.odr_cache = &shared_odr_cache;
@@ -1613,16 +1624,54 @@ int run_compile(const std::vector<std::string>& args,
                 return outcomes[i].rc;
         }
     } else {
-        std::atomic<std::size_t> next_job{0u};
+        // Longest-Processing-Time-First (LPT) dispatch by source size + direct #include count
+        // keeps header-heavy TUs (e.g. driver/main.cc) in wave 0 without displacing large TUs.
+        std::vector<std::pair<std::uintmax_t, std::size_t>> ranked;
+        ranked.reserve(src_jobs.size());
+        for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
+            std::error_code ec;
+            std::uintmax_t  sz   = fs::file_size(src_jobs[i].path, ec);
+            std::uintmax_t  incs = 0u;
+            std::ifstream   ifs(src_jobs[i].path);
+            std::string     line;
+            for (int ln = 0; ln < 96 && std::getline(ifs, line); ++ln) {
+                if (line.find("#include") != std::string::npos)
+                    ++incs;
+            }
+            ranked.emplace_back((ec ? 0u : sz) + incs * 4096u, i);
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+
+        struct batch_help_guard_t {
+            bool active = false;
+            explicit batch_help_guard_t(bool enable) noexcept : active(enable) {
+                if (active)
+                    xf::thread_pool_t::global().begin_batch_helping();
+            }
+            ~batch_help_guard_t() noexcept {
+                if (active)
+                    xf::thread_pool_t::global().end_batch_helping();
+            }
+        } help_guard(daemon_ctx == nullptr);
+
         std::vector<std::thread> workers;
         workers.reserve(effective_jobs);
         for (xf::u32 w = 0u; w < effective_jobs; ++w) {
             workers.emplace_back([&]() {
                 for (;;) {
-                    std::size_t ji = next_job.fetch_add(1u, std::memory_order_relaxed);
-                    if (ji >= src_jobs.size())
+                    std::size_t slot = next_job.fetch_add(1u, std::memory_order_relaxed);
+                    if (slot >= ranked.size())
                         break;
-                    compile_one(ji);
+                    compile_one(ranked[slot].second);
+                }
+                if (daemon_ctx == nullptr) {
+                    if (active_workers.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+                        xf::thread_pool_t::global().finish_batch_helping();
+                    else
+                        xf::thread_pool_t::global().help_batch_until_done();
+                } else {
+                    active_workers.fetch_sub(1u, std::memory_order_relaxed);
                 }
             });
         }
@@ -1679,8 +1728,24 @@ int run_compile(const std::vector<std::string>& args,
               << " odr_cg_misses=" << ost.cg_misses << '\n';
     }
 
+    auto maybe_fast_exit = [&](int rc) -> int {
+#if !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer)) \
+    && !defined(__SANITIZE_THREAD__) && !(defined(__has_feature) && __has_feature(thread_sanitizer))
+        if (fast_exit && daemon_ctx == nullptr && std::getenv("XF_NO_FAST_EXIT") == nullptr) {
+            tmp.cleanup();
+            out_s.flush();
+            err_s.flush();
+            std::fflush(nullptr);
+            std::_Exit(rc);
+        }
+#else
+        (void)fast_exit;
+#endif
+        return rc;
+    };
+
     if (mode != driver_mode_t::link)
-        return 0;
+        return maybe_fast_exit(0);
 
     std::vector<std::string> final_link_objects;
     final_link_objects.reserve(link_objects.size());
@@ -1714,10 +1779,10 @@ int run_compile(const std::vector<std::string>& args,
     int rc = run_subprocess(link_cmd);
     if (rc != 0) {
         diag.error(xf::span_t{}, "linker invocation failed with exit code " + std::to_string(rc));
-        return rc;
+        return maybe_fast_exit(rc);
     }
 
-    return 0;
+    return maybe_fast_exit(0);
 }
 
 int run_daemon_server(const std::string& sock_path) {
@@ -1954,5 +2019,5 @@ int main(int argc, char** argv) {
         }
     }
 
-    return run_compile(fwd_args, {}, std::cout, std::cerr, nullptr);
+    return run_compile(fwd_args, {}, std::cout, std::cerr, nullptr, true);
 }

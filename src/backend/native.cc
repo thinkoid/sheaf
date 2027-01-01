@@ -488,7 +488,19 @@ native_result_t compile_native(ir::module_t& mod, const native_options_t& opts) 
             built_entries[idx] = build_compiled_entry(miss_key, compiled[idx], mod);
     };
 
-    thread_pool_t::global().parallel_for(def_fids.size(), n_threads, run_one);
+    // Dispatch largest functions first (LPT) while keeping `compiled[idx]` in original `def_fids` order.
+    std::vector<std::size_t> work_order(def_fids.size());
+    for (std::size_t i = 0u; i < def_fids.size(); ++i)
+        work_order[i] = i;
+    if (def_fids.size() >= 8u && n_threads > 1u) {
+        std::sort(work_order.begin(), work_order.end(), [&](std::size_t a, std::size_t b) {
+            return mod.funcs[def_fids[a]].insts.size() > mod.funcs[def_fids[b]].insts.size();
+        });
+    }
+
+    thread_pool_t::global().parallel_for(work_order.size(), n_threads, [&](std::size_t wi) {
+        run_one(work_order[wi]);
+    });
 
     for (const ir::opt_stats_t& s : per_fn_stats) {
         res.opt_stats.sroa_splits      += s.sroa_splits;
