@@ -1334,6 +1334,11 @@ type_t* parser_t::parse_enum_spec() {
 
     expect(tok_kind_t::r_brace, "'}' after enum body");
 
+    if (enm->is_frozen) {
+        m_sema.trigger_snapshot_bailout();
+        return enm->self_type;
+    }
+
     enm->item_count  = static_cast<u32>(items.size());
     enm->is_complete = true;
     if (!items.empty()) {
@@ -2455,8 +2460,7 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                         gd->decl_tok_end   = guide_end;
                         gd->tok_base       = m_toks.data();
                         gd->tok_len        = static_cast<u32>(m_toks.size());
-                        gd->next_overload  = target_cls->guides;
-                        target_cls->guides = gd;
+                        m_sema.prepend_tmpl_guide(target_cls, gd);
                         return;
                     }
                 }
@@ -2631,14 +2635,15 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
             }
 
             if (!pdecls.empty()) {
-                reg->fn.params      = m_sema.tu().sema_arena.alloc_array<decl_t*>(pdecls.size());
-                reg->fn.param_count = static_cast<u32>(pdecls.size());
-                std::memcpy(reg->fn.params, pdecls.data(), pdecls.size() * sizeof(decl_t*));
+                decl_t** parr = m_sema.tu().sema_arena.alloc_array<decl_t*>(pdecls.size());
+                std::memcpy(parr, pdecls.data(), pdecls.size() * sizeof(decl_t*));
+                m_sema.tu().set_fn_params(reg, parr, static_cast<u32>(pdecls.size()));
             }
 
             // Defer non-constexpr, non-auto-return inline functions in `namespace std` until ODR-used!
             bool defer_std_inline = false;
-            if (cpp_mode() && (reg->storage & sc_inline) != 0 && !reg->is_constexpr()
+            if (cpp_mode() && (reg->flags & decl_flag_frozen) == 0
+                && (reg->storage & sc_inline) != 0 && !reg->is_constexpr()
                 && (reg->cxx_flags & df_consteval) == 0 && prev_fn == nullptr && !m_sema.speculating()
                 && kind() == tok_kind_t::l_brace && reg->type != nullptr && reg->type->is_func()
                 && !reg->type->fn.ret->contains_auto()) {
@@ -2663,9 +2668,13 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                 reg->fn.lazy_env       = lenv;
                 reg->cxx_flags        &= ~df_is_defined;
             } else {
-                reg->fn.body = parse_compound_stmt(false);
+                stmt_t* fbody = parse_compound_stmt(false);
+                m_sema.tu().set_fn_body(reg, fbody);
                 if (cpp_mode() && reg->type != nullptr && reg->type->is_func()
                     && reg->type->fn.ret->contains_auto()) {
+                    if ((reg->flags & decl_flag_frozen) != 0) {
+                        m_sema.trigger_snapshot_bailout();
+                    } else {
                     type_t* deduced_ret = nullptr;
                     type_t* pat_ret     = reg->type->fn.ret;
                     auto    find_ret    = [&](auto&& self, const stmt_t* st) -> void {
@@ -2697,7 +2706,7 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                                 self(self, st->try_s->handlers[hi].body);
                         }
                     };
-                    find_ret(find_ret, reg->fn.body);
+                    find_ret(find_ret, fbody);
                     if (deduced_ret == nullptr)
                         deduced_ret = m_sema.types().void_ty();
                     std::vector<type_t*> ptypes(reg->type->fn.params,
@@ -2705,6 +2714,7 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                     reg->type = m_sema.types().func_of(deduced_ret, ptypes,
                                                        (reg->type->flags & tyf_variadic) != 0,
                                                        false, reg->type->flags);
+                    }
                 }
             }
 
@@ -3037,10 +3047,14 @@ void parser_t::parse_local_decl(std::vector<decl_t*>& out) {
     expect(tok_kind_t::semi, "';' after local declaration");
 }
 
-void parser_t::parse_translation_unit() {
+void parser_t::parse_translation_unit(bool run_finalize) {
     while (!at_eof()) {
+        if (m_sema.snapshot_bailout())
+            return;
         std::size_t before = m_pos;
         parse_top_level_decl(m_sema.tu().decls);
+        if (m_sema.snapshot_bailout())
+            return;
         if (m_pos == before && !at_eof()) {
             m_sema.error(span_t{cur().offset, cur().offset + cur().len}, "unexpected token at file scope");
             sync_to_stmt_or_semi();
@@ -3048,7 +3062,7 @@ void parser_t::parse_translation_unit() {
                 advance();
         }
     }
-    if (cpp_mode())
+    if (run_finalize && cpp_mode() && !m_sema.snapshot_bailout())
         finalize_lazy_special_members();
 }
 
@@ -5057,10 +5071,6 @@ expr_t* parser_t::parse_primary_expr() {
                 }
                 u32 eo = cur().offset + cur().len;
                 expect(tok_kind_t::r_paren, "')'");
-                for (type_t* ta : targs) {
-                    if (ta != nullptr && ta->unq->is_record() && ta->unq->record != nullptr)
-                        m_sema.ensure_record_complete(ta->unq->record, span_t{start_off, eo});
-                }
                 u64 res_val = eval_builtin_trait(tk, targs, extra_dim, m_sema);
                 if (tk == builtin_trait_kind_t::array_rank || tk == builtin_trait_kind_t::array_extent
                     || tk == builtin_trait_kind_t::datasizeof) {

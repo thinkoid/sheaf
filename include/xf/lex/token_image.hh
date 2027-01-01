@@ -12,8 +12,8 @@
 
 namespace xf {
 
-inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '3'};
-inline constexpr u32  xfi_version  = 3u;
+inline constexpr char xfi_magic[8] = {'X', 'F', 'I', '0', '0', '0', '0', '4'};
+inline constexpr u32  xfi_version  = 4u;
 
 enum xfi_dialect_flag_t : u32 {
     xfi_df_cpp     = 1u << 0,
@@ -41,9 +41,13 @@ struct xfi_header_t {
     u64  headers_offset;
     u64  tokens_offset;
     u64  total_tokens;
+    u64  replays_offset;
+    u64  replays_size;
+    u32  replay_count;
+    u32  reserved;
 };
 
-static_assert(sizeof(xfi_header_t) == 88);
+static_assert(sizeof(xfi_header_t) == 112);
 
 struct xfi_header_entry_t {
     sym_id_t name_sym;
@@ -62,6 +66,10 @@ public:
 
     void set_dialect_flags(u32 flags) noexcept { m_dialect_flags = flags; }
     void set_stdlib_hash(u64 h) noexcept { m_stdlib_hash = h; }
+    void set_replay_blob(std::vector<u8> blob, u32 count) noexcept {
+        m_replay_blob  = std::move(blob);
+        m_replay_count = count;
+    }
     void add_header(std::string_view logical_name, std::string_view source_text);
     std::expected<u32, std::string> add_stdlib_dir(std::string_view root_dir);
 
@@ -78,6 +86,8 @@ private:
     interner_t                      m_interner;
     std::vector<xfi_header_entry_t> m_headers;
     std::vector<token_t>            m_tokens;
+    std::vector<u8>                 m_replay_blob;
+    u32                             m_replay_count = 0u;
 };
 
 class token_image_file_t {
@@ -111,8 +121,10 @@ public:
 
     u32 header_count() const noexcept { return m_header_count; }
     u64 total_tokens() const noexcept { return m_total_tokens; }
-    u32 dialect_flags() const noexcept { return m_dialect_flags; }
-    u64 stdlib_hash() const noexcept { return m_stdlib_hash; }
+    u32                dialect_flags() const noexcept { return m_dialect_flags; }
+    u64                stdlib_hash() const noexcept { return m_stdlib_hash; }
+    std::span<const u8> replay_blob() const noexcept { return {m_replays, m_replays_size}; }
+    u32                replay_count() const noexcept { return m_replay_count; }
 
 private:
     void*                     m_map           = nullptr;
@@ -122,6 +134,9 @@ private:
     u32                       m_header_count  = 0;
     const token_t*            m_tokens        = nullptr;
     u64                       m_total_tokens  = 0;
+    const u8*                 m_replays       = nullptr;
+    u64                       m_replays_size  = 0;
+    u32                       m_replay_count  = 0;
     u32                       m_dialect_flags = 0;
     u64                       m_stdlib_hash   = 0;
 };

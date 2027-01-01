@@ -85,7 +85,7 @@ bool lowerer_t::is_key_func_defined_here(const record_decl_t* rec) const noexcep
 
     const decl_t* kf = rec->vtable->key_func;
 
-    return kf->fn.body != nullptr || kf->is_defaulted() || (kf->cxx_flags & df_is_defined) != 0;
+    return m_tu.fn_body(kf) != nullptr || kf->is_defaulted() || (m_tu.fn_cxx_flags(kf) & df_is_defined) != 0;
 }
 
 bool lowerer_t::should_emit_record_metadata(const record_decl_t* rec) const noexcept {
@@ -129,10 +129,10 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
                             ? pending_func_t::kind_t::ctor_c1
                             : pending_func_t::kind_t::ctor_c2;
     auto        it    = m_func_by_name.find(name);
+    bool        cdef  = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
-        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
-        if (has_def && m_mod.funcs[fid].is_declaration) {
+        if (cdef && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
                 m_pending_funcs.push_back(pending_func_t{d, pkind});
@@ -146,7 +146,7 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
     func_t fn;
     fn.name           = name;
     fn.sig            = std::move(sig);
-    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0);
+    fn.is_declaration = !cdef;
 
     bool in_anon = false;
     if (d->parent_rec != nullptr) {
@@ -173,8 +173,7 @@ u32 lowerer_t::ensure_ctor(decl_t* d, ctor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
-        && !m_lowered_funcs.contains(fid)) {
+    if (cdef && !m_lowered_funcs.contains(fid)) {
         m_pending_funcs.push_back(pending_func_t{d, pkind});
     }
 
@@ -188,10 +187,10 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
                             : (k == dtor_kind_t::base ? pending_func_t::kind_t::dtor_d2
                                                       : pending_func_t::kind_t::dtor_d0);
     auto        it    = m_func_by_name.find(name);
+    bool        ddef  = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     if (it != m_func_by_name.end()) {
         u32 fid = it->second;
-        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
-        if (has_def && m_mod.funcs[fid].is_declaration) {
+        if (ddef && m_mod.funcs[fid].is_declaration) {
             m_mod.funcs[fid].is_declaration = false;
             if (!m_lowered_funcs.contains(fid))
                 m_pending_funcs.push_back(pending_func_t{d, pkind});
@@ -205,7 +204,7 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
     func_t fn;
     fn.name           = name;
     fn.sig            = std::move(sig);
-    fn.is_declaration = (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0);
+    fn.is_declaration = !ddef;
 
     bool in_anon = false;
     if (d->parent_rec != nullptr) {
@@ -232,8 +231,7 @@ u32 lowerer_t::ensure_dtor(decl_t* d, dtor_kind_t k) {
 
     u32 fid              = m_mod.add_func(std::move(fn));
     m_func_by_name[name] = fid;
-    if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
-        && !m_lowered_funcs.contains(fid)) {
+    if (ddef && !m_lowered_funcs.contains(fid)) {
         m_pending_funcs.push_back(pending_func_t{d, pkind});
     }
 
@@ -1177,9 +1175,11 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         m_vtt_val   = emit(std::move(p));
     }
 
-    u32 sig_off = has_vtt ? 2u : 1u;
-    for (u32 i = 0; i < ctor->fn.param_count; ++i) {
-        decl_t* pd = ctor->fn.params[i];
+    u32      sig_off          = has_vtt ? 2u : 1u;
+    decl_t** ctor_params      = m_tu.fn_params(ctor);
+    u32      ctor_param_count = m_tu.fn_param_count(ctor);
+    for (u32 i = 0; i < ctor_param_count; ++i) {
+        decl_t* pd = ctor_params[i];
         if (pd == nullptr || i + sig_off >= fn.sig.params.size())
             continue;
         const abi_arg_t& pa = fn.sig.params[i + sig_off];
@@ -1202,35 +1202,39 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
         }
     }
 
+    stmt_t*            ctor_body       = m_tu.fn_body(ctor);
+    const ctor_init_t* ctor_inits      = m_tu.fn_ctor_inits(ctor);
+    u32                ctor_init_count = m_tu.fn_ctor_init_count(ctor);
+
     // Check for delegating constructor.
-    for (u32 i = 0; i < ctor->fn.ctor_init_count; ++i) {
-        const ctor_init_t& ci = ctor->fn.ctor_inits[i];
+    for (u32 i = 0; i < ctor_init_count; ++i) {
+        const ctor_init_t& ci = ctor_inits[i];
         if (ci.is_delegating && ci.init_expr != nullptr && ci.init_expr->kind == expr_kind_t::construct_ex) {
             lower_construct_at(m_this_val, ci.init_expr->ctor.ctor,
                                std::span<expr_t* const>(ci.init_expr->ctor.args, ci.init_expr->ctor.arg_count),
                                kind == ctor_kind_t::base, m_vtt_val);
             emit_temp_cleanups();
-            if (ctor->fn.body != nullptr)
-                lower_stmt(ctor->fn.body);
+            if (ctor_body != nullptr)
+                lower_stmt(ctor_body);
             finish_fn_blocks();
             return;
         }
     }
 
     // Implicit/defaulted copy or move constructor?
-    bool is_default_copy = ctor->is_defaulted() && ctor->fn.body == nullptr
+    bool is_default_copy = ctor->is_defaulted() && ctor_body == nullptr
                         && ctor->type != nullptr && ctor->type->is_func() && ctor->type->fn.param_count == 1u
                         && ctor->type->fn.params[0]->is_lvalue_ref()
                         && ctor->type->fn.params[0]->pointee->unq == rec->self_type;
-    bool is_default_move = ctor->is_defaulted() && ctor->fn.body == nullptr
+    bool is_default_move = ctor->is_defaulted() && ctor_body == nullptr
                         && ctor->type != nullptr && ctor->type->is_func() && ctor->type->fn.param_count == 1u
                         && ctor->type->fn.params[0]->is_rvalue_ref()
                         && ctor->type->fn.params[0]->pointee->unq == rec->self_type;
 
     u32 copy_src_ptr = invalid_id;
     if (is_default_copy || is_default_move) {
-        if (ctor->fn.param_count >= 1u && ctor->fn.params != nullptr && ctor->fn.params[0] != nullptr) {
-            copy_src_ptr = emit_load(val_ty_t::ptr, m_local_slots[ctor->fn.params[0]], 8u);
+        if (ctor_param_count >= 1u && ctor_params != nullptr && ctor_params[0] != nullptr) {
+            copy_src_ptr = emit_load(val_ty_t::ptr, m_local_slots[ctor_params[0]], 8u);
         } else {
             // Synthesized implicit copy/move ctor has no param_decl; bind the ABI param directly!
             inst_t p;
@@ -1251,9 +1255,9 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
     }
 
     auto find_base_init = [&](record_decl_t* bcls) -> const ctor_init_t* {
-        for (u32 i = 0; i < ctor->fn.ctor_init_count; ++i) {
-            if (ctor->fn.ctor_inits[i].is_base && ctor->fn.ctor_inits[i].base_cls == bcls)
-                return &ctor->fn.ctor_inits[i];
+        for (u32 i = 0; i < ctor_init_count; ++i) {
+            if (ctor_inits[i].is_base && ctor_inits[i].base_cls == bcls)
+                return &ctor_inits[i];
         }
         return nullptr;
     };
@@ -1380,9 +1384,9 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
 
     // Step D: Initialize non-static data members in declaration order.
     auto find_ctor_init = [&](const field_t* fld) -> const ctor_init_t* {
-        for (u32 ci = 0; ci < ctor->fn.ctor_init_count; ++ci) {
-            if (ctor->fn.ctor_inits[ci].field == fld)
-                return &ctor->fn.ctor_inits[ci];
+        for (u32 ci = 0; ci < ctor_init_count; ++ci) {
+            if (ctor_inits[ci].field == fld)
+                return &ctor_inits[ci];
         }
         return nullptr;
     };
@@ -1466,8 +1470,8 @@ void lowerer_t::lower_ctor_variant(decl_t* ctor, ctor_kind_t kind) {
     }
 
     // Step E: User constructor body.
-    if (ctor->fn.body != nullptr)
-        lower_stmt(ctor->fn.body);
+    if (ctor_body != nullptr)
+        lower_stmt(ctor_body);
 
     // Clear eh_only subobject cleanups on normal completion.
     m_cleanups.clear();
@@ -1593,8 +1597,8 @@ void lowerer_t::lower_dtor_variant(decl_t* dtor, dtor_kind_t kind) {
     }
 
     // 2. Run user destructor body.
-    if (dtor->fn.body != nullptr)
-        lower_stmt(dtor->fn.body);
+    if (stmt_t* dbody = m_tu.fn_body(dtor); dbody != nullptr)
+        lower_stmt(dbody);
 
     // 3. Destroy non-static data members in reverse declaration order (ISO C++ [class.dtor]/13: never for unions).
     if (!rec->is_union) {
@@ -1654,7 +1658,7 @@ u32 lowerer_t::lower_construct_at(u32                      dst_ptr,
 
     // ISO C++ [dcl.init]/8: value-initialization `T()` of a class/union with a defaulted (non-user-provided)
     // default constructor zero-initializes the object first (e.g. `libc++` `basic_string() : __rep_() {}`!).
-    if (args.empty() && !is_base && ctor->is_defaulted() && ctor->fn.body == nullptr
+    if (args.empty() && !is_base && ctor->is_defaulted() && m_tu.fn_body(ctor) == nullptr
         && ctor->parent_rec != nullptr && !ctor->parent_rec->is_empty) {
         emit_memset(dst_ptr, emit_const_int(val_ty_t::i8, 0u),
                     emit_const_int(val_ty_t::i64, std::max<u64>(1u, ctor->parent_rec->size)),

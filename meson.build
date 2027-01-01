@@ -76,6 +76,7 @@ xf_front_sources = files(
     'src/front/parser.cc',
     'src/front/cxx_parser.cc',
     'src/front/template.cc',
+    'src/front/sema_snapshot.cc',
 )
 
 libxf_front = static_library(

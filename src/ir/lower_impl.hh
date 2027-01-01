@@ -217,6 +217,7 @@ private:
     std::unordered_map<const record_decl_t*, u32> m_vtt_map;
     // Map (derived, base_off, base) -> sub-VTT word index inside _ZTT<derived>.
     std::unordered_map<const record_decl_t*, std::unordered_map<u64, u32>> m_vtt_sub_idx;
+    mutable std::unordered_map<const decl_t*, const char*>                 m_frozen_mangled;
     std::vector<decl_t*>                 m_dyn_init_globals;
     u32                                  m_str_counter    = 0u;
     u32                                  m_static_counter = 0u;

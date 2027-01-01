@@ -28,12 +28,14 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xf/backend/llvm_emit.hh"
 #include "xf/backend/native.hh"
 #include "xf/front/parser.hh"
 #include "xf/front/sema.hh"
+#include "xf/front/sema_snapshot.hh"
 #include "xf/ir/ir.hh"
 #include "xf/ir/lower.hh"
 #include "xf/ir/odr_cache.hh"
@@ -330,9 +332,21 @@ void odr_probe_on_skip(void* ctx) {
     static_cast<xf::ir::odr_cache_t*>(ctx)->record_sema_skip();
 }
 
+struct shared_sema_cache_t {
+    std::mutex                                                              mu;
+    std::condition_variable                                                 cv;
+    std::unordered_map<xf::u64, std::shared_ptr<const xf::sema_snapshot_t>> snaps;
+    std::unordered_set<xf::u64>                                             in_flight;
+    std::atomic<xf::u64>                                                    hits{0u};
+    std::atomic<xf::u64>                                                    misses{0u};
+    std::atomic<xf::u64>                                                    bailouts{0u};
+    static constexpr std::size_t                                            max_snaps = 24u;
+};
+
 struct daemon_state_t {
     xf::ir::odr_cache_t                                                      odr_cache;
     xf::shared_pp_cache_t                                                    pp_cache;
+    shared_sema_cache_t                                                      sema_cache;
     std::mutex                                                               img_mu;
     std::unordered_map<std::string, std::shared_ptr<xf::token_image_file_t>> images;
 };
@@ -429,6 +443,7 @@ int run_compile(const std::vector<std::string>& args,
     bool                     print_pp_stats   = false;
     bool                     print_odr_stats  = false;
     bool                     no_odr_cache     = false;
+    bool                     no_sema_snapshot = false;
     bool                     time_phases      = false;
     bool                     no_stdinc        = false;
     bool                     std_explicit     = false;
@@ -505,6 +520,10 @@ int run_compile(const std::vector<std::string>& args,
         }
         if (arg == "--no-odr-cache") {
             no_odr_cache = true;
+            continue;
+        }
+        if (arg == "--no-sema-snapshot") {
+            no_sema_snapshot = true;
             continue;
         }
         if (arg == "--odr-cache-dir" && i + 1u < args.size()) {
@@ -820,9 +839,24 @@ int run_compile(const std::vector<std::string>& args,
     xf::ir::odr_cache_t& shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
     xf::shared_pp_cache_t  local_pp_cache;
     local_pp_cache.enable_disk_cache       = (src_jobs.size() > 1u);
+    const bool has_precompiled_replays     = (has_image && img_ptr->replay_count() > 0u
+                                              && raw_defines.empty() && base_pp_cfg.undefs.empty()
+                                              && !no_stdinc && cpp_std_ver == 202302u);
     xf::shared_pp_cache_t* shared_pp_cache = (daemon_ctx != nullptr)
                                                  ? &daemon_ctx->pp_cache
-                                                 : (src_jobs.size() > 1u ? &local_pp_cache : nullptr);
+                                                 : ((src_jobs.size() > 1u || has_precompiled_replays)
+                                                        ? &local_pp_cache
+                                                        : nullptr);
+    shared_sema_cache_t    local_sema_cache;
+    shared_sema_cache_t*   shared_sema_cache = (!no_sema_snapshot && mode != driver_mode_t::preprocess
+                                                && has_image && (src_jobs.size() > 1u || daemon_ctx != nullptr))
+                                                   ? (daemon_ctx != nullptr ? &daemon_ctx->sema_cache
+                                                                            : &local_sema_cache)
+                                                   : nullptr;
+    if (shared_pp_cache != nullptr && has_precompiled_replays) {
+        xf::u64 seed = xf::hash_u64(base_cli_digest ^ base_dialect_flags ^ img_ptr->stdlib_hash());
+        xf::hydrate_pp_replays(img_ptr->replay_blob(), seed, *shared_pp_cache);
+    }
     bool                 use_odr_cache    = (!no_odr_cache && mode != driver_mode_t::preprocess
                                              && (src_jobs.size() > 1u || daemon_ctx != nullptr
                                                  || !odr_cache_dir.empty()));
@@ -874,6 +908,35 @@ int run_compile(const std::vector<std::string>& args,
 
     std::vector<tu_outcome_t> outcomes(src_jobs.size());
     const int                 self_rusage_who = (effective_jobs > 1u) ? RUSAGE_THREAD : RUSAGE_SELF;
+
+    // In one-shot batch mode, pre-scan each TU's first `#include` directive so we only pay
+    // snapshot-build cost for headers shared by >= 2 TUs (daemon mode caches every TU).
+    std::vector<bool> job_build_snap(src_jobs.size(), daemon_ctx != nullptr);
+    if (shared_sema_cache != nullptr && daemon_ctx == nullptr && src_jobs.size() > 1u) {
+        std::vector<std::string>                     first_incs(src_jobs.size());
+        std::unordered_map<std::string, std::size_t> inc_counts;
+        inc_counts.reserve(src_jobs.size() * 2u);
+        for (std::size_t ji = 0u; ji < src_jobs.size(); ++ji) {
+            std::ifstream ifs(src_jobs[ji].path);
+            std::string   line;
+            for (int ln = 0; ln < 24 && std::getline(ifs, line); ++ln) {
+                std::size_t pos = line.find_first_not_of(" \t");
+                if (pos == std::string::npos || line[pos] != '#')
+                    continue;
+                std::size_t p2 = line.find_first_not_of(" \t", pos + 1u);
+                if (p2 == std::string::npos || line.compare(p2, 7u, "include") != 0)
+                    continue;
+                std::string norm = line.substr(p2);
+                first_incs[ji]   = norm;
+                ++inc_counts[norm];
+                break;
+            }
+        }
+        for (std::size_t ji = 0u; ji < src_jobs.size(); ++ji) {
+            if (!first_incs[ji].empty() && inc_counts[first_incs[ji]] >= 2u)
+                job_build_snap[ji] = true;
+        }
+    }
 
     auto batch_t0      = std::chrono::steady_clock::now();
     xf::u64 batch_u0   = rusage_user_ns(RUSAGE_SELF);
@@ -1049,7 +1112,14 @@ int run_compile(const std::vector<std::string>& args,
                            << " state_clean=" << (pp.stdlib_state_clean() ? 1 : 0);
             if (shared_pp_cache != nullptr) {
                 (*stat_stream) << " xfi_replay_hits=" << shared_pp_cache->xfi_replay_hits.load()
-                               << " xfi_replay_misses=" << shared_pp_cache->xfi_replay_misses.load();
+                               << " xfi_replay_misses=" << shared_pp_cache->xfi_replay_misses.load()
+                               << " disk_replay_hits=" << shared_pp_cache->disk_replay_hits.load()
+                               << " disk_replay_misses=" << shared_pp_cache->disk_replay_misses.load();
+            }
+            if (shared_sema_cache != nullptr) {
+                (*stat_stream) << " sema_snap_hits=" << shared_sema_cache->hits.load()
+                               << " sema_snap_misses=" << shared_sema_cache->misses.load()
+                               << " sema_snap_bailouts=" << shared_sema_cache->bailouts.load();
             }
             (*stat_stream) << '\n';
         }
@@ -1074,22 +1144,174 @@ int run_compile(const std::vector<std::string>& args,
 
         ran_parse = true;
         pt.start(self_rusage_who);
-        xf::tu_t       tu(char_is_signed, tu_is_cpp);
-        xf::undo_log_t undo;
-        xf::sema_t     sema(tu, interner, tu_diag, undo);
-        if (tu_odr_ok) {
-            sema.set_odr_probe(xf::odr_probe_t{
-                &shared_odr_cache,
-                &odr_probe_is_empty,
-                &odr_probe_contains,
-                &odr_probe_on_skip,
-                tu_lookup_digest,
-                base_dialect_flags,
-            });
-        }
-        xf::parser_t parser(toks, sema);
+        std::unique_ptr<xf::tu_t>  tu_ptr;
+        xf::interner_t             post_interner;
+        std::vector<xf::token_t>   suff_toks;
+        xf::interner_t*            active_interner = &interner;
+        std::shared_ptr<const xf::sema_snapshot_t> mounted_snap;
+        bool                       parsed_via_snap = false;
 
-        parser.parse_translation_unit();
+        if (shared_sema_cache != nullptr && tu_is_cpp && pp.stdlib_state_clean() && toks.size() > 1u) {
+            struct snap_cand_t {
+                std::size_t end_tok = 0u;
+                xf::u64     key     = 0u;
+            };
+            snap_cand_t cands[3]{};
+            std::size_t ncand = 0u;
+            auto add_cand = [&](std::size_t end_tok, xf::u64 h, xf::u64 tag) {
+                if (end_tok < 25000u || end_tok >= toks.size() || h == 0u)
+                    return;
+                for (std::size_t ci = 0u; ci < ncand; ++ci) {
+                    if (cands[ci].end_tok == end_tok)
+                        return;
+                }
+                cands[ncand++] = snap_cand_t{
+                    end_tok,
+                    xf::hash_u64(base_dialect_flags ^ h ^ tag ^ (static_cast<xf::u64>(end_tok) * 0x9e3779b97f4a7c15ULL)),
+                };
+            };
+            if (daemon_ctx != nullptr)
+                add_cand(pp.all_includes_end_tok(), pp.all_includes_hash(), 0xA11u);
+            add_cand(pp.first_include_end_tok(), pp.first_include_hash(), 0xF15u);
+            add_cand(pp.stdlib_prefix_end_tok(), pp.stdlib_prefix_hash(), 0x57Du);
+
+            // Probe cache (or wait if a peer thread is already building the matching prefix snapshot).
+            bool do_build = false;
+            {
+                std::unique_lock<std::mutex> lk(shared_sema_cache->mu);
+                auto find_ready = [&]() -> bool {
+                    for (std::size_t ci = 0u; ci < ncand; ++ci) {
+                        auto sit = shared_sema_cache->snaps.find(cands[ci].key);
+                        if (sit != shared_sema_cache->snaps.end() && sit->second != nullptr
+                            && sit->second->valid && sit->second->prefix_tok_count == cands[ci].end_tok
+                            && sit->second->char_is_signed == char_is_signed && sit->second->cpp_mode == tu_is_cpp) {
+                            mounted_snap = sit->second;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (!find_ready() && ncand > 0u) {
+                    xf::u64 wait_key = 0u;
+                    for (std::size_t ci = 0u; ci < ncand; ++ci) {
+                        if (shared_sema_cache->in_flight.contains(cands[ci].key)) {
+                            wait_key = cands[ci].key;
+                            break;
+                        }
+                    }
+                    if (wait_key != 0u) {
+                        shared_sema_cache->cv.wait(lk, [&]() {
+                            return !shared_sema_cache->in_flight.contains(wait_key);
+                        });
+                        find_ready();
+                    }
+                }
+                if (mounted_snap != nullptr) {
+                    shared_sema_cache->hits.fetch_add(1u, std::memory_order_relaxed);
+                } else if (ncand > 0u && job_build_snap[job_i]
+                           && (shared_sema_cache->snaps.size() + shared_sema_cache->in_flight.size())
+                                  < shared_sema_cache_t::max_snaps) {
+                    shared_sema_cache->in_flight.insert(cands[0].key);
+                    do_build = true;
+                }
+            }
+            if (do_build) {
+                shared_sema_cache->misses.fetch_add(1u, std::memory_order_relaxed);
+                const snap_cand_t& bc = cands[0];
+                xf::interner_base_view_t xfi_bv = has_image ? img_ptr->interner_base() : xf::interner_base_view_t{};
+                auto built = xf::build_sema_snapshot(
+                    bc.key,
+                    std::span<const xf::token_t>(toks.data(), bc.end_tok),
+                    interner,
+                    has_image ? &xfi_bv : nullptr,
+                    char_is_signed,
+                    tu_is_cpp);
+                {
+                    std::lock_guard<std::mutex> lk(shared_sema_cache->mu);
+                    shared_sema_cache->in_flight.erase(bc.key);
+                    if (built != nullptr && built->valid) {
+                        auto [it, ins] = shared_sema_cache->snaps.emplace(bc.key, built);
+                        mounted_snap   = it->second;
+                    }
+                }
+                shared_sema_cache->cv.notify_all();
+            }
+
+            if (mounted_snap != nullptr && mounted_snap->valid && mounted_snap->prefix_tok_count < toks.size()) {
+                post_interner.attach_base(mounted_snap->interner_img.view());
+                xf::u32 base_lim = interner.base_size();
+                std::vector<xf::sym_id_t> sym_remap(interner.size() + 1u, xf::sym_invalid);
+                std::size_t suff_len = toks.size() - mounted_snap->prefix_tok_count;
+                suff_toks.resize(suff_len);
+                for (std::size_t k = 0u; k < suff_len; ++k) {
+                    xf::token_t t = toks[mounted_snap->prefix_tok_count + k];
+                    t.aux         = 0u;
+                    if (t.sym != xf::sym_invalid && t.sym > base_lim) {
+                        xf::sym_id_t m = sym_remap[t.sym];
+                        if (m == xf::sym_invalid) {
+                            m                = post_interner.intern(interner.view(t.sym));
+                            sym_remap[t.sym] = m;
+                        }
+                        t.sym = m;
+                    }
+                    suff_toks[k] = t;
+                }
+                xf::link_snapshot_brackets(suff_toks);
+
+                std::ostringstream snap_err;
+                xf::diag_engine_t  snap_diag(tu_sm, &snap_err);
+                tu_ptr = std::make_unique<xf::tu_t>(char_is_signed, tu_is_cpp);
+                xf::undo_log_t undo;
+                xf::sema_t     sema(*tu_ptr, post_interner, snap_diag, undo);
+                sema.mount_snapshot(*mounted_snap);
+                if (tu_odr_ok) {
+                    sema.set_odr_probe(xf::odr_probe_t{
+                        &shared_odr_cache,
+                        &odr_probe_is_empty,
+                        &odr_probe_contains,
+                        &odr_probe_on_skip,
+                        tu_lookup_digest,
+                        base_dialect_flags,
+                    });
+                }
+                xf::parser_t parser(suff_toks, sema);
+                parser.parse_translation_unit(true);
+                if (sema.snapshot_bailout()) {
+                    shared_sema_cache->bailouts.fetch_add(1u, std::memory_order_relaxed);
+                    tu_ptr.reset();
+                    mounted_snap.reset();
+                } else {
+                    if (snap_diag.has_errors()) {
+                        std::string err_s_txt = snap_err.str();
+                        (*diag_stream) << err_s_txt;
+                        pt.stop(parse_wall_ns, parse_user_ns, self_rusage_who);
+                        finish(1);
+                        return;
+                    }
+                    active_interner = &post_interner;
+                    parsed_via_snap = true;
+                }
+            }
+        }
+
+        if (!parsed_via_snap) {
+            tu_ptr = std::make_unique<xf::tu_t>(char_is_signed, tu_is_cpp);
+            xf::undo_log_t undo;
+            xf::sema_t     sema(*tu_ptr, interner, tu_diag, undo);
+            if (tu_odr_ok) {
+                sema.set_odr_probe(xf::odr_probe_t{
+                    &shared_odr_cache,
+                    &odr_probe_is_empty,
+                    &odr_probe_contains,
+                    &odr_probe_on_skip,
+                    tu_lookup_digest,
+                    base_dialect_flags,
+                });
+            }
+            xf::parser_t parser(toks, sema);
+            parser.parse_translation_unit(true);
+        }
+        xf::tu_t& tu = *tu_ptr;
         pt.stop(parse_wall_ns, parse_user_ns, self_rusage_who);
         if (tu_diag.has_errors()) {
             finish(1);
@@ -1125,7 +1347,7 @@ int run_compile(const std::vector<std::string>& args,
             lopts.odr_lookup_digest = tu_lookup_digest;
             lopts.odr_dialect_flags = base_dialect_flags;
         }
-        xf::ir::module_t mod = xf::ir::lower_tu(tu, interner, tu_diag, lopts);
+        xf::ir::module_t mod = xf::ir::lower_tu(tu, *active_interner, tu_diag, lopts);
         if (tu_diag.has_errors()) {
             finish(1);
             return;

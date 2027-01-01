@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "xf/front/type.hh"
@@ -516,9 +517,10 @@ struct ns_decl_t {
     ns_hash_slot_t* hash_slots     = nullptr;
     u32             hash_cap       = 0;
     u32             hash_count     = 0;
-    ns_decl_t**     using_ns       = nullptr;
-    u32             using_ns_count = 0;
-    u32             using_ns_cap   = 0;
+    ns_decl_t**      using_ns       = nullptr;
+    u32              using_ns_count = 0;
+    u32              using_ns_cap   = 0;
+    const ns_decl_t* frozen_base    = nullptr;
 };
 
 struct structured_binding_data_t {
@@ -528,6 +530,8 @@ struct structured_binding_data_t {
     bool     is_ref        = false;
     bool     is_const      = false;
 };
+
+inline constexpr u8 decl_flag_frozen = 1u << 7;
 
 struct decl_t {
     decl_kind_t    kind           = decl_kind_t::var_decl;
@@ -593,13 +597,25 @@ struct decl_t {
 static_assert(std::is_trivially_destructible_v<decl_t>);
 
 struct tu_t {
+    struct frozen_fn_def_t {
+        stmt_t*      body            = nullptr;
+        decl_t**     params          = nullptr;
+        u32          param_count     = 0;
+        ctor_init_t* ctor_inits      = nullptr;
+        u32          ctor_init_count = 0;
+        u32          cxx_flags_or    = 0;
+    };
+
     arena_t                     sema_arena;
     arena_t                     ast_arena;
     type_system_t               types;
-    bool                        cpp_mode  = false;
+    bool                        cpp_mode     = false;
+    bool                        has_snapshot = false;
     ns_decl_t*                  global_ns = nullptr;
     std::vector<decl_t*>        decls;
     std::vector<record_decl_t*> records;
+    std::unordered_map<const decl_t*, frozen_fn_def_t> frozen_fn_defs;
+    std::unordered_map<const decl_t*, expr_t*>         frozen_var_inits;
 
     explicit tu_t(bool char_is_signed = false, bool is_cpp = false)
         : types(sema_arena, char_is_signed),
@@ -611,6 +627,148 @@ struct tu_t {
     tu_t& operator=(const tu_t&) = delete;
     tu_t(tu_t&&)                 = delete;
     tu_t& operator=(tu_t&&)      = delete;
+
+    stmt_t* fn_body(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return nullptr;
+        if (d->fn.body != nullptr)
+            return d->fn.body;
+        if ((d->flags & decl_flag_frozen) == 0 || frozen_fn_defs.empty())
+            return nullptr;
+        auto it = frozen_fn_defs.find(d);
+        return it != frozen_fn_defs.end() ? it->second.body : nullptr;
+    }
+
+    decl_t** fn_params(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return nullptr;
+        if ((d->flags & decl_flag_frozen) != 0 && !frozen_fn_defs.empty()) {
+            auto it = frozen_fn_defs.find(d);
+            if (it != frozen_fn_defs.end() && it->second.params != nullptr)
+                return it->second.params;
+        }
+        return d->fn.params;
+    }
+
+    u32 fn_param_count(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return 0u;
+        if ((d->flags & decl_flag_frozen) != 0 && !frozen_fn_defs.empty()) {
+            auto it = frozen_fn_defs.find(d);
+            if (it != frozen_fn_defs.end() && it->second.params != nullptr)
+                return it->second.param_count;
+        }
+        return d->fn.param_count;
+    }
+
+    ctor_init_t* fn_ctor_inits(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return nullptr;
+        if (d->fn.ctor_inits != nullptr)
+            return d->fn.ctor_inits;
+        if ((d->flags & decl_flag_frozen) == 0 || frozen_fn_defs.empty())
+            return nullptr;
+        auto it = frozen_fn_defs.find(d);
+        return it != frozen_fn_defs.end() ? it->second.ctor_inits : nullptr;
+    }
+
+    u32 fn_ctor_init_count(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return 0u;
+        if (d->fn.ctor_init_count != 0u)
+            return d->fn.ctor_init_count;
+        if ((d->flags & decl_flag_frozen) == 0 || frozen_fn_defs.empty())
+            return 0u;
+        auto it = frozen_fn_defs.find(d);
+        return it != frozen_fn_defs.end() ? it->second.ctor_init_count : 0u;
+    }
+
+    u32 fn_cxx_flags(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return 0u;
+        u32 fl = d->cxx_flags;
+        if ((d->flags & decl_flag_frozen) != 0 && !frozen_fn_defs.empty()) {
+            auto it = frozen_fn_defs.find(d);
+            if (it != frozen_fn_defs.end())
+                fl |= it->second.cxx_flags_or;
+        }
+        return fl;
+    }
+
+    expr_t* var_init(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return nullptr;
+        if (d->init != nullptr)
+            return d->init;
+        if ((d->flags & decl_flag_frozen) == 0 || frozen_var_inits.empty())
+            return nullptr;
+        auto it = frozen_var_inits.find(d);
+        return it != frozen_var_inits.end() ? it->second : nullptr;
+    }
+
+    void set_fn_body(decl_t* d, stmt_t* body) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0)
+            frozen_fn_defs[d].body = body;
+        else
+            d->fn.body = body;
+    }
+
+    void set_fn_params(decl_t* d, decl_t** params, u32 count) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0) {
+            auto& e       = frozen_fn_defs[d];
+            e.params      = params;
+            e.param_count = count;
+        } else {
+            d->fn.params      = params;
+            d->fn.param_count = count;
+        }
+    }
+
+    void set_fn_ctor_inits(decl_t* d, ctor_init_t* inits, u32 count) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0) {
+            auto& e           = frozen_fn_defs[d];
+            e.ctor_inits      = inits;
+            e.ctor_init_count = count;
+        } else {
+            d->fn.ctor_inits      = inits;
+            d->fn.ctor_init_count = count;
+        }
+    }
+
+    void add_fn_cxx_flags(decl_t* d, u32 flags) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0)
+            frozen_fn_defs[d].cxx_flags_or |= flags;
+        else
+            d->cxx_flags |= flags;
+    }
+
+    void clear_fn_cxx_flags(decl_t* d, u32 flags) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0) {
+            if (auto it = frozen_fn_defs.find(d); it != frozen_fn_defs.end())
+                it->second.cxx_flags_or &= ~flags;
+        } else {
+            d->cxx_flags &= ~flags;
+        }
+    }
+
+    void set_var_init(decl_t* d, expr_t* init) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) != 0)
+            frozen_var_inits[d] = init;
+        else
+            d->init = init;
+    }
 
     void release_ast() noexcept { ast_arena.release(); }
 

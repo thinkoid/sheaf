@@ -251,7 +251,17 @@ std::string lowerer_t::decl_symbol_name(decl_t* d) const {
     if (m_tu.cpp_mode) {
         if (d->mangled_name != nullptr)
             return std::string(d->mangled_name);
-        return mangle_decl(d, m_interner);
+        if ((d->flags & decl_flag_frozen) != 0 || m_tu.has_snapshot) {
+            if (auto it = m_frozen_mangled.find(d); it != m_frozen_mangled.end())
+                return std::string(it->second);
+            std::string ms      = mangle_decl(d, m_interner);
+            const char* copied  = m_tu.sema_arena.copy_string(ms).data();
+            m_frozen_mangled[d] = copied;
+            return ms;
+        }
+        std::string ms  = mangle_decl(d, m_interner);
+        d->mangled_name = m_tu.sema_arena.copy_string(ms).data();
+        return ms;
     }
 
     return d->name != sym_invalid ? std::string(m_interner.view(d->name)) : "__xf_anon";
@@ -305,7 +315,7 @@ bool lowerer_t::is_root_func(const decl_t* d) const noexcept {
         return false;
     if (d->is_deleted() || d->is_pure())
         return false;
-    if (d->fn.body == nullptr && !d->is_defaulted())
+    if (m_tu.fn_body(d) == nullptr && !d->is_defaulted())
         return false;
     if ((d->cxx_flags & df_explicit_inst) != 0)
         return true;
@@ -427,15 +437,16 @@ void lowerer_t::init_global_decl(decl_t* d) {
     if (empty_const_rec)
         return;
 
-    if (d->init != nullptr) {
+    expr_t* vinit = m_tu.var_init(d);
+    if (vinit != nullptr) {
         bool try_static_ce = (d->is_constexpr() || (d->cxx_flags & df_constinit) != 0
-                              || (d->init->kind == expr_kind_t::construct_ex
-                                  && d->init->ctor.ctor != nullptr
-                                  && d->init->ctor.ctor->is_constexpr()));
+                              || (vinit->kind == expr_kind_t::construct_ex
+                                  && vinit->ctor.ctor != nullptr
+                                  && vinit->ctor.ctor->is_constexpr()));
         if (m_tu.cpp_mode && !needs_dtor && try_static_ce
-            && !is_const_init_expr(d->type, d->init)) {
+            && !is_const_init_expr(d->type, vinit)) {
             std::vector<u8> cbytes;
-            if (eval_constexpr_bytes(d->type, d->init, m_tu, m_interner, cbytes)
+            if (eval_constexpr_bytes(d->type, vinit, m_tu, m_interner, cbytes)
                 && cbytes.size() == m_mod.globals[gid].byte_size) {
                 bool all_zero = true;
                 for (u8 b : cbytes) {
@@ -450,12 +461,12 @@ void lowerer_t::init_global_decl(decl_t* d) {
                 return;
             }
         }
-        if (m_tu.cpp_mode && (!is_const_init_expr(d->type, d->init) || needs_dtor)) {
+        if (m_tu.cpp_mode && (!is_const_init_expr(d->type, vinit) || needs_dtor)) {
             m_mod.globals[gid].is_declaration = false;
             m_mod.globals[gid].is_const       = false;
             m_dyn_init_globals.push_back(d);
         } else {
-            fill_global_init(gid, d->type, d->init);
+            fill_global_init(gid, d->type, vinit);
         }
     } else if (needs_dtor || needs_ctor) {
         m_mod.globals[gid].is_declaration = false;
@@ -479,7 +490,7 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     auto        nit    = m_func_by_name.find(name);
     if (nit != m_func_by_name.end()) {
         u32  fid     = nit->second;
-        bool has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
+        bool has_def = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
         if (has_def) {
             m_mod.funcs[fid].is_declaration = false;
             m_mod.funcs[fid].sig            = classify_decl_sig(d);
@@ -493,7 +504,7 @@ u32 lowerer_t::ensure_func(decl_t* d) {
     }
 
     // Resolve unmerged forward declaration against a same-TU definition if one exists.
-    if (d->fn.body == nullptr && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0
+    if (m_tu.fn_body(d) == nullptr && !d->is_defaulted() && (m_tu.fn_cxx_flags(d) & df_odr_cached) == 0
         && d->name != sym_invalid) {
         auto dit = m_defined_funcs_by_sym.find(d->name);
         if (dit != m_defined_funcs_by_sym.end()) {
@@ -506,7 +517,7 @@ u32 lowerer_t::ensure_func(decl_t* d) {
         }
     }
 
-    bool   has_def = (d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0);
+    bool   has_def = (m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0);
     func_t fn;
     fn.name           = name;
     fn.is_declaration = !has_def;
@@ -549,7 +560,7 @@ u32 lowerer_t::ensure_global(decl_t* d) {
     auto        nit    = m_global_by_name.find(name);
     if (nit != m_global_by_name.end()) {
         u32 gid = nit->second;
-        if ((d->storage & sc_extern) == 0 || d->init != nullptr || (d->cxx_flags & df_is_defined) != 0) {
+        if ((d->storage & sc_extern) == 0 || m_tu.var_init(d) != nullptr || (d->cxx_flags & df_is_defined) != 0) {
             m_mod.globals[gid].is_declaration = false;
             if (d->type != nullptr && d->type->size > m_mod.globals[gid].byte_size)
                 m_mod.globals[gid].byte_size = d->type->size;
@@ -560,14 +571,15 @@ u32 lowerer_t::ensure_global(decl_t* d) {
         return gid;
     }
 
-    auto is_decl_only_var = [](const decl_t* v) noexcept -> bool {
+    auto is_decl_only_var = [&](const decl_t* v) noexcept -> bool {
+        expr_t* vi = m_tu.var_init(v);
         bool inited_sc = (v->cxx_flags & df_static_member) != 0 && (v->cxx_flags & df_is_defined) == 0
-                      && v->init != nullptr
+                      && vi != nullptr
                       && ((v->type != nullptr && v->type->is_const())
                           || (v->parent_rec != nullptr && v->parent_rec->tmpl_info != nullptr));
         bool sm_decl = (v->cxx_flags & df_static_member) != 0 && (v->cxx_flags & df_is_defined) == 0
                     && (v->storage & sc_inline) == 0 && !inited_sc;
-        return ((v->storage & sc_extern) != 0 && v->init == nullptr) || sm_decl;
+        return ((v->storage & sc_extern) != 0 && vi == nullptr) || sm_decl;
     };
 
     if (is_decl_only_var(d) && d->name != sym_invalid) {
@@ -587,8 +599,9 @@ u32 lowerer_t::ensure_global(decl_t* d) {
 
     global_t g;
     g.name = name;
+    expr_t* dvinit = m_tu.var_init(d);
     bool is_inited_static_const = (d->cxx_flags & df_static_member) != 0 && (d->cxx_flags & df_is_defined) == 0
-                               && d->init != nullptr
+                               && dvinit != nullptr
                                && ((d->type != nullptr && d->type->is_const())
                                    || (d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr));
     bool is_tmpl_mem = d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr;
@@ -609,7 +622,7 @@ u32 lowerer_t::ensure_global(decl_t* d) {
     if ((d->storage & sc_thread_local) != 0)
         g.tls = tls_model_t::local_exec;
     g.is_const              = d->type != nullptr && d->type->is_const() && (d->type->is_scalar() || !m_tu.cpp_mode);
-    g.is_declaration        = ((d->storage & sc_extern) != 0 && d->init == nullptr) || is_static_mem_decl;
+    g.is_declaration        = ((d->storage & sc_extern) != 0 && dvinit == nullptr) || is_static_mem_decl;
     g.byte_size             = d->type != nullptr ? std::max<u64>(1u, d->type->size) : 8u;
     g.align                 = d->align_override > 0
                                   ? d->align_override
@@ -2713,7 +2726,7 @@ u32 lowerer_t::lower_call(const expr_t* e, u32 ret_slot_override) {
         && callee->ref.decl->name != sym_invalid
         && (callee->ref.decl->parent_ns == nullptr || callee->ref.decl->parent_ns == m_tu.global_ns)
         && callee->ref.decl->parent_rec == nullptr
-        && callee->ref.decl->fn.body == nullptr) {
+        && m_tu.fn_body(callee->ref.decl) == nullptr) {
         std::string_view cname = m_interner.view(callee->ref.decl->name);
         if (cname.starts_with("__builtin_") || cname.starts_with("__atomic_")) {
             u32 res = lower_builtin_call(cname, e);
@@ -3981,8 +3994,10 @@ void lowerer_t::lower_func_body(decl_t* d) {
         sig_offset  = 1u;
     }
 
-    for (u32 i = 0; i < d->fn.param_count; ++i) {
-        decl_t* pd = d->fn.params[i];
+    decl_t** fn_params      = m_tu.fn_params(d);
+    u32      fn_param_count = m_tu.fn_param_count(d);
+    for (u32 i = 0; i < fn_param_count; ++i) {
+        decl_t* pd = fn_params[i];
         if (pd == nullptr || i + sig_offset >= fn.sig.params.size())
             continue;
 
@@ -4013,7 +4028,8 @@ void lowerer_t::lower_func_body(decl_t* d) {
         }
     }
 
-    if (d->fn.body == nullptr && d->is_defaulted()) {
+    stmt_t* fn_body = m_tu.fn_body(d);
+    if (fn_body == nullptr && d->is_defaulted()) {
         // Synthesize C++20 defaulted `operator==` (member or hidden friend) via field-by-field comparison.
         if (d->op_kind == cxx_op_t::eq) {
             u32            lhs_ptr = invalid_id;
@@ -4023,8 +4039,8 @@ void lowerer_t::lower_func_body(decl_t* d) {
                 && d->type != nullptr && d->type->is_func() && d->type->fn.param_count >= 1u) {
                 lhs_ptr = m_this_val;
                 rec     = d->parent_rec;
-                if (d->fn.param_count >= 1u && d->fn.params != nullptr && d->fn.params[0] != nullptr) {
-                    decl_t* p0 = d->fn.params[0];
+                if (fn_param_count >= 1u && fn_params != nullptr && fn_params[0] != nullptr) {
+                    decl_t* p0 = fn_params[0];
                     auto    it = m_local_slots.find(p0);
                     if (it != m_local_slots.end())
                         rhs_ptr = p0->type->is_reference() ? emit_load(val_ty_t::ptr, it->second, 8u) : it->second;
@@ -4039,10 +4055,10 @@ void lowerer_t::lower_func_body(decl_t* d) {
                 type_t* t0 = d->type->fn.params[0]->non_ref();
                 if (t0 != nullptr && t0->is_record())
                     rec = t0->record;
-                if (d->fn.param_count >= 2u && d->fn.params != nullptr
-                    && d->fn.params[0] != nullptr && d->fn.params[1] != nullptr) {
-                    decl_t* p0 = d->fn.params[0];
-                    decl_t* p1 = d->fn.params[1];
+                if (fn_param_count >= 2u && fn_params != nullptr
+                    && fn_params[0] != nullptr && fn_params[1] != nullptr) {
+                    decl_t* p0 = fn_params[0];
+                    decl_t* p1 = fn_params[1];
                     auto it0 = m_local_slots.find(p0);
                     auto it1 = m_local_slots.find(p1);
                     if (it0 != m_local_slots.end())
@@ -4091,8 +4107,8 @@ void lowerer_t::lower_func_body(decl_t* d) {
         if (d->op_kind == cxx_op_t::assign && d->parent_rec != nullptr) {
             record_decl_t* rec     = d->parent_rec;
             u32            rhs_ptr = invalid_id;
-            if (d->fn.param_count >= 1u && d->fn.params != nullptr && d->fn.params[0] != nullptr) {
-                decl_t* p0 = d->fn.params[0];
+            if (fn_param_count >= 1u && fn_params != nullptr && fn_params[0] != nullptr) {
+                decl_t* p0 = fn_params[0];
                 auto    it = m_local_slots.find(p0);
                 if (it != m_local_slots.end())
                     rhs_ptr = p0->type->is_reference() ? emit_load(val_ty_t::ptr, it->second, 8u) : it->second;
@@ -4175,7 +4191,7 @@ void lowerer_t::lower_func_body(decl_t* d) {
         }
     }
 
-    lower_stmt(d->fn.body);
+    lower_stmt(fn_body);
     finish_fn_blocks();
 }
 
@@ -4189,18 +4205,19 @@ module_t lowerer_t::run() {
         if (d->kind == decl_kind_t::func_decl) {
             if (is_root_func(d)) {
                 enqueue_root_func(d);
-            } else if ((d->fn.body != nullptr || d->is_defaulted() || (d->cxx_flags & df_odr_cached) != 0)
+            } else if ((m_tu.fn_body(d) != nullptr || d->is_defaulted() || (m_tu.fn_cxx_flags(d) & df_odr_cached) != 0)
                        && !d->is_deleted() && !d->is_pure() && d->name != sym_invalid) {
                 m_defined_funcs_by_sym[d->name].push_back(d);
             }
         } else if (d->kind == decl_kind_t::var_decl) {
+            expr_t* vinit = m_tu.var_init(d);
             if (is_root_global(d)) {
                 ensure_global(d);
             } else if (d->name != sym_invalid) {
-                bool inited_sc = (d->cxx_flags & df_static_member) != 0 && d->init != nullptr
+                bool inited_sc = (d->cxx_flags & df_static_member) != 0 && vinit != nullptr
                               && ((d->type != nullptr && d->type->is_const())
                                   || (d->parent_rec != nullptr && d->parent_rec->tmpl_info != nullptr));
-                bool is_def = !(((d->storage & sc_extern) != 0 && d->init == nullptr)
+                bool is_def = !(((d->storage & sc_extern) != 0 && vinit == nullptr)
                                 || ((d->cxx_flags & df_static_member) != 0
                                     && (d->cxx_flags & df_is_defined) == 0
                                     && (d->storage & sc_inline) == 0 && !inited_sc));
@@ -4226,8 +4243,8 @@ module_t lowerer_t::run() {
                 pending_func_t pf = m_pending_funcs.back();
                 m_pending_funcs.pop_back();
                 if (pf.decl == nullptr
-                    || (pf.decl->fn.body == nullptr && !pf.decl->is_defaulted()
-                        && (pf.decl->cxx_flags & df_odr_cached) == 0)) {
+                    || (m_tu.fn_body(pf.decl) == nullptr && !pf.decl->is_defaulted()
+                        && (m_tu.fn_cxx_flags(pf.decl) & df_odr_cached) == 0)) {
                     continue;
                 }
                 switch (pf.kind) {

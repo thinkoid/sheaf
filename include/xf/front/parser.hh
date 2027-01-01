@@ -24,7 +24,7 @@ public:
             m_sema.set_active_parser(m_prev_active_parser);
     }
 
-    void parse_translation_unit();
+    void parse_translation_unit(bool run_finalize = true);
 
     expr_t* parse_expression();
     stmt_t* parse_statement();

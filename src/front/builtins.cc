@@ -792,11 +792,17 @@ u64 eval_builtin_trait(builtin_trait_kind_t     kind,
     case builtin_trait_kind_t::is_trivially_destructible:
     case builtin_trait_kind_t::has_trivial_destructor:
     case builtin_trait_kind_t::is_nothrow_destructible:
+    case builtin_trait_kind_t::datasizeof:
+    case builtin_trait_kind_t::is_invocable:
+    case builtin_trait_kind_t::is_nothrow_invocable:
         ensure_elem_complete(t0);
         break;
     case builtin_trait_kind_t::is_base_of:
     case builtin_trait_kind_t::is_virtual_base_of:
     case builtin_trait_kind_t::is_pointer_interconvertible_base_of:
+    case builtin_trait_kind_t::is_convertible:
+    case builtin_trait_kind_t::is_nothrow_convertible:
+    case builtin_trait_kind_t::reference_binds_to_temporary:
         ensure_elem_complete(t0);
         if (type_args.size() >= 2u)
             ensure_elem_complete(type_args[1]);

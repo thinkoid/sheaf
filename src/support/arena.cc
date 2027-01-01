@@ -245,7 +245,32 @@ std::string_view arena_t::copy_string(std::string_view sv) noexcept {
     return std::string_view(dst, sv.size());
 }
 
+void arena_t::protect_read_only() noexcept {
+    if (m_read_only)
+        return;
+    m_read_only = true;
+#ifdef XF_VERIFY_MEMO
+    for (chunk_header_t* c = m_head; c != nullptr; c = c->next)
+        ::mprotect(c, c->mapped_size, PROT_READ);
+    for (chunk_header_t* c = m_oversized; c != nullptr; c = c->next)
+        ::mprotect(c, c->mapped_size, PROT_READ);
+#endif
+}
+
+void arena_t::unprotect_read_write() noexcept {
+    if (!m_read_only)
+        return;
+#ifdef XF_VERIFY_MEMO
+    for (chunk_header_t* c = m_head; c != nullptr; c = c->next)
+        ::mprotect(c, c->mapped_size, PROT_READ | PROT_WRITE);
+    for (chunk_header_t* c = m_oversized; c != nullptr; c = c->next)
+        ::mprotect(c, c->mapped_size, PROT_READ | PROT_WRITE);
+#endif
+    m_read_only = false;
+}
+
 void arena_t::reset() noexcept {
+    unprotect_read_write();
     while (m_oversized != nullptr) {
         chunk_header_t* next = m_oversized->next;
         m_bytes_mapped      -= m_oversized->mapped_size;
@@ -302,6 +327,7 @@ void arena_t::rewind_slow(mark_t m) noexcept {
 }
 
 void arena_t::release() noexcept {
+    unprotect_read_write();
     while (m_oversized != nullptr) {
         chunk_header_t* next = m_oversized->next;
         unmap_chunk(m_oversized);

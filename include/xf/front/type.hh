@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <span>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include "xf/support/arena.hh"
@@ -87,6 +88,7 @@ enum type_flag_t : u16 {
     tyf_noexcept         = 1u << 9,
     tyf_scoped_enum      = 1u << 10,
     tyf_decltype_auto    = 1u << 11,
+    tyf_frozen           = 1u << 12,
 };
 
 struct field_t {
@@ -214,6 +216,7 @@ struct record_decl_t {
     bool has_user_move_assign      = false;
     bool vmi_non_diamond_repeat    = false;
     bool vmi_diamond_shaped        = false;
+    bool is_frozen                 = false;
     u16  pack_align                = 0u; // active #pragma pack(N), 0 = natural alignment
 
     u32 align   = 1u;
@@ -287,6 +290,7 @@ struct enum_decl_t {
     bool           is_complete          = false;
     bool           is_scoped            = false;
     bool           has_fixed_underlying = false;
+    bool           is_frozen            = false;
     type_t*        underlying           = nullptr;
     type_t*        self_type            = nullptr;
     enum_const_t*  items                = nullptr;
@@ -453,6 +457,29 @@ public:
     bool is_compatible_ptr(const type_t* dst, const type_t* src) const noexcept;
     bool char_is_signed() const noexcept { return m_char_signed; }
     u64  persist_epoch() const noexcept { return m_persist_epoch; }
+    void mount_frozen_types(const type_system_t& snap_ts);
+    void mark_all_frozen_types() noexcept;
+    void mark_frozen_type(type_t* t) noexcept;
+    void prebuild_record_indices(record_decl_t* rec);
+
+    void bind_frozen_record_def(const record_decl_t* frozen_inc, record_decl_t* mut_def) {
+        if (frozen_inc != nullptr && mut_def != nullptr)
+            m_frozen_rec_defs[frozen_inc] = mut_def;
+    }
+
+    record_decl_t* resolve_record(record_decl_t* rec) const noexcept {
+        if (rec == nullptr || !rec->is_frozen || rec->is_complete || m_frozen_rec_defs.empty())
+            return rec;
+        auto it = m_frozen_rec_defs.find(rec);
+        return it != m_frozen_rec_defs.end() ? it->second : rec;
+    }
+
+    const record_decl_t* resolve_record(const record_decl_t* rec) const noexcept {
+        if (rec == nullptr || !rec->is_frozen || rec->is_complete || m_frozen_rec_defs.empty())
+            return rec;
+        auto it = m_frozen_rec_defs.find(rec);
+        return it != m_frozen_rec_defs.end() ? it->second : rec;
+    }
 
 private:
     type_t* make_builtin(type_kind_t k, u64 size, u32 align);
@@ -466,6 +493,11 @@ private:
     std::size_t          m_func_count = 0u;
     std::vector<type_t*> m_array_table;
     std::size_t          m_array_count = 0u;
+    std::unordered_map<const type_t*, type_t*> m_frozen_ptr_overlay;
+    std::unordered_map<const type_t*, type_t*> m_frozen_lref_overlay;
+    std::unordered_map<const type_t*, type_t*> m_frozen_rref_overlay;
+    std::unordered_map<const type_t*, type_t*> m_frozen_qual_overlay;
+    std::unordered_map<const record_decl_t*, record_decl_t*> m_frozen_rec_defs;
 
     type_t* m_error    = nullptr;
     type_t* m_void     = nullptr;

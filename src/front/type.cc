@@ -394,6 +394,25 @@ type_t* type_system_t::qual_of(type_t* base, u8 add_quals) {
             return q;
     }
 
+    if ((u->flags & tyf_frozen) != 0) {
+        type_t*& head = m_frozen_qual_overlay[u];
+        for (type_t* q = head; q != nullptr; q = q->quals_next) {
+            if (q->quals == want)
+                return q;
+        }
+        auto* q       = m_arena.make<type_t>(*u);
+        q->flags     &= static_cast<u16>(~tyf_frozen);
+        q->quals      = want;
+        q->unq        = u;
+        q->ptr_cache  = nullptr;
+        q->lref_cache = nullptr;
+        q->rref_cache = nullptr;
+        q->quals_next = head;
+        head          = q;
+        ++m_persist_epoch;
+        return q;
+    }
+
     auto* q       = m_arena.make<type_t>(*u);
     q->quals      = want;
     q->unq        = u;
@@ -417,6 +436,12 @@ type_t* type_system_t::ptr_of(type_t* pointee) {
     if (pointee->ptr_cache != nullptr)
         return pointee->ptr_cache;
 
+    if ((pointee->flags & tyf_frozen) != 0) {
+        auto it = m_frozen_ptr_overlay.find(pointee);
+        if (it != m_frozen_ptr_overlay.end())
+            return it->second;
+    }
+
     auto* p       = m_arena.make<type_t>();
     p->kind       = type_kind_t::pointer_ty;
     p->quals      = qual_none;
@@ -430,7 +455,10 @@ type_t* type_system_t::ptr_of(type_t* pointee) {
     p->rref_cache = nullptr;
     p->pointee    = pointee;
 
-    pointee->ptr_cache = p;
+    if ((pointee->flags & tyf_frozen) != 0)
+        m_frozen_ptr_overlay.emplace(pointee, p);
+    else
+        pointee->ptr_cache = p;
     ++m_persist_epoch;
 
     return p;
@@ -449,6 +477,12 @@ type_t* type_system_t::lref_of(type_t* referent) {
     if (referent->lref_cache != nullptr)
         return referent->lref_cache;
 
+    if ((referent->flags & tyf_frozen) != 0) {
+        auto it = m_frozen_lref_overlay.find(referent);
+        if (it != m_frozen_lref_overlay.end())
+            return it->second;
+    }
+
     auto* r       = m_arena.make<type_t>();
     r->kind       = type_kind_t::lvalue_ref_ty;
     r->quals      = qual_none;
@@ -462,7 +496,10 @@ type_t* type_system_t::lref_of(type_t* referent) {
     r->rref_cache = nullptr;
     r->pointee    = referent;
 
-    referent->lref_cache = r;
+    if ((referent->flags & tyf_frozen) != 0)
+        m_frozen_lref_overlay.emplace(referent, r);
+    else
+        referent->lref_cache = r;
     ++m_persist_epoch;
 
     return r;
@@ -481,6 +518,12 @@ type_t* type_system_t::rref_of(type_t* referent) {
     if (referent->rref_cache != nullptr)
         return referent->rref_cache;
 
+    if ((referent->flags & tyf_frozen) != 0) {
+        auto it = m_frozen_rref_overlay.find(referent);
+        if (it != m_frozen_rref_overlay.end())
+            return it->second;
+    }
+
     auto* r       = m_arena.make<type_t>();
     r->kind       = type_kind_t::rvalue_ref_ty;
     r->quals      = qual_none;
@@ -494,7 +537,10 @@ type_t* type_system_t::rref_of(type_t* referent) {
     r->rref_cache = nullptr;
     r->pointee    = referent;
 
-    referent->rref_cache = r;
+    if ((referent->flags & tyf_frozen) != 0)
+        m_frozen_rref_overlay.emplace(referent, r);
+    else
+        referent->rref_cache = r;
     ++m_persist_epoch;
 
     return r;
@@ -1352,7 +1398,8 @@ void type_system_t::build_vtable_layout(record_decl_t* rec) {
         for (u32 i = 0; i < cls->method_count; ++i) {
             decl_t* m = cls->methods[i];
             if (same_override_sig(*this, m, orig)) {
-                m->cxx_flags |= df_virtual;
+                if ((m->flags & decl_flag_frozen) == 0)
+                    m->cxx_flags |= df_virtual;
                 return m;
             }
         }
@@ -1397,7 +1444,7 @@ void type_system_t::build_vtable_layout(record_decl_t* rec) {
                 s.this_adj          = 0;
                 s.needs_vcall_thunk = false;
                 s.ret_adj           = compute_covariant_adj(ov, s.orig_fn);
-                if (!s.is_dtor_d0)
+                if (!s.is_dtor_d0 && (ov->flags & decl_flag_frozen) == 0)
                     ov->vslot_index = s.slot_index;
             }
             primary_slots.push_back(s);
@@ -1778,6 +1825,7 @@ void type_system_t::build_method_index(record_decl_t* rec) {
 }
 
 void type_system_t::lookup_methods(record_decl_t* rec, sym_id_t name, std::vector<decl_t*>& out) {
+    rec = resolve_record(rec);
     if (rec == nullptr || name == sym_invalid)
         return;
 
@@ -1835,6 +1883,7 @@ void type_system_t::lookup_methods(record_decl_t* rec, sym_id_t name, std::vecto
 }
 
 field_lookup_t type_system_t::lookup_field(record_decl_t* rec, sym_id_t name) {
+    rec = resolve_record(rec);
     if (rec == nullptr || name == sym_invalid)
         return {};
 
@@ -2188,7 +2237,8 @@ bool type_system_t::same_type(const type_t* a,
     }
 
     case type_kind_t::record_ty:
-        return a->record == b->record;
+        return a->record == b->record
+            || resolve_record(a->record) == resolve_record(b->record);
 
     case type_kind_t::enum_ty:
         return a->enm == b->enm;
@@ -2216,6 +2266,92 @@ bool type_system_t::is_compatible_ptr(const type_t* dst, const type_t* src) cons
     }
 
     return false;
+}
+
+void type_system_t::mount_frozen_types(const type_system_t& snap_ts) {
+    m_char_signed   = snap_ts.m_char_signed;
+    m_next_anon_id  = snap_ts.m_next_anon_id;
+    m_func_table    = snap_ts.m_func_table;
+    m_func_count    = snap_ts.m_func_count;
+    m_array_table   = snap_ts.m_array_table;
+    m_array_count   = snap_ts.m_array_count;
+    m_error         = snap_ts.m_error;
+    m_void          = snap_ts.m_void;
+    m_bool          = snap_ts.m_bool;
+    m_char          = snap_ts.m_char;
+    m_schar         = snap_ts.m_schar;
+    m_uchar         = snap_ts.m_uchar;
+    m_wchar         = snap_ts.m_wchar;
+    m_char8         = snap_ts.m_char8;
+    m_char16        = snap_ts.m_char16;
+    m_char32        = snap_ts.m_char32;
+    m_short         = snap_ts.m_short;
+    m_ushort        = snap_ts.m_ushort;
+    m_int           = snap_ts.m_int;
+    m_uint          = snap_ts.m_uint;
+    m_long          = snap_ts.m_long;
+    m_ulong         = snap_ts.m_ulong;
+    m_llong         = snap_ts.m_llong;
+    m_ullong        = snap_ts.m_ullong;
+    m_int128        = snap_ts.m_int128;
+    m_uint128       = snap_ts.m_uint128;
+    m_float         = snap_ts.m_float;
+    m_double        = snap_ts.m_double;
+    m_ldouble       = snap_ts.m_ldouble;
+    m_float128      = snap_ts.m_float128;
+    m_nullptr       = snap_ts.m_nullptr;
+    m_auto          = snap_ts.m_auto;
+    m_decltype_auto = snap_ts.m_decltype_auto;
+    m_va_list       = snap_ts.m_va_list;
+    ++m_persist_epoch;
+}
+
+void type_system_t::mark_frozen_type(type_t* t) noexcept {
+    auto mark = [](auto&& self, type_t* cur) noexcept -> void {
+        if (cur == nullptr || (cur->flags & tyf_frozen) != 0)
+            return;
+        cur->flags |= tyf_frozen;
+        self(self, cur->unq);
+        self(self, cur->quals_next);
+        self(self, cur->ptr_cache);
+        self(self, cur->lref_cache);
+        self(self, cur->rref_cache);
+        if (cur->is_pointer() || cur->is_reference()) {
+            self(self, cur->pointee);
+        } else if (cur->is_array()) {
+            self(self, cur->arr.elem);
+        } else if (cur->is_func()) {
+            self(self, cur->fn.ret);
+            for (u32 i = 0u; i < cur->fn.param_count; ++i)
+                self(self, cur->fn.params[i]);
+        } else if (cur->is_member_ptr()) {
+            self(self, cur->mptr.member);
+        }
+    };
+    mark(mark, t);
+}
+
+void type_system_t::prebuild_record_indices(record_decl_t* rec) {
+    if (rec == nullptr || !rec->is_complete)
+        return;
+    if (rec->field_count >= 8u && rec->field_hash == nullptr)
+        build_field_hash(rec);
+    if (rec->method_count >= 8u && rec->method_hash == nullptr)
+        build_method_index(rec);
+}
+
+void type_system_t::mark_all_frozen_types() noexcept {
+    type_t* builtins[] = {
+        m_error, m_void, m_bool, m_char, m_schar, m_uchar, m_wchar, m_char8, m_char16, m_char32,
+        m_short, m_ushort, m_int, m_uint, m_long, m_ulong, m_llong, m_ullong, m_int128, m_uint128,
+        m_float, m_double, m_ldouble, m_float128, m_nullptr, m_auto, m_decltype_auto, m_va_list,
+    };
+    for (type_t* b : builtins)
+        mark_frozen_type(b);
+    for (type_t* f : m_func_table)
+        mark_frozen_type(f);
+    for (type_t* a : m_array_table)
+        mark_frozen_type(a);
 }
 
 } // namespace xf

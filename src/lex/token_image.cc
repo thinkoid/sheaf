@@ -190,6 +190,13 @@ std::expected<void, std::string> token_image_builder_t::write_file(std::string_v
 
     pos               = align8(pos);
     hdr.tokens_offset = pos;
+    pos              += m_tokens.size() * sizeof(token_t);
+
+    pos                = align8(pos);
+    hdr.replays_offset = m_replay_blob.empty() ? 0u : pos;
+    hdr.replays_size   = m_replay_blob.size();
+    hdr.replay_count   = m_replay_count;
+    hdr.reserved       = 0u;
 
     std::string   path_str(path);
     std::ofstream out(path_str, std::ios::out | std::ios::binary | std::ios::trunc);
@@ -239,6 +246,13 @@ std::expected<void, std::string> token_image_builder_t::write_file(std::string_v
         cur += bytes;
     }
 
+    if (!m_replay_blob.empty()) {
+        write_pad8(out, cur);
+        out.write(reinterpret_cast<const char*>(m_replay_blob.data()),
+                  static_cast<std::streamsize>(m_replay_blob.size()));
+        cur += m_replay_blob.size();
+    }
+
     out.flush();
     if (!out)
         return std::unexpected("failed writing '" + path_str + "'");
@@ -258,6 +272,9 @@ token_image_file_t::token_image_file_t(token_image_file_t&& other) noexcept
       m_header_count(other.m_header_count),
       m_tokens(other.m_tokens),
       m_total_tokens(other.m_total_tokens),
+      m_replays(other.m_replays),
+      m_replays_size(other.m_replays_size),
+      m_replay_count(other.m_replay_count),
       m_dialect_flags(other.m_dialect_flags),
       m_stdlib_hash(other.m_stdlib_hash) {
     other.m_map           = nullptr;
@@ -267,6 +284,9 @@ token_image_file_t::token_image_file_t(token_image_file_t&& other) noexcept
     other.m_header_count  = 0;
     other.m_tokens        = nullptr;
     other.m_total_tokens  = 0;
+    other.m_replays       = nullptr;
+    other.m_replays_size  = 0;
+    other.m_replay_count  = 0;
     other.m_dialect_flags = 0;
     other.m_stdlib_hash   = 0;
 }
@@ -284,6 +304,9 @@ token_image_file_t& token_image_file_t::operator=(token_image_file_t&& other) no
     m_header_count  = other.m_header_count;
     m_tokens        = other.m_tokens;
     m_total_tokens  = other.m_total_tokens;
+    m_replays       = other.m_replays;
+    m_replays_size  = other.m_replays_size;
+    m_replay_count  = other.m_replay_count;
     m_dialect_flags = other.m_dialect_flags;
     m_stdlib_hash   = other.m_stdlib_hash;
 
@@ -294,6 +317,9 @@ token_image_file_t& token_image_file_t::operator=(token_image_file_t&& other) no
     other.m_header_count  = 0;
     other.m_tokens        = nullptr;
     other.m_total_tokens  = 0;
+    other.m_replays       = nullptr;
+    other.m_replays_size  = 0;
+    other.m_replay_count  = 0;
     other.m_dialect_flags = 0;
     other.m_stdlib_hash   = 0;
 
@@ -310,6 +336,9 @@ void token_image_file_t::close() noexcept {
         m_header_count = 0;
         m_tokens       = nullptr;
         m_total_tokens = 0;
+        m_replays      = nullptr;
+        m_replays_size = 0;
+        m_replay_count = 0;
     }
 }
 
@@ -358,7 +387,8 @@ std::expected<token_image_file_t, std::string> token_image_file_t::open(std::str
         || !check_range(hdr->offsets_offset, (static_cast<u64>(hdr->sym_count) + 1u) * sizeof(u32))
         || !check_range(hdr->slots_offset, static_cast<u64>(hdr->slot_count) * sizeof(u64))
         || !check_range(hdr->headers_offset, static_cast<u64>(hdr->header_count) * sizeof(xfi_header_entry_t))
-        || !check_range(hdr->tokens_offset, hdr->total_tokens * sizeof(token_t))) {
+        || !check_range(hdr->tokens_offset, hdr->total_tokens * sizeof(token_t))
+        || (hdr->replays_size > 0u && !check_range(hdr->replays_offset, hdr->replays_size))) {
         return std::unexpected("'" + path_str + "' has out-of-bounds section offsets");
     }
 
@@ -378,6 +408,9 @@ std::expected<token_image_file_t, std::string> token_image_file_t::open(std::str
     file.m_header_count  = hdr->header_count;
     file.m_tokens        = reinterpret_cast<const token_t*>(base_ptr + hdr->tokens_offset);
     file.m_total_tokens  = hdr->total_tokens;
+    file.m_replays       = hdr->replays_size > 0u ? (base_ptr + hdr->replays_offset) : nullptr;
+    file.m_replays_size  = hdr->replays_size;
+    file.m_replay_count  = hdr->replay_count;
     file.m_dialect_flags = hdr->flags;
     file.m_stdlib_hash   = hdr->stdlib_hash;
 

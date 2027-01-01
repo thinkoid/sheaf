@@ -1,4 +1,5 @@
 #include "xf/front/sema.hh"
+#include "xf/front/sema_snapshot.hh"
 
 #include <algorithm>
 #include <cassert>
@@ -621,18 +622,22 @@ conv_seq_t rank_object_param(const decl_t* m, type_t* obj_ty, bool obj_is_lval) 
 } // namespace
 
 bool sema_t::same_param_sig(const type_t* a, const type_t* b) const noexcept {
+    if (a == b)
+        return a != nullptr && a->is_func();
     if (a == nullptr || b == nullptr || !a->is_func() || !b->is_func())
+        return false;
+    if (a->fn.param_count != b->fn.param_count)
         return false;
 
     u16 qmask = static_cast<u16>(tyf_variadic | tyf_const_method | tyf_volatile_method
                                  | tyf_lref_method | tyf_rref_method);
     if ((a->flags & qmask) != (b->flags & qmask))
         return false;
-    if (a->fn.param_count != b->fn.param_count)
-        return false;
     for (u32 i = 0; i < a->fn.param_count; ++i) {
-        if (!m_tu.types.same_type(a->fn.params[i], b->fn.params[i], true))
+        if (a->fn.params[i] != b->fn.params[i]
+            && !m_tu.types.same_type(a->fn.params[i], b->fn.params[i], true)) {
             return false;
+        }
     }
 
     return true;
@@ -689,23 +694,150 @@ ns_hash_slot_t* ns_hash_get_or_insert(ns_decl_t* ns, sym_id_t name, arena_t& are
 
 } // namespace
 
+ns_decl_t* sema_t::resolve_mutable_ns(ns_decl_t* ns) const noexcept {
+    if (ns == nullptr || m_frozen_ns_map.empty())
+        return ns;
+    auto it = m_frozen_ns_map.find(ns);
+    return it != m_frozen_ns_map.end() ? it->second : ns;
+}
+
+void sema_t::capture_snapshot_state(sema_snapshot_t& snap) const {
+    snap.decl_seq           = m_decl_seq;
+    snap.known_tmpl_bits    = m_known_tmpl_bits;
+    snap.known_ns_decl_bits = m_known_ns_decl_bits;
+    snap.known_type_bits    = m_known_type_bits;
+
+    snap.file_ord_decls.clear();
+    snap.file_tag_decls.clear();
+    for (binding_t* b = scope_head(0u); b != nullptr; b = b->prev_in_scope) {
+        if (b->decl == nullptr || b->sym == sym_invalid)
+            continue;
+        if (b->is_tag)
+            snap.file_tag_decls.emplace_back(b->sym, b->decl);
+        else
+            snap.file_ord_decls.emplace_back(b->sym, b->decl);
+    }
+    std::reverse(snap.file_ord_decls.begin(), snap.file_ord_decls.end());
+    std::reverse(snap.file_tag_decls.begin(), snap.file_tag_decls.end());
+
+    snap.decl_requires.assign(m_decl_requires.begin(), m_decl_requires.end());
+    snap.friend_tmpl_funcs.assign(m_friend_tmpl_funcs.begin(), m_friend_tmpl_funcs.end());
+    snap.using_field_access.assign(m_using_field_access.begin(), m_using_field_access.end());
+    snap.scoped_anon_next.assign(m_scoped_anon_next.begin(), m_scoped_anon_next.end());
+    snap.pending_lazy_methods = m_pending_lazy_methods;
+    snap.pending_func_tmpls   = m_pending_func_tmpls;
+}
+
+void sema_t::mount_snapshot(const sema_snapshot_t& snap) {
+    if (!snap.valid || snap.tu == nullptr)
+        return;
+
+    bump_persist_epoch();
+    m_tu.types.mount_frozen_types(snap.tu->types);
+    m_tu.decls          = snap.tu->decls;
+    m_tu.records        = snap.tu->records;
+    m_decl_seq          = snap.decl_seq;
+    m_known_tmpl_bits   = snap.known_tmpl_bits;
+    m_known_ns_decl_bits = snap.known_ns_decl_bits;
+    m_known_type_bits   = snap.known_type_bits;
+
+    // Shallow-clone namespace shells with `frozen_base` pointing to read-only snapshot namespaces.
+    m_frozen_ns_map.clear();
+    m_frozen_ns_map.reserve(snap.all_namespaces.size() * 2u + 8u);
+    for (const ns_decl_t* orig : snap.all_namespaces) {
+        auto* clone        = m_tu.sema_arena.make<ns_decl_t>();
+        clone->name        = orig->name;
+        clone->is_inline   = orig->is_inline;
+        clone->is_anonymous = orig->is_anonymous;
+        clone->span        = orig->span;
+        clone->frozen_base = orig;
+        m_frozen_ns_map.emplace(orig, clone);
+    }
+    for (const ns_decl_t* orig : snap.all_namespaces) {
+        ns_decl_t* clone = m_frozen_ns_map[orig];
+        if (orig->parent != nullptr)
+            clone->parent = resolve_mutable_ns(orig->parent);
+        if (orig->using_ns_count > 0u) {
+            clone->using_ns_cap   = orig->using_ns_count;
+            clone->using_ns_count = orig->using_ns_count;
+            clone->using_ns       = m_tu.sema_arena.alloc_array<ns_decl_t*>(orig->using_ns_count);
+            for (u32 i = 0u; i < orig->using_ns_count; ++i)
+                clone->using_ns[i] = resolve_mutable_ns(orig->using_ns[i]);
+        }
+    }
+    m_tu.global_ns = resolve_mutable_ns(snap.tu->global_ns);
+    m_current_ns   = m_tu.global_ns;
+
+    // Replay file-scope (depth 0) ordinary and tag bindings.
+    auto replay_bind = [&](sym_id_t sym, decl_t* d, bool is_tag) {
+        ensure_sym_slot(sym);
+        auto* b          = alloc_binding();
+        b->sym           = sym;
+        b->depth         = 0u;
+        b->is_tag        = is_tag;
+        b->decl          = d;
+        binding_t*& head = is_tag ? m_tag_head[sym] : m_ord_head[sym];
+        b->prev_sym      = head;
+        b->prev_in_scope = scope_head(0u);
+        head             = b;
+        scope_head(0u)   = b;
+    };
+    for (const auto& [sym, d] : snap.file_ord_decls)
+        replay_bind(sym, d, false);
+    for (const auto& [sym, d] : snap.file_tag_decls)
+        replay_bind(sym, d, true);
+
+    for (const auto& [d, req] : snap.decl_requires)
+        m_decl_requires.emplace(d, req);
+    for (const auto& [r, vec] : snap.friend_tmpl_funcs) {
+        auto& dst = m_friend_tmpl_funcs[r];
+        dst.reserve(vec.size());
+        for (const auto& [fnm, fns] : vec)
+            dst.emplace_back(fnm, resolve_mutable_ns(fns));
+    }
+    for (const auto& [r, vec] : snap.using_field_access)
+        m_using_field_access.emplace(r, vec);
+    for (const auto& [k, v] : snap.scoped_anon_next)
+        m_scoped_anon_next.emplace(k, v);
+
+    m_pending_lazy_methods = snap.pending_lazy_methods;
+    m_pending_func_tmpls   = snap.pending_func_tmpls;
+    m_snapshot_mounted     = true;
+    m_tu.has_snapshot      = true;
+}
+
 ns_decl_t* sema_t::enter_namespace(sym_id_t name, bool is_inline, bool is_anonymous, span_t sp) {
-    ns_decl_t* parent = m_current_ns != nullptr ? m_current_ns : m_tu.global_ns;
+    ns_decl_t* parent = resolve_mutable_ns(m_current_ns != nullptr ? m_current_ns : m_tu.global_ns);
 
     // Reopen existing namespace with same name (or existing anonymous namespace in same parent).
     if (is_anonymous) {
         for (ns_member_t* m = parent->members; m != nullptr; m = m->next) {
             if (m->sub_ns != nullptr && m->sub_ns->is_anonymous) {
-                m_current_ns = m->sub_ns;
+                m_current_ns = resolve_mutable_ns(m->sub_ns);
                 return m_current_ns;
+            }
+        }
+        if (parent->frozen_base != nullptr) {
+            for (ns_member_t* m = parent->frozen_base->members; m != nullptr; m = m->next) {
+                if (m->sub_ns != nullptr && m->sub_ns->is_anonymous) {
+                    m_current_ns = resolve_mutable_ns(m->sub_ns);
+                    return m_current_ns;
+                }
             }
         }
     } else if (name != sym_invalid) {
         // ISO C++ [namespace.def]/2: reopening a namespace only matches a direct member of `parent`,
         // never a namespace made visible via a `using-directive` (e.g. `using namespace ast;` + `namespace detail`).
         if (const ns_hash_slot_t* sl = ns_hash_find(parent, name); sl != nullptr && sl->sub_ns != nullptr) {
-            m_current_ns = sl->sub_ns;
-            return sl->sub_ns;
+            m_current_ns = resolve_mutable_ns(sl->sub_ns);
+            return m_current_ns;
+        }
+        if (parent->frozen_base != nullptr) {
+            if (const ns_hash_slot_t* sl = ns_hash_find(parent->frozen_base, name);
+                sl != nullptr && sl->sub_ns != nullptr) {
+                m_current_ns = resolve_mutable_ns(sl->sub_ns);
+                return m_current_ns;
+            }
         }
     }
 
@@ -741,12 +873,62 @@ ns_decl_t* sema_t::enter_namespace(sym_id_t name, bool is_inline, bool is_anonym
     return ns;
 }
 
+void sema_t::bind_reopened_ns_members(ns_decl_t* ns) {
+    ns = resolve_mutable_ns(ns);
+    if (ns == nullptr)
+        return;
+
+    auto bind_one = [&](sym_id_t sym, decl_t* d, bool is_tag) {
+        if (sym == sym_invalid || d == nullptr)
+            return;
+        ensure_sym_slot(sym);
+        auto* b          = alloc_binding();
+        b->sym           = sym;
+        b->depth         = m_depth;
+        b->is_tag        = is_tag;
+        b->decl          = d;
+        binding_t*& head = is_tag ? m_tag_head[sym] : m_ord_head[sym];
+        b->prev_sym      = head;
+        b->prev_in_scope = scope_head(m_depth);
+        m_undo.save(head);
+        m_undo.save(scope_head(m_depth));
+        head                = b;
+        scope_head(m_depth) = b;
+    };
+
+    auto scan_list = [&](const ns_decl_t* src) {
+        if (src == nullptr)
+            return;
+        for (const ns_member_t* m = src->members; m != nullptr; m = m->next) {
+            if (m->decl == nullptr)
+                continue;
+            if (m->decl->kind == decl_kind_t::record_decl || m->decl->kind == decl_kind_t::enum_decl) {
+                if (lookup_tag_current(m->name) == nullptr)
+                    bind_one(m->name, m->decl, true);
+            } else {
+                if (lookup_ordinary_current(m->name) == nullptr) {
+                    decl_t* head = lookup_in_namespace(ns, m->name, false);
+                    decl_t* reg  = head != nullptr ? head : m->decl;
+                    bind_one(m->name, reg, false);
+                }
+            }
+        }
+    };
+
+    // Walk live overlay members first so newer definitions shadow any frozen forward declarations.
+    scan_list(ns);
+    if (ns->frozen_base != nullptr)
+        scan_list(ns->frozen_base);
+}
+
 void sema_t::leave_namespace() noexcept {
     if (m_current_ns != nullptr && m_current_ns->parent != nullptr)
         m_current_ns = m_current_ns->parent;
 }
 
 void sema_t::add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target) {
+    ns     = resolve_mutable_ns(ns);
+    target = resolve_mutable_ns(target);
     if (ns == nullptr || alias == sym_invalid || target == nullptr)
         return;
 
@@ -762,6 +944,7 @@ void sema_t::add_ns_alias(ns_decl_t* ns, sym_id_t alias, ns_decl_t* target) {
 }
 
 void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid || d == nullptr)
         return;
 
@@ -773,19 +956,24 @@ void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
     }
 
     ns_hash_slot_t* sl = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
-    if (sl->decl != nullptr) {
-        if (sl->decl == d)
+    decl_t* existing   = sl->decl;
+    if (existing == nullptr && ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* fsl = ns_hash_find(ns->frozen_base, name); fsl != nullptr)
+            existing = fsl->decl;
+    }
+    if (existing != nullptr) {
+        if (existing == d)
             return;
-        if (sl->decl->kind == decl_kind_t::func_decl && d->kind == decl_kind_t::func_decl) {
+        if (existing->kind == decl_kind_t::func_decl && d->kind == decl_kind_t::func_decl) {
             // Check both directions to guarantee `next_overload` remains strictly acyclic!
-            for (const decl_t* c = sl->decl; c != nullptr; c = c->next_overload) {
+            for (const decl_t* c = existing; c != nullptr; c = c->next_overload) {
                 if (c == d)
                     return;
             }
             bool    shares_node = false;
             decl_t* tail        = d;
             for (decl_t* c = d; c != nullptr; c = c->next_overload) {
-                for (const decl_t* s = sl->decl; s != nullptr; s = s->next_overload) {
+                for (const decl_t* s = existing; s != nullptr; s = s->next_overload) {
                     if (c == s) {
                         shares_node = true;
                         break;
@@ -795,8 +983,13 @@ void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
                     break;
                 tail = c;
             }
-            if (!shares_node)
-                tail->next_overload = sl->decl;
+            if (!shares_node) {
+                if ((tail->flags & decl_flag_frozen) != 0) {
+                    trigger_snapshot_bailout();
+                    return;
+                }
+                tail->next_overload = existing;
+            }
             sl->decl = d;
             return;
         }
@@ -811,23 +1004,29 @@ void sema_t::add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d) {
 }
 
 void sema_t::add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t) {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid || t == nullptr)
         return;
 
     mark_template_name(name);
     bump_persist_epoch();
 
-    ns_hash_slot_t* sl = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
-    if (sl->tmpl != nullptr) {
-        if (sl->tmpl->kind == tmpl_kind_t::func_tmpl && t->kind == tmpl_kind_t::func_tmpl) {
-            for (const template_decl_t* c = sl->tmpl; c != nullptr; c = c->next_overload) {
+    ns_hash_slot_t*  sl       = ns_hash_get_or_insert(ns, name, m_tu.sema_arena);
+    template_decl_t* existing = sl->tmpl;
+    if (existing == nullptr && ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* fsl = ns_hash_find(ns->frozen_base, name); fsl != nullptr)
+            existing = fsl->tmpl;
+    }
+    if (existing != nullptr) {
+        if (existing->kind == tmpl_kind_t::func_tmpl && t->kind == tmpl_kind_t::func_tmpl) {
+            for (const template_decl_t* c = existing; c != nullptr; c = c->next_overload) {
                 if (c == t)
                     return;
             }
             bool             shares_node = false;
             template_decl_t* tail        = t;
             for (template_decl_t* c = t; c != nullptr; c = c->next_overload) {
-                for (const template_decl_t* s = sl->tmpl; s != nullptr; s = s->next_overload) {
+                for (const template_decl_t* s = existing; s != nullptr; s = s->next_overload) {
                     if (c == s) {
                         shares_node = true;
                         break;
@@ -837,12 +1036,17 @@ void sema_t::add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t) {
                     break;
                 tail = c;
             }
-            if (!shares_node)
-                tail->next_overload = sl->tmpl;
+            if (!shares_node) {
+                if (tail->is_frozen) {
+                    trigger_snapshot_bailout();
+                    return;
+                }
+                tail->next_overload = existing;
+            }
             sl->tmpl = t;
             return;
         }
-        if (sl->tmpl == t)
+        if (existing == t)
             return;
     }
     sl->tmpl = t;
@@ -888,9 +1092,15 @@ template_decl_t* sema_t::declare_template(template_decl_t* tmpl) {
                         tail = t;
                     }
                     if (!shares) {
+                        if (tail->is_frozen) {
+                            trigger_snapshot_bailout();
+                            return tmpl;
+                        }
                         m_undo.save(tail->next_overload);
                         tail->next_overload = c->tmpl;
                     }
+                    if ((c->flags & decl_flag_frozen) != 0)
+                        break; // Fall through to allocate a fresh mutable wrapper decl.
                     m_undo.save(c->tmpl);
                     c->tmpl = tmpl;
                 }
@@ -936,6 +1146,7 @@ template_decl_t* sema_t::declare_template(template_decl_t* tmpl) {
 }
 
 template_decl_t* sema_t::lookup_template_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using) const noexcept {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid)
         return nullptr;
 
@@ -943,12 +1154,21 @@ template_decl_t* sema_t::lookup_template_in_namespace(ns_decl_t* ns, sym_id_t na
 #ifdef XF_VERIFY_MEMO
         if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr)
             assert(sl->tmpl == nullptr && "XF_VERIFY_MEMO: missed template name in known_tmpl_bits (ns)");
+        if (ns->frozen_base != nullptr) {
+            if (const ns_hash_slot_t* sl = ns_hash_find(ns->frozen_base, name); sl != nullptr)
+                assert(sl->tmpl == nullptr && "XF_VERIFY_MEMO: missed frozen template name in known_tmpl_bits (ns)");
+        }
 #endif
         return nullptr;
     }
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->tmpl != nullptr)
         return sl->tmpl;
+
+    if (ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* sl = ns_hash_find(ns->frozen_base, name); sl != nullptr && sl->tmpl != nullptr)
+            return sl->tmpl;
+    }
 
     if (search_using) {
         for (u32 i = 0; i < ns->using_ns_count; ++i) {
@@ -962,12 +1182,18 @@ template_decl_t* sema_t::lookup_template_in_namespace(ns_decl_t* ns, sym_id_t na
 
 void sema_t::collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
                                             std::vector<template_decl_t*>& out) const {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid || !maybe_template_name(name))
         return;
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->tmpl != nullptr) {
         if (std::find(out.begin(), out.end(), sl->tmpl) == out.end())
             out.push_back(sl->tmpl);
+    } else if (ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* fsl = ns_hash_find(ns->frozen_base, name); fsl != nullptr && fsl->tmpl != nullptr) {
+            if (std::find(out.begin(), out.end(), fsl->tmpl) == out.end())
+                out.push_back(fsl->tmpl);
+        }
     }
 
     for (u32 i = 0; i < ns->using_ns_count; ++i)
@@ -975,14 +1201,21 @@ void sema_t::collect_templates_in_namespace(ns_decl_t* ns, sym_id_t name,
 }
 
 void sema_t::collect_in_namespace(ns_decl_t* ns, sym_id_t name, std::vector<decl_t*>& out) const {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid)
         return;
 
-    if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->decl != nullptr) {
-        for (decl_t* c = sl->decl; c != nullptr; c = c->next_overload) {
+    auto add_chain = [&](decl_t* head) {
+        for (decl_t* c = head; c != nullptr; c = c->next_overload) {
             if (visible_in_phase1(c) && std::find(out.begin(), out.end(), c) == out.end())
                 out.push_back(c);
         }
+    };
+    if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->decl != nullptr)
+        add_chain(sl->decl);
+    else if (ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* fsl = ns_hash_find(ns->frozen_base, name); fsl != nullptr && fsl->decl != nullptr)
+            add_chain(fsl->decl);
     }
 
     for (u32 i = 0; i < ns->using_ns_count; ++i)
@@ -1004,9 +1237,12 @@ void sema_t::collect_unqualified_decls(sym_id_t name, std::vector<decl_t*>& out)
         add_unique(d);
 
     if (cpp_mode()) {
-        for (u32 depth = m_depth + 1u; depth > 0u; --depth) {
-            for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u])
-                collect_in_namespace(uns, name, out);
+        if (m_active_using_ns_count != 0u) {
+            u32 lim = std::min<u32>(m_depth + 1u, static_cast<u32>(m_using_ns_scopes.size()));
+            for (u32 depth = lim; depth > 0u; --depth) {
+                for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u])
+                    collect_in_namespace(uns, name, out);
+            }
         }
         for (ns_decl_t* ns = m_current_ns; ns != nullptr; ns = ns->parent)
             collect_in_namespace(ns, name, out);
@@ -1014,6 +1250,7 @@ void sema_t::collect_unqualified_decls(sym_id_t name, std::vector<decl_t*>& out)
 }
 
 template_decl_t* sema_t::lookup_template_in_record(record_decl_t* rec, sym_id_t name) const noexcept {
+    rec = m_tu.types.resolve_record(rec);
     if (rec == nullptr || name == sym_invalid)
         return nullptr;
 
@@ -1084,10 +1321,13 @@ template_decl_t* sema_t::lookup_template(sym_id_t name) const noexcept {
             return mt;
     }
 
-    for (u32 depth = m_depth + 1u; depth > 0u; --depth) {
-        for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u]) {
-            if (template_decl_t* t = lookup_template_in_namespace(uns, name, true))
-                return t;
+    if (m_active_using_ns_count != 0u) {
+        u32 lim = std::min<u32>(m_depth + 1u, static_cast<u32>(m_using_ns_scopes.size()));
+        for (u32 depth = lim; depth > 0u; --depth) {
+            for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u]) {
+                if (template_decl_t* t = lookup_template_in_namespace(uns, name, true))
+                    return t;
+            }
         }
     }
 
@@ -1240,8 +1480,9 @@ void sema_t::collect_adl_candidates(sym_id_t                       name,
             if (e == fn)
                 return;
             // Deduplicate `friend` declaration vs namespace-scope declaration/definition of the same function!
-            if (e->name == fn->name && e->parent_ns == fn->parent_ns && same_param_sig(e->type, fn->type)) {
-                if (e->fn.body == nullptr && fn->fn.body != nullptr)
+            if (e->name == fn->name && resolve_mutable_ns(e->parent_ns) == resolve_mutable_ns(fn->parent_ns)
+                && same_param_sig(e->type, fn->type)) {
+                if (m_tu.fn_body(e) == nullptr && m_tu.fn_body(fn) != nullptr)
                     e = fn;
                 return;
             }
@@ -1297,15 +1538,19 @@ bool sema_t::lookup_inst_cache(const template_decl_t*          tmpl,
         if (same_template_args(m_tu.types, std::span<const template_arg_t>(ie->args, ie->arg_count), args)) {
 #ifdef XF_VERIFY_MEMO
             bool found_canonical = false;
-            for (template_inst_entry_t* e = tmpl->insts; e != nullptr; e = e->next) {
-                if (e->key_hash == key
-                    && same_template_args(m_tu.types, std::span<const template_arg_t>(e->args, e->arg_count), args)) {
-                    assert(e->res_type == entry.res_type && e->res_decl == entry.res_decl
-                           && "XF_VERIFY_MEMO: InstCache mismatch against canonical instantiation table");
-                    found_canonical = true;
-                    break;
+            auto check_chain     = [&](template_inst_entry_t* head) {
+                for (template_inst_entry_t* e = head; e != nullptr && !found_canonical; e = e->next) {
+                    if (e->key_hash == key
+                        && same_template_args(m_tu.types, std::span<const template_arg_t>(e->args, e->arg_count), args)) {
+                        assert(e->res_type == entry.res_type && e->res_decl == entry.res_decl
+                               && "XF_VERIFY_MEMO: InstCache mismatch against canonical instantiation table");
+                        found_canonical = true;
+                    }
                 }
-            }
+            };
+            check_chain(tmpl_local_insts(tmpl));
+            if (!found_canonical)
+                check_chain(tmpl_frozen_insts(tmpl));
             assert(found_canonical && "XF_VERIFY_MEMO: InstCache entry missing from canonical chain");
 #endif
             out_ty   = entry.res_type;
@@ -1325,8 +1570,6 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
     if (tmpl == nullptr || m_inst_cache.empty() || m_in_std_fast_verify)
         return;
 
-    bump_persist_epoch();
-
     u64                 key   = hash_template_args(tmpl, args);
     std::size_t         slot  = static_cast<std::size_t>(key) & (inst_cache_size - 1u);
     inst_cache_entry_t& entry = m_inst_cache[slot];
@@ -1335,6 +1578,52 @@ void sema_t::store_inst_cache(const template_decl_t*          tmpl,
     entry.inst_ent            = inst_ent;
     entry.res_type            = res_ty;
     entry.res_decl            = res_decl;
+}
+
+bool sema_t::lookup_raw_inst_cache(const template_decl_t*          tmpl,
+                                   std::span<const template_arg_t> supplied,
+                                   type_t*&                        out_ty) const {
+    if (tmpl == nullptr || m_raw_inst_cache.empty() || supplied.empty() || supplied.size() > 4u)
+        return false;
+
+    u64                           key   = hash_template_args(tmpl, supplied);
+    std::size_t                   slot  = static_cast<std::size_t>(key) & (raw_inst_cache_size - 1u);
+    const raw_inst_cache_entry_t& entry = m_raw_inst_cache[slot];
+    if (entry.key == key && entry.tmpl == tmpl && entry.argc == supplied.size() && entry.res_type != nullptr) {
+        for (u8 i = 0u; i < entry.argc; ++i) {
+            if (!same_template_arg(m_tu.types, entry.args[i], supplied[i]))
+                return false;
+        }
+        out_ty = entry.res_type;
+        return true;
+    }
+
+    return false;
+}
+
+void sema_t::store_raw_inst_cache(const template_decl_t*          tmpl,
+                                  std::span<const template_arg_t> supplied,
+                                  type_t*                         res_ty) {
+    if (tmpl == nullptr || m_raw_inst_cache.empty() || m_in_std_fast_verify
+        || supplied.empty() || supplied.size() > 4u || res_ty == nullptr || res_ty->is_error()) {
+        return;
+    }
+    for (const template_arg_t& a : supplied) {
+        if (a.kind == tmpl_arg_kind_t::pack_arg || a.kind == tmpl_arg_kind_t::default_arg)
+            return;
+        if (a.kind == tmpl_arg_kind_t::type_arg && (a.type == nullptr || a.type->is_error()))
+            return;
+    }
+
+    u64                     key   = hash_template_args(tmpl, supplied);
+    std::size_t             slot  = static_cast<std::size_t>(key) & (raw_inst_cache_size - 1u);
+    raw_inst_cache_entry_t& entry = m_raw_inst_cache[slot];
+    entry.key                     = key;
+    entry.tmpl                    = tmpl;
+    entry.res_type                = res_ty;
+    entry.argc                    = static_cast<u8>(supplied.size());
+    for (u8 i = 0u; i < entry.argc; ++i)
+        entry.args[i] = supplied[i];
 }
 
 bool sema_t::lookup_concept_cache(const template_decl_t*          concept_d,
@@ -1399,8 +1688,11 @@ void sema_t::store_concept_cache(const template_decl_t*          concept_d,
 }
 
 void sema_t::invalidate_overload_cache() noexcept {
-    for (auto& e : m_overload_cache)
-        e.key = 0u;
+    if (++m_overload_cache_gen == 0u) {
+        m_overload_cache_gen = 1u;
+        for (auto& e : m_overload_cache)
+            e.gen = 0u;
+    }
 }
 
 void sema_t::synthesize_defaulted_comparisons(record_decl_t* rec) {
@@ -1635,7 +1927,10 @@ void sema_t::add_using_namespace(ns_decl_t* target) {
         }
         m_current_ns->using_ns[m_current_ns->using_ns_count++] = target;
     } else {
+        if (m_depth >= m_using_ns_scopes.size())
+            m_using_ns_scopes.resize(m_depth + 1u);
         m_using_ns_scopes[m_depth].push_back(target);
+        ++m_active_using_ns_count;
     }
 }
 
@@ -1677,11 +1972,17 @@ void sema_t::add_using_decl(decl_t* target, sym_id_t name) {
 }
 
 ns_decl_t* sema_t::lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noexcept {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid)
         return nullptr;
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->sub_ns != nullptr)
-        return sl->sub_ns;
+        return resolve_mutable_ns(sl->sub_ns);
+
+    if (ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* sl = ns_hash_find(ns->frozen_base, name); sl != nullptr && sl->sub_ns != nullptr)
+            return resolve_mutable_ns(sl->sub_ns);
+    }
 
     for (u32 i = 0; i < ns->using_ns_count; ++i) {
         if (ns_decl_t* found = lookup_sub_namespace(ns->using_ns[i], name))
@@ -1692,6 +1993,7 @@ ns_decl_t* sema_t::lookup_sub_namespace(ns_decl_t* ns, sym_id_t name) const noex
 }
 
 decl_t* sema_t::lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_using) const noexcept {
+    ns = resolve_mutable_ns(ns);
     if (ns == nullptr || name == sym_invalid)
         return nullptr;
 
@@ -1699,12 +2001,21 @@ decl_t* sema_t::lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_us
 #ifdef XF_VERIFY_MEMO
         if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr)
             assert(sl->decl == nullptr && "XF_VERIFY_MEMO: missed ns decl in known_ns_decl_bits");
+        if (ns->frozen_base != nullptr) {
+            if (const ns_hash_slot_t* sl = ns_hash_find(ns->frozen_base, name); sl != nullptr)
+                assert(sl->decl == nullptr && "XF_VERIFY_MEMO: missed frozen ns decl in known_ns_decl_bits");
+        }
 #endif
         return nullptr;
     }
 
     if (const ns_hash_slot_t* sl = ns_hash_find(ns, name); sl != nullptr && sl->decl != nullptr)
         return sl->decl;
+
+    if (ns->frozen_base != nullptr) {
+        if (const ns_hash_slot_t* sl = ns_hash_find(ns->frozen_base, name); sl != nullptr && sl->decl != nullptr)
+            return sl->decl;
+    }
 
     if (search_using) {
         for (u32 i = 0; i < ns->using_ns_count; ++i) {
@@ -1717,6 +2028,7 @@ decl_t* sema_t::lookup_in_namespace(ns_decl_t* ns, sym_id_t name, bool search_us
 }
 
 decl_t* sema_t::lookup_in_record(record_decl_t* rec, sym_id_t name) const noexcept {
+    rec = m_tu.types.resolve_record(rec);
     if (rec == nullptr || name == sym_invalid)
         return nullptr;
 
@@ -1800,13 +2112,16 @@ decl_t* sema_t::lookup_type(sym_id_t name) const noexcept {
     if (decl_t* tag = lookup_tag(name))
         return tag;
 
-    for (u32 depth = m_depth + 1u; depth > 0u; --depth) {
-        for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u]) {
-            if (decl_t* d = lookup_in_namespace(uns, name, true); d != nullptr
-                && (d->kind == decl_kind_t::typedef_decl
-                    || d->kind == decl_kind_t::record_decl
-                    || d->kind == decl_kind_t::enum_decl)) {
-                return d;
+    if (m_active_using_ns_count != 0u) {
+        u32 lim = std::min<u32>(m_depth + 1u, static_cast<u32>(m_using_ns_scopes.size()));
+        for (u32 depth = lim; depth > 0u; --depth) {
+            for (ns_decl_t* uns : m_using_ns_scopes[depth - 1u]) {
+                if (decl_t* d = lookup_in_namespace(uns, name, true); d != nullptr
+                    && (d->kind == decl_kind_t::typedef_decl
+                        || d->kind == decl_kind_t::record_decl
+                        || d->kind == decl_kind_t::enum_decl)) {
+                    return d;
+                }
             }
         }
     }
@@ -1852,7 +2167,7 @@ bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::st
         for (u32 i = 0; i < target->friend_class_count; ++i) {
             const record_decl_t* fc = target->friend_classes[i];
             if (fc == p || (fc != nullptr && fc->name != sym_invalid && fc->name == p->name
-                            && fc->parent_ns == p->parent_ns)) {
+                            && resolve_mutable_ns(fc->parent_ns) == resolve_mutable_ns(p->parent_ns))) {
                 return true;
             }
         }
@@ -1896,7 +2211,7 @@ bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::st
         for (u32 i = 0; i < owner->friend_func_count; ++i) {
             if (owner->friend_funcs[i] == fn
                 || (owner->friend_funcs[i] != nullptr && owner->friend_funcs[i]->name == fn->name
-                    && owner->friend_funcs[i]->parent_ns == fn->parent_ns)) {
+                    && resolve_mutable_ns(owner->friend_funcs[i]->parent_ns) == resolve_mutable_ns(fn->parent_ns))) {
                 return true;
             }
         }
@@ -1905,8 +2220,9 @@ bool sema_t::check_access(record_decl_t* owner, access_t acc, span_t sp, std::st
             return true;
         }
         if (auto it = m_friend_tmpl_funcs.find(owner); it != m_friend_tmpl_funcs.end()) {
+            ns_decl_t* fn_ns = resolve_mutable_ns(fn->parent_ns);
             for (const auto& [fnm, fns] : it->second) {
-                if (fnm == fn->name && fns == fn->parent_ns)
+                if (fnm == fn->name && resolve_mutable_ns(fns) == fn_ns)
                     return true;
             }
         }
@@ -2628,7 +2944,7 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
 
     std::size_t             slot  = static_cast<std::size_t>(key) & (overload_cache_size - 1u);
     overload_cache_entry_t& entry = m_overload_cache[slot];
-    if (entry.key == key) {
+    if (entry.gen == m_overload_cache_gen && entry.key == key) {
         overload_res_t cached = entry.res;
 #ifdef XF_VERIFY_MEMO
         overload_res_t check = compute();
@@ -2640,6 +2956,7 @@ overload_res_t sema_t::resolve_overload(std::span<decl_t* const> candidates,
 
     overload_res_t res = compute();
     m_overload_cache[slot].key = key;
+    m_overload_cache[slot].gen = m_overload_cache_gen;
     m_overload_cache[slot].res = res;
 
     return res;
@@ -3161,8 +3478,8 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
     if (m_odr_probe.contains == nullptr
         || (m_odr_probe.is_empty != nullptr && m_odr_probe.is_empty(m_odr_probe.ctx))
         || d == nullptr || d->kind != decl_kind_t::func_decl
-        || d->fn.body != nullptr || d->is_deleted() || d->is_defaulted()
-        || d->is_virtual() || (d->cxx_flags & (df_consteval | df_odr_cached)) != 0
+        || m_tu.fn_body(d) != nullptr || d->is_deleted() || d->is_defaulted()
+        || d->is_virtual() || (m_tu.fn_cxx_flags(d) & (df_consteval | df_odr_cached)) != 0
         || m_in_unevaluated || m_speculating) {
         return false;
     }
@@ -3205,9 +3522,13 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
            && m_odr_probe.contains(m_odr_probe.ctx, def_hash, s2,
                                    m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
     } else {
+        std::string      ms_buf;
         std::string_view sym;
         if (d->mangled_name != nullptr) {
             sym = d->mangled_name;
+        } else if ((d->flags & decl_flag_frozen) != 0 || m_tu.has_snapshot) {
+            ms_buf = mangle_decl(d, m_interner);
+            sym    = ms_buf;
         } else {
             std::string ms  = mangle_decl(d, m_interner);
             sym             = m_tu.sema_arena.copy_string(ms);
@@ -3220,7 +3541,7 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
     if (!hit)
         return false;
 
-    d->cxx_flags |= df_odr_cached | df_is_defined;
+    m_tu.add_fn_cxx_flags(d, df_odr_cached | df_is_defined);
     if (m_odr_probe.on_skip != nullptr)
         m_odr_probe.on_skip(m_odr_probe.ctx);
 
@@ -3229,14 +3550,14 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
 }
 
 void sema_t::materialize_odr_cached(decl_t* d) {
-    if (d == nullptr || d->fn.body != nullptr || (d->cxx_flags & df_odr_cached) == 0
+    if (d == nullptr || m_tu.fn_body(d) != nullptr || (m_tu.fn_cxx_flags(d) & df_odr_cached) == 0
         || m_active_parser == nullptr) {
         return;
     }
 
     odr_probe_t saved_probe = m_odr_probe;
     m_odr_probe             = odr_probe_t{};
-    d->cxx_flags           &= ~df_odr_cached;
+    m_tu.clear_fn_cxx_flags(d, df_odr_cached);
 
     bool prev_unev = m_in_unevaluated;
     m_in_unevaluated = false;
@@ -3260,7 +3581,7 @@ void sema_t::materialize_odr_cached(decl_t* d) {
 void sema_t::ensure_lazy_defined(decl_t* d) {
     if (d != nullptr && d->kind == decl_kind_t::func_decl && d->is_defaulted() && !d->is_deleted()
         && d->parent_rec != nullptr && !m_speculating && !m_in_unevaluated) {
-        d->cxx_flags |= df_is_defined;
+        m_tu.add_fn_cxx_flags(d, df_is_defined);
         if (d->op_kind == cxx_op_t::assign) {
             bool           is_mv = (d->type != nullptr && d->type->is_func() && d->type->fn.param_count >= 1u
                                     && d->type->fn.params[0]->is_rvalue_ref());
@@ -3280,8 +3601,8 @@ void sema_t::ensure_lazy_defined(decl_t* d) {
         }
         return;
     }
-    if (d != nullptr && d->kind == decl_kind_t::func_decl && d->fn.body == nullptr
-        && !d->is_deleted() && !d->is_defaulted() && (d->cxx_flags & df_odr_cached) == 0
+    if (d != nullptr && d->kind == decl_kind_t::func_decl && m_tu.fn_body(d) == nullptr
+        && !d->is_deleted() && !d->is_defaulted() && (m_tu.fn_cxx_flags(d) & df_odr_cached) == 0
         && m_active_parser != nullptr) {
         bool need_ret_deduce = (d->type != nullptr && d->type->is_func()
                                 && d->type->fn.ret->contains_auto());
@@ -3307,6 +3628,7 @@ void sema_t::ensure_lazy_defined(decl_t* d) {
 }
 
 void sema_t::ensure_record_complete(record_decl_t* rec, span_t sp) const {
+    rec = m_tu.types.resolve_record(rec);
     if (rec != nullptr && !rec->is_complete && rec->tmpl_info != nullptr
         && rec->tmpl_info->primary != nullptr && m_active_parser != nullptr) {
         m_active_parser->instantiate_class_or_alias(

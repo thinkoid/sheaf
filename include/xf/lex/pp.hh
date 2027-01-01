@@ -50,26 +50,38 @@ struct shared_pp_cache_t {
     };
 
     struct xfi_replay_t {
-        u64                        state_hash  = 0u;
-        sym_id_t                   header_sym  = sym_invalid;
-        u32                        base_lim    = 0u;
+        u64                        state_hash        = 0u;
+        sym_id_t                   header_sym        = sym_invalid;
+        std::string                disk_path;
+        u32                        base_lim          = 0u;
         std::vector<std::string>   extra_syms;
         std::vector<token_t>       tokens;
         std::vector<macro_delta_t> macros;
         std::vector<sym_id_t>      pragma_once;
         std::vector<std::string>   pragma_once_paths;
-        u64                        image_hits  = 0u;
-        u64                        guard_skips = 0u;
+        u64                        image_hits        = 0u;
+        u64                        guard_skips       = 0u;
+        u64                        end_state_hash    = 0u;
+        std::size_t                stdlib_end_rel    = 0u;
+        u64                        stdlib_state_hash = 0u;
+        bool                       emitted_non_sys   = false;
     };
 
-    bool                                                           enable_disk_cache = false;
-    std::mutex                                                     mu;
-    std::unordered_map<std::string, disk_resolve_t>                disk_resolve;
-    std::unordered_map<std::string, std::shared_ptr<const std::string>> file_texts;
-    std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>   xfi_replays;
-    std::atomic<u64>                                               xfi_replay_hits{0u};
-    std::atomic<u64>                                               xfi_replay_misses{0u};
+    bool                                                                 enable_disk_cache = false;
+    std::mutex                                                           mu;
+    std::unordered_map<std::string, disk_resolve_t>                      disk_resolve;
+    std::unordered_map<std::string, std::shared_ptr<const std::string>>  file_texts;
+    std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>         xfi_replays;
+    std::unordered_map<u64, std::shared_ptr<const xfi_replay_t>>         disk_replays;
+    std::atomic<u64>                                                     xfi_replay_hits{0u};
+    std::atomic<u64>                                                     xfi_replay_misses{0u};
+    std::atomic<u64>                                                     disk_replay_hits{0u};
+    std::atomic<u64>                                                     disk_replay_misses{0u};
 };
+
+// Serialize/hydrate pre-expanded clean stdlib replays for `.xfi` v4.
+std::vector<u8> serialize_pp_replays(const shared_pp_cache_t& cache, u32& out_count);
+u32             hydrate_pp_replays(std::span<const u8> blob, u64 target_seed, shared_pp_cache_t& cache);
 
 struct pp_config_t {
     bool                                               cpp_mode              = true;
@@ -104,8 +116,14 @@ public:
     u64 include_guard_skips() const noexcept { return m_guard_skips; }
     u64 header_cache_hits() const noexcept { return m_cache_hits; }
     u64 image_overlay_hits() const noexcept { return m_image_hits; }
-    u64 image_fallback_count() const noexcept { return m_image_fallbacks; }
-    bool stdlib_state_clean() const noexcept { return !m_stdlib_state_dirty; }
+    u64         image_fallback_count() const noexcept { return m_image_fallbacks; }
+    bool        stdlib_state_clean() const noexcept { return !m_stdlib_state_dirty; }
+    std::size_t stdlib_prefix_end_tok() const noexcept { return m_stdlib_prefix_end_tok; }
+    u64         stdlib_prefix_hash() const noexcept { return m_stdlib_prefix_hash; }
+    std::size_t first_include_end_tok() const noexcept { return m_first_include_end_tok; }
+    u64         first_include_hash() const noexcept { return m_first_include_hash; }
+    std::size_t all_includes_end_tok() const noexcept { return m_all_includes_end_tok; }
+    u64         all_includes_hash() const noexcept { return m_all_includes_hash; }
 
 private:
     struct cond_frame_t {
@@ -257,11 +275,20 @@ private:
     bool                                                 m_seeding_predefs    = false;
     bool                                                 m_stdlib_state_dirty = false;
     bool                                                 m_in_system_header   = false;
-    bool                                                 m_clean_prefix_ok    = false;
-    bool                                                 m_recording_replay   = false;
-    bool                                                 m_replay_tainted     = false;
-    bool                                                 m_replay_fatal       = false;
-    u64                                                  m_clean_state_hash   = 0u;
+    bool                                                 m_clean_prefix_ok       = false;
+    bool                                                 m_in_pure_stdlib_prefix = true;
+    bool                                                 m_root_emitted_tok      = false;
+    std::size_t                                          m_stdlib_prefix_end_tok = 0u;
+    u64                                                  m_stdlib_prefix_hash    = 0u;
+    std::size_t                                          m_first_include_end_tok = 0u;
+    u64                                                  m_first_include_hash    = 0u;
+    std::size_t                                          m_all_includes_end_tok  = 0u;
+    u64                                                  m_all_includes_hash     = 0u;
+    bool                                                 m_recording_replay      = false;
+    std::size_t                                          m_rec_out_before        = 0u;
+    bool                                                 m_replay_tainted        = false;
+    bool                                                 m_replay_fatal          = false;
+    u64                                                  m_clean_state_hash      = 0u;
     std::shared_ptr<shared_pp_cache_t::xfi_replay_t>     m_rec_replay;
 
     void mark_macro_mutation(sym_id_t name, bool is_user_site) noexcept;

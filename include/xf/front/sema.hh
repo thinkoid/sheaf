@@ -6,6 +6,7 @@
 #include <span>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "xf/front/ast.hh"
@@ -16,6 +17,27 @@
 #include "xf/support/undo_log.hh"
 
 namespace xf {
+
+struct sema_snapshot_t;
+
+struct frozen_tmpl_ext_t {
+    template_inst_entry_t* insts          = nullptr;
+    template_spec_t*       specs          = nullptr;
+    template_decl_t*       ool_nested     = nullptr;
+    template_decl_t*       ool_methods    = nullptr;
+    template_decl_t*       ool_statics    = nullptr;
+    template_decl_t*       guides         = nullptr;
+    const token_t*         tok_base       = nullptr;
+    u32                    tok_len        = 0;
+    u32                    decl_tok_start = 0;
+    u32                    decl_tok_end   = 0;
+    u32                    requires_start = 0;
+    u32                    requires_end   = 0;
+    u32                    decl_seq       = 0;
+    template_param_t*      params         = nullptr;
+    u32                    param_count    = 0;
+    bool                   has_def        = false;
+};
 
 struct parser_syms_t {
     sym_id_t s_Bool               = sym_invalid;
@@ -90,6 +112,9 @@ enum class std_fast_kind_t : u8 {
     alias_remove_pointer_t,
     alias_remove_extent_t,
     alias_remove_all_extents_t,
+    alias_underlying_type_t,
+    alias_make_signed_t,
+    alias_make_unsigned_t,
     alias_type_identity_t,
     alias_void_t,
     // Simple empty { using type = ...; } class templates
@@ -104,6 +129,15 @@ enum class std_fast_kind_t : u8 {
     cls_add_lvalue_ref,
     cls_add_rvalue_ref,
     cls_add_pointer,
+    cls_add_const,
+    cls_add_volatile,
+    cls_add_cv,
+    cls_remove_pointer,
+    cls_remove_extent,
+    cls_remove_all_extents,
+    cls_underlying_type,
+    cls_make_signed,
+    cls_make_unsigned,
     cls_type_identity,
     // Boolean class traits inheriting from std::integral_constant<bool, V>
     cls_is_same,
@@ -114,27 +148,63 @@ enum class std_fast_kind_t : u8 {
     cls_is_rvalue_ref,
     cls_is_pointer,
     cls_is_void,
+    cls_is_null_pointer,
     cls_is_integral,
     cls_is_floating_point,
     cls_is_arithmetic,
     cls_is_array,
+    cls_is_bounded_array,
+    cls_is_unbounded_array,
     cls_is_function,
     cls_is_class,
     cls_is_enum,
+    cls_is_scoped_enum,
     cls_is_union,
     cls_is_scalar,
     cls_is_object,
     cls_is_fundamental,
+    cls_is_compound,
+    cls_is_member_pointer,
+    cls_is_member_function_pointer,
+    cls_is_member_object_pointer,
     cls_is_signed,
     cls_is_unsigned,
     cls_is_empty,
     cls_is_final,
     cls_is_abstract,
     cls_is_polymorphic,
+    cls_is_trivial,
+    cls_is_standard_layout,
+    cls_is_aggregate,
     cls_is_trivially_copyable,
+    cls_is_destructible,
     cls_is_trivially_destructible,
+    cls_is_nothrow_destructible,
+    cls_has_virtual_destructor,
     cls_is_base_of,
     cls_is_convertible,
+    cls_is_nothrow_convertible,
+    cls_is_constructible,
+    cls_is_trivially_constructible,
+    cls_is_nothrow_constructible,
+    cls_is_default_constructible,
+    cls_is_trivially_default_constructible,
+    cls_is_nothrow_default_constructible,
+    cls_is_copy_constructible,
+    cls_is_trivially_copy_constructible,
+    cls_is_nothrow_copy_constructible,
+    cls_is_move_constructible,
+    cls_is_trivially_move_constructible,
+    cls_is_nothrow_move_constructible,
+    cls_is_assignable,
+    cls_is_trivially_assignable,
+    cls_is_nothrow_assignable,
+    cls_is_copy_assignable,
+    cls_is_trivially_copy_assignable,
+    cls_is_nothrow_copy_assignable,
+    cls_is_move_assignable,
+    cls_is_trivially_move_assignable,
+    cls_is_nothrow_move_assignable,
     // Variable templates (inline constexpr bool)
     var_is_same_v,
     var_is_const_v,
@@ -144,27 +214,63 @@ enum class std_fast_kind_t : u8 {
     var_is_rvalue_ref_v,
     var_is_pointer_v,
     var_is_void_v,
+    var_is_null_pointer_v,
     var_is_integral_v,
     var_is_floating_point_v,
     var_is_arithmetic_v,
     var_is_array_v,
+    var_is_bounded_array_v,
+    var_is_unbounded_array_v,
     var_is_function_v,
     var_is_class_v,
     var_is_enum_v,
+    var_is_scoped_enum_v,
     var_is_union_v,
     var_is_scalar_v,
     var_is_object_v,
     var_is_fundamental_v,
+    var_is_compound_v,
+    var_is_member_pointer_v,
+    var_is_member_function_pointer_v,
+    var_is_member_object_pointer_v,
     var_is_signed_v,
     var_is_unsigned_v,
     var_is_empty_v,
     var_is_final_v,
     var_is_abstract_v,
     var_is_polymorphic_v,
+    var_is_trivial_v,
+    var_is_standard_layout_v,
+    var_is_aggregate_v,
     var_is_trivially_copyable_v,
+    var_is_destructible_v,
     var_is_trivially_destructible_v,
+    var_is_nothrow_destructible_v,
+    var_has_virtual_destructor_v,
     var_is_base_of_v,
     var_is_convertible_v,
+    var_is_nothrow_convertible_v,
+    var_is_constructible_v,
+    var_is_trivially_constructible_v,
+    var_is_nothrow_constructible_v,
+    var_is_default_constructible_v,
+    var_is_trivially_default_constructible_v,
+    var_is_nothrow_default_constructible_v,
+    var_is_copy_constructible_v,
+    var_is_trivially_copy_constructible_v,
+    var_is_nothrow_copy_constructible_v,
+    var_is_move_constructible_v,
+    var_is_trivially_move_constructible_v,
+    var_is_nothrow_move_constructible_v,
+    var_is_assignable_v,
+    var_is_trivially_assignable_v,
+    var_is_nothrow_assignable_v,
+    var_is_copy_assignable_v,
+    var_is_trivially_copy_assignable_v,
+    var_is_nothrow_copy_assignable_v,
+    var_is_move_assignable_v,
+    var_is_trivially_move_assignable_v,
+    var_is_nothrow_move_assignable_v,
     // Concepts
     concept_same_as,
     concept_integral,
@@ -287,7 +393,9 @@ public:
 
     // Namespaces and class contexts.
     ns_decl_t*     current_ns() const noexcept { return m_current_ns; }
+    ns_decl_t*     resolve_mutable_ns(ns_decl_t* ns) const noexcept;
     ns_decl_t*     enter_namespace(sym_id_t name, bool is_inline, bool is_anonymous, span_t sp);
+    void           bind_reopened_ns_members(ns_decl_t* ns);
     void           leave_namespace() noexcept;
     void           add_ns_member(ns_decl_t* ns, sym_id_t name, decl_t* d);
     void           add_ns_template(ns_decl_t* ns, sym_id_t name, template_decl_t* t);
@@ -457,6 +565,228 @@ public:
                                 std::vector<decl_t*>&    out_funcs,
                                 std::vector<template_decl_t*>& out_tmpls) const;
 
+    // Stage E2: Frozen CoW Sema snapshot mount/capture & template CoW overlays.
+    void mount_snapshot(const sema_snapshot_t& snap);
+    void capture_snapshot_state(sema_snapshot_t& snap) const;
+    bool snapshot_mounted() const noexcept { return m_snapshot_mounted; }
+    bool snapshot_bailout() const noexcept { return m_snapshot_bailout; }
+    void trigger_snapshot_bailout() noexcept { m_snapshot_bailout = true; }
+
+    bool is_lazy_active(const decl_t* d) const noexcept {
+        if (d == nullptr)
+            return false;
+        if ((d->flags & decl_flag_frozen) == 0)
+            return (d->cxx_flags & df_lazy_active) != 0;
+        return !m_frozen_lazy_active.empty() && m_frozen_lazy_active.contains(d);
+    }
+
+    void set_lazy_active(decl_t* d, bool on) {
+        if (d == nullptr)
+            return;
+        if ((d->flags & decl_flag_frozen) == 0) {
+            if (on)
+                d->cxx_flags |= df_lazy_active;
+            else
+                d->cxx_flags &= ~df_lazy_active;
+        } else {
+            if (on)
+                m_frozen_lazy_active.insert(d);
+            else
+                m_frozen_lazy_active.erase(d);
+        }
+    }
+
+    template_inst_entry_t* tmpl_local_insts(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->insts;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.insts : nullptr;
+    }
+
+    template_inst_entry_t* tmpl_frozen_insts(const template_decl_t* t) const noexcept {
+        return (t != nullptr && t->is_frozen) ? t->insts : nullptr;
+    }
+
+    void prepend_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent) {
+        if (t == nullptr || ent == nullptr)
+            return;
+        if (!t->is_frozen) {
+            ent->next = t->insts;
+            t->insts  = ent;
+        } else {
+            auto& ext = m_frozen_tmpl_ext[t];
+            ent->next = ext.insts;
+            ext.insts = ent;
+        }
+    }
+
+    void pop_tmpl_inst(template_decl_t* t, template_inst_entry_t* ent) noexcept {
+        if (t == nullptr || ent == nullptr)
+            return;
+        if (!t->is_frozen) {
+            if (t->insts == ent)
+                t->insts = ent->next;
+        } else if (auto it = m_frozen_tmpl_ext.find(t); it != m_frozen_tmpl_ext.end()) {
+            if (it->second.insts == ent)
+                it->second.insts = ent->next;
+        }
+    }
+
+    template_spec_t* tmpl_local_specs(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->specs;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.specs : nullptr;
+    }
+
+    template_spec_t* tmpl_frozen_specs(const template_decl_t* t) const noexcept {
+        return (t != nullptr && t->is_frozen) ? t->specs : nullptr;
+    }
+
+    void prepend_tmpl_spec(template_decl_t* t, template_spec_t* sp) {
+        if (t == nullptr || sp == nullptr)
+            return;
+        if (!t->is_frozen) {
+            sp->next = t->specs;
+            t->specs = sp;
+        } else {
+            auto& ext = m_frozen_tmpl_ext[t];
+            sp->next  = ext.specs;
+            ext.specs = sp;
+        }
+    }
+
+    template_decl_t* tmpl_local_ool_nested(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->ool_nested;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.ool_nested : nullptr;
+    }
+
+    template_decl_t* tmpl_local_ool_methods(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->ool_methods;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.ool_methods : nullptr;
+    }
+
+    template_decl_t* tmpl_local_ool_statics(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->ool_statics;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.ool_statics : nullptr;
+    }
+
+    void prepend_tmpl_ool_nested(template_decl_t* t, template_decl_t* ool) {
+        if (t == nullptr || ool == nullptr)
+            return;
+        if (!t->is_frozen) {
+            ool->next_overload = t->ool_nested;
+            t->ool_nested      = ool;
+        } else {
+            auto& ext          = m_frozen_tmpl_ext[t];
+            ool->next_overload = ext.ool_nested;
+            ext.ool_nested     = ool;
+        }
+    }
+
+    void prepend_tmpl_ool_method(template_decl_t* t, template_decl_t* ool) {
+        if (t == nullptr || ool == nullptr)
+            return;
+        if (!t->is_frozen) {
+            ool->next_overload = t->ool_methods;
+            t->ool_methods     = ool;
+        } else {
+            auto& ext          = m_frozen_tmpl_ext[t];
+            ool->next_overload = ext.ool_methods;
+            ext.ool_methods    = ool;
+        }
+    }
+
+    template_decl_t* tmpl_local_guides(const template_decl_t* t) const noexcept {
+        if (t == nullptr)
+            return nullptr;
+        if (!t->is_frozen)
+            return t->guides;
+        if (m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return it != m_frozen_tmpl_ext.end() ? it->second.guides : nullptr;
+    }
+
+    template_decl_t* tmpl_frozen_guides(const template_decl_t* t) const noexcept {
+        return (t != nullptr && t->is_frozen) ? t->guides : nullptr;
+    }
+
+    void prepend_tmpl_guide(template_decl_t* t, template_decl_t* gd) {
+        if (t == nullptr || gd == nullptr)
+            return;
+        if (!t->is_frozen) {
+            gd->next_overload = t->guides;
+            t->guides         = gd;
+        } else {
+            auto& ext         = m_frozen_tmpl_ext[t];
+            gd->next_overload = ext.guides;
+            ext.guides        = gd;
+        }
+    }
+
+    void prepend_tmpl_ool_static(template_decl_t* t, template_decl_t* ool) {
+        if (t == nullptr || ool == nullptr)
+            return;
+        if (!t->is_frozen) {
+            ool->next_overload = t->ool_statics;
+            t->ool_statics     = ool;
+        } else {
+            auto& ext          = m_frozen_tmpl_ext[t];
+            ool->next_overload = ext.ool_statics;
+            ext.ool_statics    = ool;
+        }
+    }
+
+    const frozen_tmpl_ext_t* lookup_frozen_tmpl_def(const template_decl_t* t) const noexcept {
+        if (t == nullptr || !t->is_frozen || m_frozen_tmpl_ext.empty())
+            return nullptr;
+        auto it = m_frozen_tmpl_ext.find(t);
+        return (it != m_frozen_tmpl_ext.end() && it->second.has_def) ? &it->second : nullptr;
+    }
+
+    void set_frozen_tmpl_def(const template_decl_t* t, const template_decl_t& src) {
+        if (t == nullptr)
+            return;
+        auto& ext          = m_frozen_tmpl_ext[t];
+        ext.tok_base       = src.tok_base;
+        ext.tok_len        = src.tok_len;
+        ext.decl_tok_start = src.decl_tok_start;
+        ext.decl_tok_end   = src.decl_tok_end;
+        ext.requires_start = src.requires_start;
+        ext.requires_end   = src.requires_end;
+        ext.decl_seq       = src.decl_seq;
+        ext.params         = src.params;
+        ext.param_count    = src.param_count;
+        ext.has_def        = true;
+    }
+
     // Direct-mapped InstCache & ConceptCache (guarded by XF_VERIFY_MEMO).
     bool lookup_inst_cache(const template_decl_t*          tmpl,
                            std::span<const template_arg_t> args,
@@ -467,6 +797,12 @@ public:
                           type_t*                         res_ty,
                           decl_t*                         res_decl,
                           const template_inst_entry_t*    inst_ent = nullptr);
+    bool lookup_raw_inst_cache(const template_decl_t*          tmpl,
+                               std::span<const template_arg_t> supplied,
+                               type_t*&                        out_ty) const;
+    void store_raw_inst_cache(const template_decl_t*          tmpl,
+                              std::span<const template_arg_t> supplied,
+                              type_t*                         res_ty);
     bool lookup_concept_cache(const template_decl_t*          concept_d,
                               std::span<const template_arg_t> args,
                               bool&                           out_sat) const;
@@ -559,7 +895,7 @@ public:
     }
     void push_active_inst(const template_decl_t* tmpl, u64 key) { m_active_insts.emplace_back(tmpl, key); }
     void pop_active_inst() noexcept { if (!m_active_insts.empty()) m_active_insts.pop_back(); }
-    void set_current_ns(ns_decl_t* ns) noexcept { m_current_ns = ns; }
+    void set_current_ns(ns_decl_t* ns) noexcept { m_current_ns = resolve_mutable_ns(ns); }
 
     // Access control & class finalization.
     bool check_access(record_decl_t* owner, access_t acc, span_t sp, std::string_view what,
@@ -686,11 +1022,21 @@ private:
 
     struct overload_cache_entry_t {
         u64            key  = 0;
+        u64            gen  = 0;
         overload_res_t res{};
     };
 
+    struct raw_inst_cache_entry_t {
+        u64                    key      = 0;
+        const template_decl_t* tmpl     = nullptr;
+        type_t*                res_type = nullptr;
+        u8                     argc     = 0;
+        template_arg_t         args[4]{};
+    };
+
     static constexpr std::size_t overload_cache_size = 1024u;
-    static constexpr std::size_t inst_cache_size     = 16384u;
+    static constexpr std::size_t inst_cache_size     = 65536u;
+    static constexpr std::size_t raw_inst_cache_size = 32768u;
     static constexpr std::size_t concept_cache_size  = 2048u;
 
     struct paged_binding_table_t {
@@ -763,6 +1109,7 @@ private:
     binding_t*                        m_scope_head_inline[k_scope_inline_cap]{};
     std::deque<binding_t*>            m_scope_head_overflow;
     std::vector<std::vector<ns_decl_t*>> m_using_ns_scopes;
+    u32                                  m_active_using_ns_count = 0u;
     std::vector<record_decl_t*>       m_class_stack;
     std::unordered_map<record_decl_t*, std::vector<decl_t*>> m_live_nested;
     std::unordered_map<record_decl_t*, std::vector<template_decl_t*>> m_live_member_tmpls;
@@ -790,8 +1137,15 @@ private:
     decl_t*                           m_free_transient_decls = nullptr;
 
     mutable std::vector<overload_cache_entry_t> m_overload_cache;
+    u64                                         m_overload_cache_gen = 1u;
     mutable std::vector<inst_cache_entry_t>     m_inst_cache;
+    mutable std::vector<raw_inst_cache_entry_t> m_raw_inst_cache;
     mutable std::vector<concept_cache_entry_t>  m_concept_cache;
+    bool                                        m_snapshot_mounted = false;
+    bool                                        m_snapshot_bailout = false;
+    std::unordered_map<const ns_decl_t*, ns_decl_t*>              m_frozen_ns_map;
+    std::unordered_map<const template_decl_t*, frozen_tmpl_ext_t> m_frozen_tmpl_ext;
+    std::unordered_set<const decl_t*>                             m_frozen_lazy_active;
 };
 
 } // namespace xf

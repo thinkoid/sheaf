@@ -560,15 +560,21 @@ private:
     void invoke_ctor(const decl_t* ctor, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
         if (ctor == nullptr)
             return;
-        if (ctor->fn.body == nullptr && (ctor->cxx_flags & df_odr_cached) != 0 && m_sema != nullptr)
+        stmt_t* ctor_body = m_tu.fn_body(ctor);
+        if (ctor_body == nullptr && (m_tu.fn_cxx_flags(ctor) & df_odr_cached) != 0 && m_sema != nullptr) {
             m_sema->materialize_odr_cached(const_cast<decl_t*>(ctor));
+            ctor_body = m_tu.fn_body(ctor);
+        }
         if (m_frames.size() >= max_depth) {
             fail("constexpr call depth exceeded");
             return;
         }
 
+        const ctor_init_t* ctor_inits      = m_tu.fn_ctor_inits(ctor);
+        u32                ctor_init_count = m_tu.fn_ctor_init_count(ctor);
+
         // Implicit/defaulted copy ctor.
-        if (ctor->is_defaulted() && ctor->fn.body == nullptr && ctor->fn.ctor_init_count == 0u) {
+        if (ctor->is_defaulted() && ctor_body == nullptr && ctor_init_count == 0u) {
             if (args.size() == 1u && args[0].kind == ce_val_t::kind_t::agg_v) {
                 if (this_off == 0)
                     m_store[static_cast<std::size_t>(this_obj)] = args[0];
@@ -591,8 +597,10 @@ private:
         frame_t fr;
         fr.this_obj = this_obj;
         fr.this_off = this_off;
-        for (u32 i = 0; i < ctor->fn.param_count && i < args.size(); ++i) {
-            const decl_t* pd = ctor->fn.params != nullptr ? ctor->fn.params[i] : nullptr;
+        decl_t** ctor_params      = m_tu.fn_params(ctor);
+        u32      ctor_param_count = m_tu.fn_param_count(ctor);
+        for (u32 i = 0; i < ctor_param_count && i < args.size(); ++i) {
+            const decl_t* pd = ctor_params != nullptr ? ctor_params[i] : nullptr;
             if (pd != nullptr) {
                 if (pd->type != nullptr && pd->type->is_reference()) {
                     if (pd->type->pointee != nullptr && pd->type->pointee->is_array()
@@ -613,8 +621,8 @@ private:
         m_frames.push_back(std::move(fr));
 
         // Run base and member initializers.
-        for (u32 i = 0; i < ctor->fn.ctor_init_count && m_err.empty(); ++i) {
-            const ctor_init_t& ci = ctor->fn.ctor_inits[i];
+        for (u32 i = 0; i < ctor_init_count && m_err.empty(); ++i) {
+            const ctor_init_t& ci = ctor_inits[i];
             if (ci.is_base && ci.base_cls != nullptr) {
                 u64 boff = 0u;
                 if (ctor->parent_rec != nullptr) {
@@ -646,8 +654,8 @@ private:
                 if (f.default_init == nullptr)
                     continue;
                 bool mentioned = false;
-                for (u32 i = 0; i < ctor->fn.ctor_init_count; ++i) {
-                    if (ctor->fn.ctor_inits[i].field == &f) {
+                for (u32 i = 0; i < ctor_init_count; ++i) {
+                    if (ctor_inits[i].field == &f) {
                         mentioned = true;
                         break;
                     }
@@ -662,16 +670,19 @@ private:
             }
         }
 
-        if (ctor->fn.body != nullptr && m_err.empty())
-            exec_stmt(ctor->fn.body);
+        if (ctor_body != nullptr && m_err.empty())
+            exec_stmt(ctor_body);
 
         m_frames.pop_back();
     }
 
     ce_val_t invoke_func(const decl_t* fn, i32 this_obj, i64 this_off, const std::vector<ce_val_t>& args) {
-        if (fn != nullptr && fn->fn.body == nullptr && (fn->cxx_flags & df_odr_cached) != 0 && m_sema != nullptr)
+        stmt_t* fn_body = fn != nullptr ? m_tu.fn_body(fn) : nullptr;
+        if (fn != nullptr && fn_body == nullptr && (m_tu.fn_cxx_flags(fn) & df_odr_cached) != 0 && m_sema != nullptr) {
             m_sema->materialize_odr_cached(const_cast<decl_t*>(fn));
-        if (fn == nullptr || fn->fn.body == nullptr) {
+            fn_body = m_tu.fn_body(fn);
+        }
+        if (fn == nullptr || fn_body == nullptr) {
             fail("cannot evaluate function without definition in constexpr context");
             return {};
         }
@@ -689,8 +700,10 @@ private:
         fr.this_off   = this_off;
         fr.ret_is_ref = (fn->type != nullptr && fn->type->is_func()
                          && fn->type->fn.ret != nullptr && fn->type->fn.ret->is_reference());
-        for (u32 i = 0; i < fn->fn.param_count && i < args.size(); ++i) {
-            const decl_t* pd = fn->fn.params != nullptr ? fn->fn.params[i] : nullptr;
+        decl_t** fn_params      = m_tu.fn_params(fn);
+        u32      fn_param_count = m_tu.fn_param_count(fn);
+        for (u32 i = 0; i < fn_param_count && i < args.size(); ++i) {
+            const decl_t* pd = fn_params != nullptr ? fn_params[i] : nullptr;
             if (pd != nullptr) {
                 if (pd->type != nullptr && pd->type->is_reference()) {
                     if (pd->type->pointee != nullptr && pd->type->pointee->is_array()
@@ -709,7 +722,7 @@ private:
         }
 
         m_frames.push_back(std::move(fr));
-        flow_t fl = exec_stmt(fn->fn.body);
+        flow_t fl = exec_stmt(fn_body);
         ce_val_t r = m_frames.back().ret_val;
         m_frames.pop_back();
 

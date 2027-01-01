@@ -161,6 +161,7 @@ struct template_decl_t {
     u32                    ool_spec_start   = 0;
     u32                    ool_spec_end     = 0;
     bool                   ool_is_dtor      = false;
+    bool                   is_frozen        = false;
 
     // Captured enclosing template bindings for member templates inside class templates.
     template_param_t*      enclosing_params = nullptr;

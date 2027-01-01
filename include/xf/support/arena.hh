@@ -90,6 +90,8 @@ public:
 
     void reset() noexcept;
     void release() noexcept;
+    void protect_read_only() noexcept;
+    void unprotect_read_write() noexcept;
 
     struct alignas(64) chunk_header_t {
         chunk_header_t* next;
@@ -140,6 +142,7 @@ private:
     std::size_t     m_bytes_allocated = 0;
     std::size_t     m_bytes_mapped    = 0;
     std::size_t     m_chunk_count     = 0;
+    bool            m_read_only       = false;
 };
 
 } // namespace xf
