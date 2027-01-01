@@ -64,6 +64,8 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
     }
 
     for (;;) {
+        if (cur_rec != nullptr)
+            cur_rec = m_sema.ensure_record_complete(cur_rec);
         if (any_step && at_sym(sym_kw_template))
             advance();
         // Qualified template-id scope segment: `ns::Box<int>::` or `Box<int>::`!
@@ -276,6 +278,9 @@ bool parser_t::try_parse_qualified_scope(qual_scope_t& out) {
     if (!any_step)
         return false;
 
+    if (cur_rec != nullptr)
+        cur_rec = m_sema.ensure_record_complete(cur_rec);
+
     out.global_root = global_root;
     out.ns          = cur_ns;
     out.rec         = cur_rec;
@@ -316,36 +321,8 @@ type_t* parser_t::try_parse_qualified_type() {
             advance();
             std::vector<template_arg_t> targs;
             if (parse_template_arg_list(targs)) {
-                bool defer_self = false;
-                if (td->kind == tmpl_kind_t::class_tmpl && kind() != tok_kind_t::colon_colon) {
-                    for (const auto& ta : targs) {
-                        if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
-                            && ta.type->non_ref()->is_enum() && ta.type->non_ref()->enm != nullptr
-                            && !ta.type->non_ref()->enm->is_complete) {
-                            defer_self = true;
-                            break;
-                        }
-                    }
-                    if (!defer_self && (m_pending_gt > 0u || kind() != tok_kind_t::colon_colon)) {
-                        if (m_sema.current_class() != nullptr && !m_sema.current_class()->is_complete
-                            && (kind() == tok_kind_t::star || kind() == tok_kind_t::amp
-                                || kind() == tok_kind_t::amp_amp || m_pending_gt > 0u
-                                || kind() == tok_kind_t::comma || kind() == tok_kind_t::greater
-                                || kind() == tok_kind_t::greater_greater)) {
-                            defer_self = true;
-                        }
-                        for (const auto& ta : targs) {
-                            if (defer_self)
-                                break;
-                            if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
-                                && ta.type->non_ref()->is_record() && ta.type->non_ref()->record != nullptr
-                                && !ta.type->non_ref()->record->is_complete) {
-                                defer_self = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                bool defer_self = (td->kind == tmpl_kind_t::class_tmpl
+                                   && (m_pending_gt > 0u || kind() != tok_kind_t::colon_colon));
                 type_t* inst = instantiate_class_or_alias(td, targs, lsp, defer_self);
                 if (inst != nullptr) {
                     if (!inst->is_error())
@@ -768,8 +745,13 @@ void parser_t::parse_using_decl(std::vector<decl_t*>& out,
                         for (template_decl_t* t = qs.rec->member_templates[mi]; t != nullptr; t = t->next_overload) {
                             if (!t->is_ctor)
                                 continue;
-                            auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
-                            cp->next_overload = nullptr;
+                            auto* cp            = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                            cp->next_overload   = nullptr;
+                            cp->insts           = nullptr;
+                            cp->inst_hash_slots = nullptr;
+                            cp->inst_hash_cap   = 0u;
+                            cp->inst_count      = 0u;
+                            cp->alias_target    = t->alias_target != nullptr ? t->alias_target : t;
                             out_member_tmpls->push_back(cp);
                             m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
                         }
@@ -811,8 +793,13 @@ void parser_t::parse_using_decl(std::vector<decl_t*>& out,
         if (tmpl != nullptr) {
             if (m_sema.current_class() != nullptr && out_member_tmpls != nullptr) {
                 for (template_decl_t* t = tmpl; t != nullptr; t = t->next_overload) {
-                    auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
-                    cp->next_overload = nullptr;
+                    auto* cp            = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                    cp->next_overload   = nullptr;
+                    cp->insts           = nullptr;
+                    cp->inst_hash_slots = nullptr;
+                    cp->inst_hash_cap   = 0u;
+                    cp->inst_count      = 0u;
+                    cp->alias_target    = t->alias_target != nullptr ? t->alias_target : t;
                     out_member_tmpls->push_back(cp);
                     m_sema.add_live_member_tmpl(m_sema.current_class(), cp);
                 }
@@ -823,8 +810,13 @@ void parser_t::parse_using_decl(std::vector<decl_t*>& out,
                 template_decl_t* tail = nullptr;
                 for (template_decl_t* th : ns_tmpls) {
                     for (template_decl_t* t = th; t != nullptr; t = t->next_overload) {
-                        auto* cp          = m_sema.tu().sema_arena.make<template_decl_t>(*t);
-                        cp->next_overload = nullptr;
+                        auto* cp            = m_sema.tu().sema_arena.make<template_decl_t>(*t);
+                        cp->next_overload   = nullptr;
+                        cp->insts           = nullptr;
+                        cp->inst_hash_slots = nullptr;
+                        cp->inst_hash_cap   = 0u;
+                        cp->inst_count      = 0u;
+                        cp->alias_target    = t->alias_target != nullptr ? t->alias_target : t;
                         if (tail != nullptr)
                             tail->next_overload = cp;
                         else

@@ -182,6 +182,11 @@ sema_t::sema_t(tu_t&          tu,
         add_std_fast("__type_identity_t", std_fast_kind_t::alias_type_identity_t);
         add_std_fast("void_t", std_fast_kind_t::alias_void_t);
         add_std_fast("__void_t", std_fast_kind_t::alias_void_t);
+        add_std_fast("_BoolConstant", std_fast_kind_t::alias_bool_constant);
+        add_std_fast("_IsSame", std_fast_kind_t::alias_is_same);
+        add_std_fast("_IsNotSame", std_fast_kind_t::alias_is_not_same);
+        add_std_fast("_And", std_fast_kind_t::alias_and);
+        add_std_fast("_Or", std_fast_kind_t::alias_or);
 
         add_std_fast("enable_if", std_fast_kind_t::cls_enable_if);
         add_std_fast("conditional", std_fast_kind_t::cls_conditional);
@@ -207,7 +212,6 @@ sema_t::sema_t(tu_t&          tu,
         add_std_fast("__type_identity", std_fast_kind_t::cls_type_identity);
 
         add_std_fast("is_same", std_fast_kind_t::cls_is_same);
-        add_std_fast("_IsSame", std_fast_kind_t::cls_is_same);
         add_std_fast("is_const", std_fast_kind_t::cls_is_const);
         add_std_fast("is_volatile", std_fast_kind_t::cls_is_volatile);
         add_std_fast("is_reference", std_fast_kind_t::cls_is_reference);
@@ -272,6 +276,9 @@ sema_t::sema_t(tu_t&          tu,
         add_std_fast("is_move_assignable", std_fast_kind_t::cls_is_move_assignable);
         add_std_fast("is_trivially_move_assignable", std_fast_kind_t::cls_is_trivially_move_assignable);
         add_std_fast("is_nothrow_move_assignable", std_fast_kind_t::cls_is_nothrow_move_assignable);
+        add_std_fast("__all", std_fast_kind_t::cls_all_bools);
+        add_std_fast("_Not", std_fast_kind_t::cls_not);
+        add_std_fast("negation", std_fast_kind_t::cls_not);
 
         add_std_fast("is_same_v", std_fast_kind_t::var_is_same_v);
         add_std_fast("is_const_v", std_fast_kind_t::var_is_const_v);
@@ -338,6 +345,9 @@ sema_t::sema_t(tu_t&          tu,
         add_std_fast("is_move_assignable_v", std_fast_kind_t::var_is_move_assignable_v);
         add_std_fast("is_trivially_move_assignable_v", std_fast_kind_t::var_is_trivially_move_assignable_v);
         add_std_fast("is_nothrow_move_assignable_v", std_fast_kind_t::var_is_nothrow_move_assignable_v);
+        add_std_fast("negation_v", std_fast_kind_t::var_negation_v);
+        add_std_fast("conjunction_v", std_fast_kind_t::var_conjunction_v);
+        add_std_fast("disjunction_v", std_fast_kind_t::var_disjunction_v);
 
         add_std_fast("same_as", std_fast_kind_t::concept_same_as);
         add_std_fast("__same_as_impl", std_fast_kind_t::concept_same_as);

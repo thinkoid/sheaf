@@ -4202,8 +4202,8 @@ void compact_func(func_t& fn) {
     reach[0u] = 1u;
     queue.push_back(0u);
 
-    const bool                    has_phis = !fn.phi_pool.empty();
-    std::vector<std::vector<u32>> preds(has_phis ? nb : 0u);
+    const bool                          has_phis = !fn.phi_pool.empty();
+    std::vector<small_vec_t<u32, 4>>    preds(has_phis ? nb : 0u);
     for (std::size_t qi = 0u; qi < queue.size(); ++qi) {
         u32 b = queue[qi];
         for_each_succ(fn, b, [&](u32 s) {

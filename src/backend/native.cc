@@ -478,8 +478,11 @@ native_result_t compile_native(ir::module_t& mod, const native_options_t& opts) 
 #endif
                 } else {
                     opts.odr_cache->record_cg_miss();
-                    miss_key     = std::move(key);
-                    want_publish = true;
+                    if (opts.odr_readers_remaining == nullptr
+                        || opts.odr_readers_remaining->load(std::memory_order_acquire) > 1u) {
+                        miss_key     = std::move(key);
+                        want_publish = true;
+                    }
                 }
             }
         }
@@ -555,13 +558,20 @@ native_result_t compile_native(ir::module_t& mod, const native_options_t& opts) 
             }
         }
 
-        std::vector<std::shared_ptr<ir::odr_compiled_entry_t>> to_publish;
-        for (auto& bp : built_entries) {
-            if (bp != nullptr)
-                to_publish.push_back(std::move(bp));
+        bool want_cg_publish = true;
+        if (opts.odr_readers_remaining != nullptr) {
+            if (opts.odr_readers_remaining->fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+                want_cg_publish = false;
         }
-        if (!to_publish.empty())
-            opts.odr_cache->publish_compiled(std::move(to_publish));
+        if (want_cg_publish) {
+            std::vector<std::shared_ptr<ir::odr_compiled_entry_t>> to_publish;
+            for (auto& bp : built_entries) {
+                if (bp != nullptr)
+                    to_publish.push_back(std::move(bp));
+            }
+            if (!to_publish.empty())
+                opts.odr_cache->publish_compiled(std::move(to_publish));
+        }
     }
 
     auto t_cg1          = clock_t::now();

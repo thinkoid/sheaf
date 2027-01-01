@@ -11,19 +11,21 @@ namespace xf {
 
 namespace {
 
-std::string encode_base36(u32 n) {
+void append_base36(std::string& out, u32 n) {
     static constexpr char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    if (n == 0u)
-        return "0";
+    if (n == 0u) {
+        out.push_back('0');
+        return;
+    }
 
-    std::string s;
+    char buf[12];
+    u32  len = 0u;
     while (n > 0u) {
-        s.push_back(digits[n % 36u]);
+        buf[len++] = digits[n % 36u];
         n /= 36u;
     }
-    std::reverse(s.begin(), s.end());
-
-    return s;
+    while (len > 0u)
+        out.push_back(buf[--len]);
 }
 
 std::string_view operator_code(cxx_op_t op, u32 arity) noexcept {
@@ -86,18 +88,21 @@ void append_source_name(std::string& out, std::string_view name) {
 class mangler_t {
 public:
     explicit mangler_t(const interner_t& interner)
-        : m_in(interner) {}
+        : m_in(interner) {
+        m_out.reserve(128u);
+        m_subs.reserve(16u);
+    }
 
     std::string take() { return std::move(m_out); }
 
     void write_raw(std::string_view s) { m_out.append(s.data(), s.size()); }
 
-    bool emit_sub(const std::string& key) {
+    bool emit_sub(std::string_view key) {
         for (std::size_t i = 0; i < m_subs.size(); ++i) {
-            if (m_subs[i] == key) {
+            if (m_subs[i].ty == nullptr && m_subs[i].key == key) {
                 m_out.push_back('S');
                 if (i > 0u)
-                    m_out += encode_base36(static_cast<u32>(i - 1u));
+                    append_base36(m_out, static_cast<u32>(i - 1u));
                 m_out.push_back('_');
                 return true;
             }
@@ -105,12 +110,33 @@ public:
         return false;
     }
 
-    void add_sub(std::string key) {
-        for (const std::string& s : m_subs) {
-            if (s == key)
+    void add_sub(std::string_view key) {
+        for (const sub_entry_t& s : m_subs) {
+            if (s.ty == nullptr && s.key == key)
                 return;
         }
-        m_subs.push_back(std::move(key));
+        m_subs.push_back(sub_entry_t{nullptr, std::string(key)});
+    }
+
+    bool emit_type_sub(const type_t* ty) {
+        for (std::size_t i = 0; i < m_subs.size(); ++i) {
+            if (m_subs[i].ty != nullptr && same_mangle_type(m_subs[i].ty, ty)) {
+                m_out.push_back('S');
+                if (i > 0u)
+                    append_base36(m_out, static_cast<u32>(i - 1u));
+                m_out.push_back('_');
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void add_type_sub(const type_t* ty) {
+        for (const sub_entry_t& s : m_subs) {
+            if (s.ty != nullptr && same_mangle_type(s.ty, ty))
+                return;
+        }
+        m_subs.push_back(sub_entry_t{ty, {}});
     }
 
     struct scope_item_t {
@@ -574,15 +600,6 @@ public:
         add_sub(key);
     }
 
-    std::string type_sub_key(const type_t* ty) const {
-        if (ty == nullptr)
-            return "T:err";
-        mangler_t tmp(m_in);
-        tmp.m_record_subs = false;
-        tmp.encode_type(ty);
-        return "T:" + tmp.take();
-    }
-
     static bool same_mangle_type(const type_t* a, const type_t* b) noexcept {
         if (a == b)
             return true;
@@ -593,9 +610,12 @@ public:
         case type_kind_t::lvalue_ref_ty:
         case type_kind_t::rvalue_ref_ty:
             return same_mangle_type(a->pointee, b->pointee);
-        case type_kind_t::array_ty:
-            return ((a->flags & tyf_incomplete_array) == (b->flags & tyf_incomplete_array))
-                && a->arr.count == b->arr.count && same_mangle_type(a->arr.elem, b->arr.elem);
+        case type_kind_t::array_ty: {
+            bool inc_a = (a->flags & tyf_incomplete_array) != 0;
+            bool inc_b = (b->flags & tyf_incomplete_array) != 0;
+            return inc_a == inc_b && (inc_a || a->arr.count == b->arr.count)
+                && same_mangle_type(a->arr.elem, b->arr.elem);
+        }
         case type_kind_t::record_ty: {
             const record_decl_t* ra = (a->record != nullptr && a->record->frozen_orig != nullptr)
                                           ? a->record->frozen_orig
@@ -623,9 +643,12 @@ public:
                                           : b->mptr.cls;
             return ca == cb && same_mangle_type(a->mptr.member, b->mptr.member);
         }
-        case type_kind_t::func_ty:
+        case type_kind_t::func_ty: {
+            static constexpr u16 k_mangle_fn_flags = tyf_const_method | tyf_volatile_method
+                                                   | tyf_lref_method | tyf_rref_method | tyf_variadic;
             if (a->fn.param_count != b->fn.param_count
-                || a->flags != b->flags || !same_mangle_type(a->fn.ret, b->fn.ret)) {
+                || (a->flags & k_mangle_fn_flags) != (b->flags & k_mangle_fn_flags)
+                || !same_mangle_type(a->fn.ret, b->fn.ret)) {
                 return false;
             }
             for (u32 i = 0u; i < a->fn.param_count; ++i) {
@@ -633,6 +656,7 @@ public:
                     return false;
             }
             return true;
+        }
         default:
             return true;
         }
@@ -664,18 +688,14 @@ public:
 
         // CV-qualifiers (on non-reference types) are substitutable as a compound type.
         if (ty->quals != qual_none && !ty->is_reference()) {
-            std::string key;
-            if (m_record_subs) {
-                key = type_sub_key(ty);
-                if (emit_sub(key))
-                    return;
-            }
+            if (m_record_subs && emit_type_sub(ty))
+                return;
             if ((ty->quals & qual_restrict) != 0) m_out.push_back('r');
             if ((ty->quals & qual_volatile) != 0) m_out.push_back('V');
             if ((ty->quals & qual_const) != 0)    m_out.push_back('K');
             encode_type(ty->unq);
             if (m_record_subs)
-                add_sub(std::move(key));
+                add_type_sub(ty);
             return;
         }
 
@@ -708,12 +728,8 @@ public:
         case type_kind_t::pointer_ty:
         case type_kind_t::lvalue_ref_ty:
         case type_kind_t::rvalue_ref_ty: {
-            std::string key;
-            if (m_record_subs) {
-                key = type_sub_key(ty);
-                if (emit_sub(key))
-                    return;
-            }
+            if (m_record_subs && emit_type_sub(ty))
+                return;
             if (ty->kind == type_kind_t::pointer_ty)
                 m_out.push_back('P');
             else if (ty->kind == type_kind_t::lvalue_ref_ty)
@@ -722,34 +738,26 @@ public:
                 m_out.push_back('O');
             encode_type(ty->pointee);
             if (m_record_subs)
-                add_sub(std::move(key));
+                add_type_sub(ty);
             return;
         }
 
         case type_kind_t::array_ty: {
-            std::string key;
-            if (m_record_subs) {
-                key = type_sub_key(ty);
-                if (emit_sub(key))
-                    return;
-            }
+            if (m_record_subs && emit_type_sub(ty))
+                return;
             m_out.push_back('A');
             if ((ty->flags & tyf_incomplete_array) == 0)
-                m_out += std::to_string(ty->arr.count);
+                append_u64(m_out, ty->arr.count);
             m_out.push_back('_');
             encode_type(ty->arr.elem);
             if (m_record_subs)
-                add_sub(std::move(key));
+                add_type_sub(ty);
             return;
         }
 
         case type_kind_t::func_ty: {
-            std::string key;
-            if (m_record_subs) {
-                key = type_sub_key(ty);
-                if (emit_sub(key))
-                    return;
-            }
+            if (m_record_subs && emit_type_sub(ty))
+                return;
             if ((ty->flags & tyf_volatile_method) != 0) m_out.push_back('V');
             if ((ty->flags & tyf_const_method) != 0)    m_out.push_back('K');
             m_out.push_back('F');
@@ -759,22 +767,18 @@ public:
             else if ((ty->flags & tyf_rref_method) != 0) m_out.push_back('O');
             m_out.push_back('E');
             if (m_record_subs)
-                add_sub(std::move(key));
+                add_type_sub(ty);
             return;
         }
 
         case type_kind_t::member_ptr_ty: {
-            std::string key;
-            if (m_record_subs) {
-                key = type_sub_key(ty);
-                if (emit_sub(key))
-                    return;
-            }
+            if (m_record_subs && emit_type_sub(ty))
+                return;
             m_out.push_back('M');
             encode_record_name(ty->mptr.cls, m_record_subs);
             encode_type(ty->mptr.member);
             if (m_record_subs)
-                add_sub(std::move(key));
+                add_type_sub(ty);
             return;
         }
 
@@ -909,9 +913,14 @@ public:
     }
 
 private:
+    struct sub_entry_t {
+        const type_t* ty = nullptr;
+        std::string   key;
+    };
+
     const interner_t&           m_in;
     std::string                 m_out;
-    std::vector<std::string>    m_subs;
+    std::vector<sub_entry_t>    m_subs;
     bool                        m_record_subs    = true;
     const template_inst_info_t* m_fn_tparams     = nullptr;
     u32                         m_fn_tparam_mask = 0u;

@@ -382,8 +382,9 @@ void odr_cache_t::publish_from_module(const module_t&                           
         return;
 
     // Step 1: initial eligibility filter (no internal or non-declaration globals, no internal/non-ODR defined funcs).
-    std::unordered_set<u32> eligible;
-    eligible.reserve(cand_keys.size());
+    std::vector<u8>  is_eligible(mod.funcs.size(), 0u);
+    std::vector<u32> elig_fids;
+    elig_fids.reserve(cand_keys.size());
 
     for (const auto& [fid, key] : cand_keys) {
         if (fid >= mod.funcs.size() || key.template_def_hash == 0u || key.canonical_sym.empty())
@@ -430,25 +431,27 @@ void odr_cache_t::publish_from_module(const module_t&                           
             }
         }
 
-        if (ok)
-            eligible.insert(fid);
+        if (ok) {
+            is_eligible[fid] = 1u;
+            elig_fids.push_back(fid);
+        }
     }
 
-    if (eligible.empty())
+    if (elig_fids.empty())
         return;
 
     // Step 2: fixpoint prune — every defined callee referenced by an eligible function must itself
-    // be in `eligible` (or already published in the cache) so cached closures are 100% self-contained!
+    // be in `is_eligible` (or already published in the cache) so cached closures are 100% self-contained!
     std::vector<u8> callee_cached(mod.funcs.size(), 0u);
     if (!empty()) {
         std::vector<u8> callee_checked(mod.funcs.size(), 0u);
-        for (u32 fid : eligible) {
+        for (u32 fid : elig_fids) {
             const odr_key_t& k = cand_keys.at(fid);
             for (const inst_t& ins : mod.funcs[fid].insts) {
                 if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
                     && ins.target_id != invalid_id && ins.target_id < mod.funcs.size()) {
                     const func_t& callee = mod.funcs[ins.target_id];
-                    if (!callee.is_declaration && !eligible.contains(ins.target_id)
+                    if (!callee.is_declaration && !is_eligible[ins.target_id]
                         && !callee_checked[ins.target_id]) {
                         callee_checked[ins.target_id] = 1u;
                         u64                sh_h = hash_odr_sym(callee.name, k.visible_lookup_digest, k.dialect_flags);
@@ -466,15 +469,16 @@ void odr_cache_t::publish_from_module(const module_t&                           
     bool changed = true;
     while (changed) {
         changed = false;
-        for (auto it = eligible.begin(); it != eligible.end();) {
-            u32           fid  = *it;
+        std::size_t out_n = 0u;
+        for (std::size_t i = 0u; i < elig_fids.size(); ++i) {
+            u32           fid  = elig_fids[i];
             const func_t& fn   = mod.funcs[fid];
             bool          keep = true;
             for (const inst_t& ins : fn.insts) {
                 if ((ins.op == op_t::call || ins.op == op_t::invoke || ins.op == op_t::func_addr)
                     && ins.target_id != invalid_id) {
                     const func_t& callee = mod.funcs[ins.target_id];
-                    if (!callee.is_declaration && !eligible.contains(ins.target_id)
+                    if (!callee.is_declaration && !is_eligible[ins.target_id]
                         && !callee_cached[ins.target_id]) {
                         keep = false;
                         break;
@@ -482,22 +486,23 @@ void odr_cache_t::publish_from_module(const module_t&                           
                 }
             }
             if (!keep) {
-                it      = eligible.erase(it);
-                changed = true;
+                is_eligible[fid] = 0u;
+                changed          = true;
             } else {
-                ++it;
+                elig_fids[out_n++] = fid;
             }
         }
+        elig_fids.resize(out_n);
     }
 
-    if (eligible.empty())
+    if (elig_fids.empty())
         return;
 
     // Step 3: build module-independent entries outside write locks, skipping already-cached keys!
     std::vector<std::shared_ptr<odr_entry_t>> built;
-    built.reserve(eligible.size());
+    built.reserve(elig_fids.size());
 
-    for (u32 fid : eligible) {
+    for (u32 fid : elig_fids) {
         const odr_key_t& k = cand_keys.at(fid);
         if (contains(k.template_def_hash, k.canonical_sym, k.visible_lookup_digest, k.dialect_flags))
             continue;
@@ -577,29 +582,32 @@ void odr_cache_t::publish_from_module(const module_t&                           
         built.push_back(std::move(ent));
     }
 
-    // Step 4: commit per-shard under brief locks.
+    // Step 4: publish all entries into `m_sym_shards` BEFORE exposing any of them in
+    // `m_entry_shards` so concurrent readers installing a caller's closure via `lookup_by_sym`
+    // are guaranteed to see every transitive callee already present.
+    for (const auto& ent : built) {
+        u64          sh_h = hash_odr_sym(ent->key.canonical_sym,
+                                         ent->key.visible_lookup_digest,
+                                         ent->key.dialect_flags);
+        std::size_t  si   = shard_of_hash(static_cast<std::size_t>(sh_h));
+        sym_shard_t& ss   = m_sym_shards[si];
+        std::lock_guard lk(ss.mu);
+        ss.insert_sym(sh_h, ent);
+    }
+
     u64 added = 0u;
     for (auto& ent : built) {
-        u64                                h  = hash_odr_view(ent->key.template_def_hash, ent->key.canonical_sym,
-                                                              ent->key.visible_lookup_digest, ent->key.dialect_flags);
-        std::size_t                        ei = shard_of_hash(static_cast<std::size_t>(h));
-        entry_shard_t&                     es = m_entry_shards[ei];
-        std::shared_ptr<const odr_entry_t> stored = ent;
-        bool                               inserted = false;
+        u64            h  = hash_odr_view(ent->key.template_def_hash, ent->key.canonical_sym,
+                                          ent->key.visible_lookup_digest, ent->key.dialect_flags);
+        std::size_t    ei = shard_of_hash(static_cast<std::size_t>(h));
+        entry_shard_t& es = m_entry_shards[ei];
+        bool           inserted = false;
         {
             std::lock_guard lk(es.mu);
-            inserted = es.insert_entry(h, stored);
+            inserted = es.insert_entry(h, ent);
         }
-        if (inserted) {
-            u64          sh_h = hash_odr_sym(ent->key.canonical_sym,
-                                             ent->key.visible_lookup_digest,
-                                             ent->key.dialect_flags);
-            std::size_t  si   = shard_of_hash(static_cast<std::size_t>(sh_h));
-            sym_shard_t& ss   = m_sym_shards[si];
-            std::lock_guard lk(ss.mu);
-            ss.insert_sym(sh_h, std::move(stored));
+        if (inserted)
             ++added;
-        }
     }
     if (added > 0u)
         m_published.fetch_add(added, std::memory_order_relaxed);

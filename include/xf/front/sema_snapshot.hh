@@ -6,6 +6,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,70 @@
 #include "xf/support/types.hh"
 
 namespace xf {
+
+// Process-wide, TU-independent, 64-shard cross-TU template Sema evaluation cache.
+// Works across TUs regardless of header include order (no common prefix snapshot required),
+// supports XF_VERIFY_MEMO cross-checks, and persists cleanly to disk with zero raw pointers.
+struct shared_tmpl_eval_cache_t {
+    static constexpr std::size_t num_shards = 64u;
+
+    struct concept_slot_t {
+        u64 h1    = 0u;
+        u64 h2    = 0u;
+        u8  state = 0u; // 0=empty, 1=false, 2=true
+    };
+
+    struct var_val_t {
+        i64         ival        = 0;
+        type_kind_t type_kind   = type_kind_t::bool_ty;
+        u8          quals       = qual_const;
+        bool        is_unsigned = false;
+    };
+
+    struct var_slot_t {
+        u64         h1        = 0u;
+        u64         h2        = 0u;
+        i64         ival      = 0;
+        type_kind_t type_kind = type_kind_t::error_ty;
+        u8          quals     = qual_none;
+        u8          flags     = 0u; // bit0=occupied, bit1=is_unsigned
+    };
+
+    struct odr_fn_slot_t {
+        u64 h1 = 0u;
+        u64 h2 = 0u;
+    };
+
+    struct alignas(64) shard_t {
+        mutable std::mutex          mu;
+        std::vector<concept_slot_t> concepts;
+        std::size_t                 concept_count = 0u;
+        std::vector<var_slot_t>     vars;
+        std::size_t                 var_count     = 0u;
+        std::vector<odr_fn_slot_t>  odr_fns;
+        std::size_t                 odr_fn_count  = 0u;
+    };
+
+    std::array<shard_t, num_shards> shards;
+    mutable std::atomic<u64>        concept_hits{0u};
+    mutable std::atomic<u64>        concept_stores{0u};
+    mutable std::atomic<u64>        var_hits{0u};
+    mutable std::atomic<u64>        var_stores{0u};
+    mutable std::atomic<u64>        sema_odr_hits{0u};
+    mutable std::atomic<u64>        sema_odr_stores{0u};
+
+    bool lookup_concept(u64 h1, u64 h2, bool& out_sat) const;
+    void store_concept(u64 h1, u64 h2, bool sat);
+
+    bool lookup_var(u64 h1, u64 h2, var_val_t& out_val) const;
+    void store_var(u64 h1, u64 h2, const var_val_t& val);
+
+    bool contains_sema_odr(u64 h1, u64 h2) const;
+    void publish_sema_odr(u64 h1, u64 h2);
+
+    bool load_file(std::string_view path);
+    bool save_file(std::string_view path) const;
+};
 
 struct shared_tmpl_arg_t {
     tmpl_arg_kind_t kind        = tmpl_arg_kind_t::type_arg;

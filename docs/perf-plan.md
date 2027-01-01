@@ -378,5 +378,44 @@ byte-identical `5.57 MB` linked binary).
 | `g++ 16.2.1` `-c -O2` | `7,303.8 ms` | `7.13 s` (`6.77 / 0.37`) | `518.2 MB` | `1.0x` |
 
 #### Remaining Phase 8 Items
-- **Item 2 (Cross-TU template instantiation sharing & persisted Sema)**: `g++ 16` is cleared at `16.9x–17.8x` wall / `15.8x–17.1x` CPU and single-TU / `-j1` vs `clang++ 23` are at `9.97x` wall / `11.31x` CPU; clearing `>= 10x` on parallel `-j0` CPU (`9.09–9.87 s` -> `<= 8.0 s`) and breaking the `5.90 s` 33-TU `-fsyntax-only` floor requires sharing instantiated `std::` class/function template Sema across TUs beyond the frozen header prefix.
-- **Item 6 (Native `-O2` runtime parity)**: alias-aware LICM, loop-strength reduction, and linear-scan call-splitting to further close the `stage2/xf` (`2.193 s`) and `sieve(2M)` loop codegen gap.
+- **Item 6 (Native `-O2` runtime parity)**: alias-aware LICM, loop-strength reduction, and linear-scan call-splitting to further close the `stage2/xf` (`1.815 s`) and `sieve(2M)` loop codegen gap.
+
+### 5.5 Phase 8 Item 2 Results (Cross-TU Template Sema Sharing & Persisted Sema)
+
+Verified under GCC 16.2.1 (`debugoptimized`, 24/24 tests, 0 warnings), Clang
+23.1.7 (`address,undefined` + `XF_VERIFY_MEMO=1` + `mprotect(PROT_READ)` +
+`-Dwerror=true`, 24/24 tests + full 33-TU `sheaf` `-fsyntax-only` and `-c -O2`
+clean with 0 assertions and 0 sanitizer errors), 5-way 33-TU `-O2` determinism
+(`0/33` `.o` diffs across `-j1 --no-odr-cache --no-sema-snapshot == -j0 == -j1`
+snapshot `== --odr-cache-dir` cold/warm `== --daemon`), cross-target
+`--target=x86_64 -O2` (`33/33` TUs in `738.7 ms` wall / `7.68 s` CPU), and full
+3-stage AArch64 `-O2` self-hosting (`stage2 == stage3`, `0/33` `.o` diffs and
+byte-identical linked `xf` binary).
+
+#### Implemented Changes
+- **Demand-driven class template instantiation (`src/front/parser.cc`, `src/front/cxx_parser.cc`, `src/front/template.cc`)**:
+  - Applied ISO C++ `[temp.inst]/2` deferral in `parse_decl_specs` and `try_parse_qualified_type` whenever a class template-id is not immediately followed by `::` (and not across a split `>>`), moving `if (defer_body)` before partial-specialization matching and constraint evaluation and caching deferred incomplete specializations in `InstCache`/`RawInstCache`.
+  - Added missing `ensure_record_complete()` sites (`parse_offsetof_expr`, non-deferred function-definition non-ref record return/parameter types, `try_parse_qualified_scope`), fixed alias-template cache hits returning incomplete deferred records without duplicating `template_inst_entry_t`, and isolated shallow-cloned `template_decl_t` hash tables (`inst_hash_slots = nullptr`, `alias_target` forwarding).
+  - Pruned uninstantiated `extern template` declarations (`cls_has_complete` + per-template token-slice cache via `find_tmpl_inst`) and empty records in `finalize_lazy_special_members()`.
+- **Cross-TU Sema sharing & zero-pointer disk persistence (`include/xf/front/sema_snapshot.hh`, `src/front/sema_snapshot.cc`, `include/xf/front/sema.hh`, `src/front/cxx_sema.cc`, `src/front/sema.cc`, `src/front/template.cc`, `src/driver/main.cc`)**:
+  - Added 64-shard cache-line-aligned `shared_tmpl_eval_cache_t` keyed by 128-bit TU-independent canonical structural hashes (`namespace std`, complete non-anonymous/non-local types) sharing concept evaluations, variable-template constant results, and `-fsyntax-only` verified ODR function bodies across TUs (`XF_VERIFY_MEMO`-checked; non-recursive verification guard in `evaluate_concept` eliminates $O(2^d)$ blowup on deep C++20 iterator/range concept hierarchies).
+  - Added zero-pointer binary persistence (`sema_<cli>_<dialect>.bin`, `342 KiB` for all 33 `sheaf` TUs) loaded/saved alongside `--odr-cache-dir` `odr_*.bin` (`27.3 MiB`). Empirical evaluation of full exact-prefix Sema snapshots on parallel `-j0` builds showed only 6 shared prefixes `>= 180k` tokens across 2–4 TUs each, costing `+48 ms` wall / `+0.34 s` CPU / `+102 MB` RSS vs direct parsing; exact-prefix snapshots remain enabled for `-j1` (gated at `>= 180k` tokens) and `--daemon`, while zero-pointer `sema_*.bin` + `odr_*.bin` provides ASLR/ASan-safe cross-process reuse across arbitrary header orders.
+  - Registered and `XF_VERIFY_MEMO`-verified fast-paths for `libc++` internal traits (`_BoolConstant`, `_IsSame`, `_IsNotSame`, `_And`, `_Or`, `__all`, `_Not`, `negation`, `conjunction_v`, `disjunction_v`, `negation_v`).
+- **Remaining cold-build bottleneck cuts (`src/front/template.cc`, `src/front/mangle.cc`, `src/front/type.cc`, `src/front/cxx_sema.cc`, `src/lex/pp.cc`, `src/ir/opt.cc`, `src/ir/odr_cache.cc`, `src/ir/lower.cc`, `src/backend/native.cc`, `src/driver/main.cc`)**:
+  - Fast-pathed simple type template arguments (`T`, `const T`, `T*`, `T&`, `T&&`, `const T*`, `const T&`, `const T&&`) in `parse_template_arg_list` and made `normalize_constraint` lazy in `resolve_func_template_call` (computed only on ambiguous ties).
+  - Replaced quadratic temporary-mangler `type_sub_key` in `mangle.cc` with direct structural `type_t*` entries in `m_subs` + reserved buffers + zero-allocation base-36 encoding.
+  - Added 4096-slot direct-mapped PP hide-set union cache (`XF_VERIFY_MEMO`-checked), bulk `memcpy` non-macro token runs, stack `small_vec_t` macro substitution buffers, and single-digit `parse_int_literal` fast path in `pp.cc`.
+  - Indexed `member_templates` into `record_decl_t::member_bloom` (`XF_VERIFY_MEMO`-checked in `lookup_template_in_record`), replaced `std::vector<std::vector<u32>> preds` in `compact_func` with `small_vec_t<u32, 4>`, replaced `std::unordered_set<u32> eligible` in `odr_cache.cc:publish_from_module` with flat arrays, split Step 4 into `m_sym_shards`-first then `m_entry_shards` (fixing a concurrent transitive-callee lookup race), and skipped dead end-of-batch ODR IR/codegen publishing when no peer reader TU remains.
+
+#### Final Controlled 33-TU `sheaf` Self-Build Comparison (`67k` LOC, AArch64 12-core, Median of 3)
+
+| Mode (12 cores) | `3c21055` Baseline | Pre-Item-2 (`6a9d582`) | Post-Item-2 (`xf`) | `clang++ 23.1.7` (LPT) | `g++ 16.2.1` (LPT) | `xf` vs `clang++` | `xf` vs `g++` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `-fsyntax-only` (`-j0 .xfi`) | `1.416 s` / `7.70 s` | `597.8 ms` / `5.90 s` | **`362.5 ms`** / **`3.54 s`** (`812 MB`) | — | — | `-40%` CPU vs `6a9d582` | — |
+| `-fsyntax-only` (`-j1` snap) | — | — | **`2.628 s`** / **`2.56 s`** (`203 MB`) | — | — | — | — |
+| `-c -O0` (`-j0 .xfi`) | `1.781 s` / `10.30 s` | `821.9 ms` / `8.18 s` | **`665.6 ms`** / **`6.31 s`** | — | — | `-23%` CPU vs `6a9d582` | — |
+| `-c -O2` (`-j0 .xfi`, cold) | `1.958 s` / `12.39 s` | `864.8–907.9 ms` / `9.09–9.87 s` | **`755.8 ms`** (`749.2` min) / **`7.98 s`** (`1,134 MB`) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`10.83x` wall / `10.06x` CPU** | **`20.32x` wall / `19.49x` CPU** |
+| `-c -O2` (`-j0` warm `--odr-cache-dir`) | — | — | **`783.1 ms`** / **`7.57 s`** (`1,086 MB`) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`10.45x` wall / `10.61x` CPU** | **`19.61x` wall / `20.55x` CPU** |
+| `-c -O2` (`-j1 .xfi`, snap) | `8.417 s` / `11.19 s` | `5.981 s` / `7.10 s` | **`4.854 s`** / **`6.98 s`** (`311 MB`) | `80.31 s` CPU | `155.55 s` CPU | **`11.51x` CPU** | **`22.29x` CPU** |
+| Self-hosted `stage2/xf -j0 -O2` | `4.156 s` / `34.99 s` | `2.193 s` / `23.84 s` | **`1.815 s`** / **`20.30 s`** (`0/33` diffs) | `8.183 s` / `80.31 s` | `15.357 s` / `155.55 s` | **`4.51x` wall / `3.96x` CPU** | **`8.46x` wall / `7.66x` CPU** |
+| 1-TU `main.cc -c -O2` (`.xfi`) | `846.8 ms` / `0.95 s` | `606.8 ms` / `0.75 s` | **`535.0 ms`** (`498.8` min) / **`0.67 s`** (`203 MB`) | `6,050 ms` / `5.68 s` | `7,304 ms` / `7.13 s` | **`11.31x` wall / `8.48x` CPU** | **`13.65x` wall / `10.64x` CPU** |

@@ -210,6 +210,13 @@ private:
 
     using hide_set_t = small_vec_t<sym_id_t, 4>;
 
+    struct hs_union_slot_t {
+        u32      hs_a    = 0u;
+        u32      hs_b    = 0u;
+        sym_id_t add_sym = sym_invalid;
+        u32      res     = 0u;
+    };
+
     void seed_predefined_macros();
     void register_macro(macro_def_t def);
     void unregister_macro(sym_id_t name);
@@ -293,6 +300,7 @@ private:
     std::deque<macro_def_t>                              m_macro_pool;
     std::vector<const macro_def_t*>                      m_macro_table;
     std::vector<hide_set_t>                              m_hide_sets;
+    std::vector<hs_union_slot_t>                         m_hs_union_cache;
     std::unordered_map<std::string, cached_file_t>       m_file_cache;
     std::unordered_map<std::string, disk_resolve_entry_t> m_disk_resolve_cache;
     std::vector<u8>                                      m_image_pragma_once;

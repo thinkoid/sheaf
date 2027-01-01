@@ -55,6 +55,11 @@ bool file_exists_regular(const std::filesystem::path& p) noexcept {
 bool parse_int_literal(std::string_view s, u64& out_val, bool& out_unsigned) noexcept {
     if (s.empty())
         return false;
+    if (s.size() == 1u && s[0] >= '0' && s[0] <= '9') {
+        out_val      = static_cast<u64>(s[0] - '0');
+        out_unsigned = false;
+        return true;
+    }
 
     std::size_t i = 0;
     u64         base = 10u;
@@ -852,6 +857,22 @@ u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
         if ((add_sym & 0x80000000u) == 0u)
             return 0x80000000u | add_sym;
     }
+    if (hs_b == 0u && (hs_a & 0x80000000u) != 0u && (hs_a & 0x7FFFFFFFu) == add_sym)
+        return hs_a;
+
+    static constexpr std::size_t k_hs_cache_sz = 4096u;
+    if (m_hs_union_cache.empty())
+        m_hs_union_cache.resize(k_hs_cache_sz);
+    u64 h = (static_cast<u64>(hs_a) * 0x9e3779b97f4a7c15ULL)
+          ^ (static_cast<u64>(hs_b) * 0xbf58476d1ce4e5b9ULL)
+          ^ (static_cast<u64>(add_sym) * 0x94d049bb133111ebULL);
+    std::size_t      slot_idx = static_cast<std::size_t>((h ^ (h >> 32)) & (k_hs_cache_sz - 1u));
+    hs_union_slot_t& slot     = m_hs_union_cache[slot_idx];
+    if (slot.res != 0u && slot.hs_a == hs_a && slot.hs_b == hs_b && slot.add_sym == add_sym) {
+#ifndef XF_VERIFY_MEMO
+        return slot.res;
+#endif
+    }
 
     hide_set_t merged;
     auto       push_unique = [&merged](sym_id_t s) {
@@ -862,13 +883,13 @@ u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
         merged.push_back(s);
     };
 
-    auto add_hs = [&](u32 h) {
-        if (h == 0u)
+    auto add_hs = [&](u32 hval) {
+        if (hval == 0u)
             return;
-        if ((h & 0x80000000u) != 0u) {
-            push_unique(h & 0x7FFFFFFFu);
-        } else if (h < m_hide_sets.size()) {
-            for (sym_id_t s : m_hide_sets[h])
+        if ((hval & 0x80000000u) != 0u) {
+            push_unique(hval & 0x7FFFFFFFu);
+        } else if (hval < m_hide_sets.size()) {
+            for (sym_id_t s : m_hide_sets[hval])
                 push_unique(s);
         }
     };
@@ -878,7 +899,21 @@ u32 preprocessor_t::union_hide_set(u32 hs_a, u32 hs_b, sym_id_t add_sym) {
     if (add_sym != sym_invalid)
         push_unique(add_sym);
 
-    return intern_hide_set(merged);
+#ifdef XF_VERIFY_MEMO
+    if (slot.res != 0u && slot.hs_a == hs_a && slot.hs_b == hs_b && slot.add_sym == add_sym) {
+        for (sym_id_t s : merged)
+            assert(hidden_in(slot.res, s) && "XF_VERIFY_MEMO: hide-set union cache missing symbol");
+        return slot.res;
+    }
+#endif
+
+    u32 res      = intern_hide_set(merged);
+    slot.hs_a    = hs_a;
+    slot.hs_b    = hs_b;
+    slot.add_sym = add_sym;
+    slot.res     = res;
+
+    return res;
 }
 
 bool preprocessor_t::hidden_in(u32 hs_idx, sym_id_t sym) const noexcept {
@@ -1205,17 +1240,27 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
     };
 
     while (has_next()) {
-        // Fast-copy run when pending is empty: bypass macro machinery for non-idents and non-macro idents.
+        // Fast-copy run when pending is empty: scan to next macro/pragma and bulk-insert via memcpy.
         if (pending.empty()) {
+            std::size_t run_start     = in_pos;
+            bool        need_zero_aux = false;
             while (in_pos < in_len) {
-                token_t tok = in_ptr[in_pos];
+                const token_t& tok = in_ptr[in_pos];
                 if (tok.kind == tok_kind_t::ident && !tok.no_expand()) {
                     if ((!in_if_expr && tok.sym == sym_pp_pragma_op) || lookup_macro(tok.sym) != nullptr)
                         break;
                 }
-                tok.aux = 0u;
-                out.push_back(tok);
+                if (tok.aux != 0u)
+                    need_zero_aux = true;
                 ++in_pos;
+            }
+            if (in_pos > run_start) {
+                std::size_t old_sz = out.size();
+                out.insert(out.end(), in_ptr + run_start, in_ptr + in_pos);
+                if (need_zero_aux) {
+                    for (std::size_t i = old_sz; i < out.size(); ++i)
+                        out[i].aux = 0u;
+                }
             }
             if (in_pos >= in_len)
                 break;
@@ -1480,7 +1525,7 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
 
         // Substitute body tokens (including #, ##, and C++20/C23 __VA_OPT__).
         auto subst_range = [&](auto&& self, std::span<const token_t> seq,
-                               std::vector<token_t>& dst) -> void {
+                               small_vec_t<token_t, 32>& dst) -> void {
             for (std::size_t i = 0; i < seq.size(); ++i) {
                 const token_t& bt = seq[i];
 
@@ -1564,7 +1609,7 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
             }
         };
 
-        std::vector<token_t> subst;
+        small_vec_t<token_t, 32> subst;
         subst.reserve(def.body.size() * 2u);
         subst_range(subst_range, def.body, subst);
 
@@ -1590,7 +1635,7 @@ void preprocessor_t::expand_stream(std::span<const token_t> input,
         }
 
         // Execute ## token pasting across the substituted sequence.
-        std::vector<token_t> pasted;
+        small_vec_t<token_t, 32> pasted;
         pasted.reserve(subst.size());
         for (std::size_t i = 0; i < subst.size(); ++i) {
             if (subst[i].kind == tok_kind_t::hash_hash)

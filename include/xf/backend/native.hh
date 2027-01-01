@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -11,12 +12,13 @@
 namespace xf::backend {
 
 struct native_options_t {
-    u32              opt_level  = 0u;
-    bool             pic        = false;
-    bool             debug_info = false;
-    u32              threads    = 0u;
-    bool             emit_asm   = false;
-    ir::odr_cache_t* odr_cache  = nullptr;
+    u32                       opt_level             = 0u;
+    bool                      pic                   = false;
+    bool                      debug_info            = false;
+    u32                       threads               = 0u;
+    bool                      emit_asm              = false;
+    ir::odr_cache_t*          odr_cache             = nullptr;
+    std::atomic<std::size_t>* odr_readers_remaining = nullptr;
 };
 
 struct native_result_t {

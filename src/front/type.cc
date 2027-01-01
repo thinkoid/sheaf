@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "xf/front/ast.hh"
+#include "xf/front/template.hh"
 #include "xf/support/hash.hh"
 
 namespace xf {
@@ -1691,6 +1692,13 @@ void type_system_t::rebuild_bloom_filters(record_decl_t* rec) noexcept {
     for (u32 i = 0; i < rec->nested_decl_count; ++i) {
         if (rec->nested_decls[i]->name != sym_invalid)
             mbloom |= bloom_bit_sym(rec->nested_decls[i]->name);
+    }
+
+    for (u32 i = 0; i < rec->member_template_count; ++i) {
+        if (rec->member_templates[i] != nullptr && !rec->member_templates[i]->is_ctor
+            && rec->member_templates[i]->name != sym_invalid) {
+            mbloom |= bloom_bit_sym(rec->member_templates[i]->name);
+        }
     }
 
     for (u32 i = 0; i < rec->base_count; ++i) {

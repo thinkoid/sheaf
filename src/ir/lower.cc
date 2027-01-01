@@ -4377,6 +4377,12 @@ module_t lower_tu(tu_t&           tu,
     module_t          mod = lowerer.run();
     lowerer.verify_odr_cache_hits(mod);
 
+    bool want_odr_publish = (opts.odr_cache != nullptr);
+    if (opts.odr_readers_remaining != nullptr) {
+        if (opts.odr_readers_remaining->fetch_sub(1u, std::memory_order_acq_rel) == 1u)
+            want_odr_publish = false;
+    }
+
     if (opts.release_ast_after)
         tu.release_ast();
 
@@ -4400,7 +4406,7 @@ module_t lower_tu(tu_t&           tu,
     }
     if (!vr.ok) {
         diag.fatal(span_t{}, "IR verification failed: " + vr.error);
-    } else if (opts.odr_cache != nullptr) {
+    } else if (want_odr_publish) {
         opts.odr_cache->publish_from_module(mod, lowerer.odr_cand_keys());
     }
 

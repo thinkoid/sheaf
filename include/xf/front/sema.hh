@@ -20,6 +20,7 @@
 namespace xf {
 
 struct sema_snapshot_t;
+struct shared_tmpl_eval_cache_t;
 
 struct frozen_tmpl_ext_t {
     template_inst_entry_t*  insts           = nullptr;
@@ -136,6 +137,11 @@ enum class std_fast_kind_t : u8 {
     alias_make_unsigned_t,
     alias_type_identity_t,
     alias_void_t,
+    alias_bool_constant,
+    alias_is_same,
+    alias_is_not_same,
+    alias_and,
+    alias_or,
     // Simple empty { using type = ...; } class templates
     cls_enable_if,
     cls_conditional,
@@ -224,6 +230,8 @@ enum class std_fast_kind_t : u8 {
     cls_is_move_assignable,
     cls_is_trivially_move_assignable,
     cls_is_nothrow_move_assignable,
+    cls_all_bools,
+    cls_not,
     // Variable templates (inline constexpr bool)
     var_is_same_v,
     var_is_const_v,
@@ -290,6 +298,9 @@ enum class std_fast_kind_t : u8 {
     var_is_move_assignable_v,
     var_is_trivially_move_assignable_v,
     var_is_nothrow_move_assignable_v,
+    var_negation_v,
+    var_conjunction_v,
+    var_disjunction_v,
     // Concepts
     concept_same_as,
     concept_integral,
@@ -361,6 +372,17 @@ public:
     void set_in_std_fast_verify(bool on) noexcept { m_in_std_fast_verify = on; }
     void set_odr_probe(odr_probe_t probe) noexcept { m_odr_probe = probe; }
     bool has_odr_probe() const noexcept { return m_odr_probe.contains != nullptr; }
+    void set_shared_eval_cache(shared_tmpl_eval_cache_t* cache,
+                               u64                       lookup_digest,
+                               u64                       dialect_flags,
+                               bool                      allow_sema_odr_skip = false) noexcept {
+        m_shared_eval_cache = cache;
+        m_eval_lookup_digest = lookup_digest;
+        m_eval_dialect_flags = dialect_flags;
+        m_allow_sema_odr_skip = allow_sema_odr_skip;
+    }
+    bool allow_sema_odr_skip() const noexcept { return m_allow_sema_odr_skip && m_shared_eval_cache != nullptr; }
+    void publish_sema_odr_verified(decl_t* d);
 
     void mark_template_name(sym_id_t s) {
         if (s == sym_invalid)
@@ -825,6 +847,16 @@ public:
     void store_shared_alias_cache(const template_decl_t*          tmpl,
                                   std::span<const template_arg_t> args,
                                   type_t*                         res_ty) const;
+    bool lookup_shared_var_cache(const template_decl_t*          tmpl,
+                                 std::span<const template_arg_t> args,
+                                 type_t*&                        out_ty,
+                                 i64&                            out_ival,
+                                 bool&                           out_unsigned) const;
+    void store_shared_var_cache(const template_decl_t*          tmpl,
+                                std::span<const template_arg_t> args,
+                                type_t*                         ty,
+                                i64                             ival,
+                                bool                            is_unsigned) const;
 
     // Direct-mapped InstCache & ConceptCache (guarded by XF_VERIFY_MEMO).
     bool lookup_inst_cache(const template_decl_t*          tmpl,
@@ -1282,8 +1314,12 @@ private:
         }
     }
 
-    const sema_snapshot_t*                                m_mounted_snap       = nullptr;
-    bool                                                  m_snapshot_mounted   = false;
+    const sema_snapshot_t*                                m_mounted_snap        = nullptr;
+    shared_tmpl_eval_cache_t*                             m_shared_eval_cache   = nullptr;
+    u64                                                   m_eval_lookup_digest  = 0u;
+    u64                                                   m_eval_dialect_flags  = 0u;
+    bool                                                  m_allow_sema_odr_skip = false;
+    bool                                                  m_snapshot_mounted    = false;
     bool                                                  m_snapshot_bailout   = false;
     std::unordered_map<const ns_decl_t*, ns_decl_t*>      m_frozen_ns_map;
     std::vector<frozen_ext_slot_t>                        m_frozen_ext_slots;

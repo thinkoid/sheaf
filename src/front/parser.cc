@@ -891,36 +891,8 @@ parser_t::decl_spec_t parser_t::parse_decl_specs(bool allow_ctor_no_type) {
                 // instantiate a class template specialization that takes the incomplete enclosing class as
                 // a type argument (e.g. `static result_t<money_t> from_dollars(...)` inside `class money_t`),
                 // unless followed by `::` (which requires a complete type for member lookup).
-                bool defer_self = false;
-                if (td->kind == tmpl_kind_t::class_tmpl && kind() != tok_kind_t::colon_colon) {
-                    for (const auto& ta : targs) {
-                        if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
-                            && ta.type->non_ref()->is_enum() && ta.type->non_ref()->enm != nullptr
-                            && !ta.type->non_ref()->enm->is_complete) {
-                            defer_self = true;
-                            break;
-                        }
-                    }
-                    if (!defer_self && (m_pending_gt > 0u || kind() != tok_kind_t::colon_colon)) {
-                        if (m_sema.current_class() != nullptr && !m_sema.current_class()->is_complete
-                            && (kind() == tok_kind_t::star || kind() == tok_kind_t::amp
-                                || kind() == tok_kind_t::amp_amp || m_pending_gt > 0u
-                                || kind() == tok_kind_t::comma || kind() == tok_kind_t::greater
-                                || kind() == tok_kind_t::greater_greater)) {
-                            defer_self = true;
-                        }
-                        for (const auto& ta : targs) {
-                            if (defer_self)
-                                break;
-                            if (ta.kind == tmpl_arg_kind_t::type_arg && ta.type != nullptr
-                                && ta.type->non_ref()->is_record() && ta.type->non_ref()->record != nullptr
-                                && !ta.type->non_ref()->record->is_complete) {
-                                defer_self = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                bool defer_self = (td->kind == tmpl_kind_t::class_tmpl
+                                   && (m_pending_gt > 0u || kind() != tok_kind_t::colon_colon));
                 type_t* inst = instantiate_class_or_alias(td, targs, tsp, defer_self);
                 // Follow optional `::NestedType` chain after template-id (never across a pending split `>>`!).
                 while (m_pending_gt == 0u && match(tok_kind_t::colon_colon)) {
@@ -2653,6 +2625,17 @@ void parser_t::parse_top_level_decl(std::vector<decl_t*>& out) {
                 reg->fn.lazy_env       = lenv;
                 reg->cxx_flags        &= ~df_is_defined;
             } else {
+                if (cpp_mode() && reg->type != nullptr && reg->type->is_func()) {
+                    type_t* rt = reg->type->fn.ret;
+                    if (rt != nullptr && !rt->is_reference() && rt->is_record() && rt->record != nullptr)
+                        m_sema.ensure_record_complete(rt->record, reg->span);
+                    for (decl_t* pd : pdecls) {
+                        if (pd != nullptr && pd->type != nullptr && !pd->type->is_reference()
+                            && pd->type->is_record() && pd->type->record != nullptr) {
+                            m_sema.ensure_record_complete(pd->type->record, pd->span);
+                        }
+                    }
+                }
                 stmt_t* fbody = parse_compound_stmt(false);
                 m_sema.tu().set_fn_body(reg, fbody);
                 type_t* reg_fn_ty = m_sema.tu().fn_type(reg);
@@ -4200,7 +4183,8 @@ expr_t* parser_t::parse_offsetof_expr() {
             sym_id_t fname = cur().sym;
             advance();
             if (cur_ty != nullptr && cur_ty->is_record()) {
-                field_lookup_t lk = m_sema.types().lookup_field(cur_ty->record, fname);
+                record_decl_t* orec = m_sema.ensure_record_complete(cur_ty->record, span_t{start_off, cur().offset});
+                field_lookup_t lk   = m_sema.types().lookup_field(orec, fname);
                 if (lk.found()) {
                     total_off += lk.byte_offset;
                     cur_ty     = lk.field->type;

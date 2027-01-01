@@ -355,6 +355,7 @@ struct daemon_state_t {
     xf::ir::odr_cache_t                                                      odr_cache;
     xf::shared_pp_cache_t                                                    pp_cache;
     shared_sema_cache_t                                                      sema_cache;
+    xf::shared_tmpl_eval_cache_t                                             eval_cache;
     std::mutex                                                               img_mu;
     std::unordered_map<std::string, std::shared_ptr<xf::token_image_file_t>> images;
 };
@@ -844,9 +845,11 @@ int run_compile(const std::vector<std::string>& args,
     for (const std::string& id : base_pp_cfg.include_dirs)
         base_cli_digest = xf::hash_u64(base_cli_digest ^ xf::hash_str(id) ^ 0x202u);
 
-    xf::ir::odr_cache_t  local_odr_cache;
-    xf::ir::odr_cache_t& shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
-    xf::shared_pp_cache_t  local_pp_cache;
+    xf::ir::odr_cache_t           local_odr_cache;
+    xf::ir::odr_cache_t&          shared_odr_cache = (daemon_ctx != nullptr) ? daemon_ctx->odr_cache : local_odr_cache;
+    xf::shared_tmpl_eval_cache_t  local_eval_cache;
+    xf::shared_tmpl_eval_cache_t& shared_eval_cache = (daemon_ctx != nullptr) ? daemon_ctx->eval_cache : local_eval_cache;
+    xf::shared_pp_cache_t         local_pp_cache;
     local_pp_cache.enable_disk_cache       = (src_jobs.size() > 1u);
     const bool has_precompiled_replays     = (has_image && img_ptr->replay_count() > 0u
                                               && raw_defines.empty() && base_pp_cfg.undefs.empty()
@@ -857,9 +860,9 @@ int run_compile(const std::vector<std::string>& args,
                                                         ? &local_pp_cache
                                                         : nullptr);
     shared_sema_cache_t    local_sema_cache;
-    // In parallel one-shot batch mode, header parsing takes ~27 ms while building + remapping a
-    // one-shot prefix snapshot costs more wall/CPU than direct parsing; keep snapshots active in
-    // warm daemon mode and serial (-j1) batch mode.
+    // In parallel one-shot batch mode, demand-driven instantiation + cross-TU eval sharing beat
+    // one-shot prefix snapshot build/remap overhead on wall, CPU, and RSS; keep heavy-prefix
+    // snapshots active in warm daemon mode and serial (-j1) batch mode.
     const bool             want_sema_snap = (!no_sema_snapshot && mode != driver_mode_t::preprocess
                                              && has_image
                                              && (daemon_ctx != nullptr || (src_jobs.size() > 1u && jobs == 1u)));
@@ -878,14 +881,21 @@ int run_compile(const std::vector<std::string>& args,
                                                  || !odr_cache_dir.empty()));
 
     std::string odr_shard_path;
-    xf::u64     odr_pub_before = shared_odr_cache.stats().published;
+    std::string eval_shard_path;
+    xf::u64     odr_pub_before   = shared_odr_cache.stats().published;
+    xf::u64     eval_pub_before  = shared_eval_cache.concept_stores.load(std::memory_order_relaxed)
+                                 + shared_eval_cache.var_stores.load(std::memory_order_relaxed);
     if (use_odr_cache && daemon_ctx == nullptr && !odr_cache_dir.empty()) {
         std::error_code ec;
         fs::create_directories(odr_cache_dir, ec);
         odr_shard_path = (fs::path(odr_cache_dir)
                           / ("odr_" + hex_u64(base_cli_digest) + "_" + hex_u64(base_dialect_flags) + ".bin"))
                              .string();
+        eval_shard_path = (fs::path(odr_cache_dir)
+                           / ("sema_" + hex_u64(base_cli_digest) + "_" + hex_u64(base_dialect_flags) + ".bin"))
+                              .string();
         shared_odr_cache.load_file(odr_shard_path);
+        shared_eval_cache.load_file(eval_shard_path);
     }
 
     xf::u32 effective_jobs = 1u;
@@ -968,20 +978,29 @@ int run_compile(const std::vector<std::string>& args,
         shared_chain_counts.reserve(src_jobs.size() * 16u);
         job_chains.resize(src_jobs.size());
         std::unordered_map<std::string, std::size_t> top_disk_counts;
+        std::unordered_map<std::string, std::string> resolve_hdr_cache;
         auto resolve_local_hdr = [&](const fs::path& cur_dir, const std::string& inc_name) -> std::string {
+            std::string rkey = cur_dir.string() + '\0' + inc_name;
+            if (auto rit = resolve_hdr_cache.find(rkey); rit != resolve_hdr_cache.end())
+                return rit->second;
             std::error_code ec;
             fs::path        cand = cur_dir / inc_name;
             if (fs::is_regular_file(cand, ec)) {
-                fs::path can = fs::weakly_canonical(cand, ec);
-                return ec ? cand.string() : can.string();
+                fs::path    can = fs::weakly_canonical(cand, ec);
+                std::string res = ec ? cand.string() : can.string();
+                resolve_hdr_cache.emplace(std::move(rkey), res);
+                return res;
             }
             for (const std::string& d : base_pp_cfg.include_dirs) {
                 cand = fs::path(d) / inc_name;
                 if (fs::is_regular_file(cand, ec)) {
-                    fs::path can = fs::weakly_canonical(cand, ec);
-                    return ec ? cand.string() : can.string();
+                    fs::path    can = fs::weakly_canonical(cand, ec);
+                    std::string res = ec ? cand.string() : can.string();
+                    resolve_hdr_cache.emplace(std::move(rkey), res);
+                    return res;
                 }
             }
+            resolve_hdr_cache.emplace(std::move(rkey), std::string{});
             return {};
         };
         auto scan_leading = [&](auto&& self, const fs::path& fpath, int depth,
@@ -1115,6 +1134,10 @@ int run_compile(const std::vector<std::string>& args,
 
     std::atomic<std::size_t> next_job{0u};
     std::atomic<xf::u32>     active_workers{effective_jobs};
+    const bool               allow_tail_odr_skip = (daemon_ctx == nullptr && odr_shard_path.empty()
+                                                    && src_jobs.size() > 1u);
+    std::atomic<std::size_t> remaining_lower_tus{src_jobs.size()};
+    std::atomic<std::size_t> remaining_cg_tus{src_jobs.size()};
 
     auto compile_one = [&](std::size_t job_i) {
         const src_job_t&   job        = src_jobs[job_i];
@@ -1388,8 +1411,12 @@ int run_compile(const std::vector<std::string>& args,
                 };
                 std::vector<snap_cand_t> cands;
                 cands.reserve(20u);
+                // In one-shot batch mode, only snapshot genuinely heavy shared prefixes (>= 180k tokens,
+                // e.g. `sema.hh`, `parser.hh`, `lower_impl.hh`, `ir.hh`, `native_common.hh`, `type.hh`)
+                // so tiny stdlib-only prefixes never waste snapshot build + remap work.
+                const std::size_t min_snap_toks = (daemon_ctx != nullptr) ? 20000u : 180000u;
                 auto add_cand = [&](std::size_t end_tok, xf::u64 h, xf::u64 tag, xf::u64 chain_h, bool is_shared) {
-                    if (end_tok < 20000u || end_tok >= toks.size() || h == 0u)
+                    if (end_tok < min_snap_toks || end_tok >= toks.size() || h == 0u)
                         return;
                     for (const auto& c : cands) {
                         if (c.end_tok == end_tok)
@@ -1405,9 +1432,7 @@ int run_compile(const std::vector<std::string>& args,
                 if (daemon_ctx != nullptr)
                     add_cand(pp_all_inc_end, pp_all_inc_hash, 0xA11u, 0u, true);
                 // Add nested leading `#include` boundaries deepest-first so we always mount the longest shared prefix.
-                // In parallel one-shot batch mode, require >= 3 sharing TUs so a snapshot amortizes
-                // its build + peer wait cost across >= 2 hits; in serial/daemon mode >= 2 (or any).
-                const std::size_t snap_min_cnt = (effective_jobs > 1u) ? 3u : 2u;
+                const std::size_t snap_min_cnt = 2u;
                 for (std::size_t ri = pp_prefix_cands.size(); ri > 0u; --ri) {
                     const auto& pc = pp_prefix_cands[ri - 1u];
                     bool        sh = (daemon_ctx != nullptr);
@@ -1550,6 +1575,8 @@ int run_compile(const std::vector<std::string>& args,
                             tu_lookup_digest,
                             base_dialect_flags,
                         });
+                        sema.set_shared_eval_cache(&shared_eval_cache, tu_lookup_digest, base_dialect_flags,
+                                                   mode == driver_mode_t::syntax_only);
                     }
                     xf::parser_t parser(suff_toks, sema);
                     parser.parse_translation_unit(true);
@@ -1590,6 +1617,8 @@ int run_compile(const std::vector<std::string>& args,
                         tu_lookup_digest,
                         base_dialect_flags,
                     });
+                    sema.set_shared_eval_cache(&shared_eval_cache, tu_lookup_digest, base_dialect_flags,
+                                               mode == driver_mode_t::syntax_only);
                 }
                 xf::parser_t parser(toks, sema);
                 parser.parse_translation_unit(true);
@@ -1631,6 +1660,8 @@ int run_compile(const std::vector<std::string>& args,
                 lopts.odr_cache         = &shared_odr_cache;
                 lopts.odr_lookup_digest = tu_lookup_digest;
                 lopts.odr_dialect_flags = base_dialect_flags;
+                if (allow_tail_odr_skip)
+                    lopts.odr_readers_remaining = &remaining_lower_tus;
             }
             mod = xf::ir::lower_tu(tu, *active_interner, tu_diag, lopts);
             if (tu_diag.has_errors()) {
@@ -1745,8 +1776,11 @@ int run_compile(const std::vector<std::string>& args,
         nopts.debug_info = emit_debug_info;
         nopts.threads    = (daemon_ctx != nullptr && effective_jobs > 1u) ? 1u : 0u;
         nopts.emit_asm   = (mode == driver_mode_t::compile_asm);
-        if (tu_odr_ok)
+        if (tu_odr_ok) {
             nopts.odr_cache = &shared_odr_cache;
+            if (allow_tail_odr_skip)
+                nopts.odr_readers_remaining = &remaining_cg_tus;
+        }
 
         xf::backend::native_result_t nres = xf::backend::compile_native(mod, nopts);
         pt.stop(back_wall_ns, back_user_ns, self_rusage_who);
@@ -1924,6 +1958,11 @@ int run_compile(const std::vector<std::string>& args,
 
     if (!odr_shard_path.empty() && shared_odr_cache.stats().published > odr_pub_before)
         shared_odr_cache.save_file(odr_shard_path);
+    if (!eval_shard_path.empty()
+        && (shared_eval_cache.concept_stores.load(std::memory_order_relaxed)
+            + shared_eval_cache.var_stores.load(std::memory_order_relaxed)) > eval_pub_before) {
+        shared_eval_cache.save_file(eval_shard_path);
+    }
 
     for (std::size_t i = 0u; i < src_jobs.size(); ++i) {
         if (!outcomes[i].link_obj.empty())
@@ -1956,7 +1995,10 @@ int run_compile(const std::vector<std::string>& args,
               << " odr_published=" << ost.published
               << " odr_cg_entries=" << ost.cg_entries
               << " odr_cg_hits=" << ost.cg_hits
-              << " odr_cg_misses=" << ost.cg_misses << '\n';
+              << " odr_cg_misses=" << ost.cg_misses
+              << " sema_concept_hits=" << shared_eval_cache.concept_hits.load(std::memory_order_relaxed)
+              << " sema_var_hits=" << shared_eval_cache.var_hits.load(std::memory_order_relaxed)
+              << " sema_odr_hits=" << shared_eval_cache.sema_odr_hits.load(std::memory_order_relaxed) << '\n';
     }
 
     auto maybe_fast_exit = [&](int rc) -> int {

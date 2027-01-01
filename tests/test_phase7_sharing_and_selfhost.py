@@ -80,10 +80,21 @@ def test_persistent_odr_and_daemon(xf: str, tmp: Path):
     assert st1.get("odr_published", 0) > 0, f"expected published ODR entries, got {st1}"
     shards = list(cache_dir.glob("odr_*.bin"))
     assert len(shards) == 1, f"expected 1 ODR shard file, got {shards}"
+    sema_shards = list(cache_dir.glob("sema_*.bin"))
+    assert len(sema_shards) == 1, f"expected 1 persisted Sema shard file, got {sema_shards}"
 
     r2 = run([xf, "-c", "-O2", "-std=c++23", f"--odr-cache-dir={cache_dir}", "--odr-stats", str(tu2), "-o", str(o2_disk)])
     st2 = parse_odr_stats(r2.stdout)
     assert st2.get("odr_ir_hits", 0) > 0, f"expected persistent ODR IR hits on TU 2, got {st2}"
+    sst2 = parse_stats(r2.stdout, "sema_")
+    assert sst2.get("sema_concept_hits", 0) > 0, f"expected persistent Sema concept hits on TU 2, got {sst2}"
+
+    # Multi-TU -fsyntax-only cross-TU concept & ODR body skipping via shared_tmpl_eval_cache_t.
+    rsyn = run([xf, "-fsyntax-only", "-std=c++23", "-j1", "--no-sema-snapshot", "--odr-stats", str(tu1), str(tu2)])
+    ssyn = parse_stats(rsyn.stdout, "sema_")
+    assert ssyn.get("sema_concept_hits", 0) > 0, f"expected syntax-only Sema concept hits, got {ssyn}"
+    if st2.get("odr_sema_skips", 0) > 0:
+        assert ssyn.get("sema_odr_hits", 0) > 0, f"expected syntax-only cross-TU Sema ODR hits, got {ssyn}"
 
     run([xf, "-c", "-O2", "-std=c++23", "--no-odr-cache", str(tu2), "-o", str(o2_nocache)])
     assert o2_disk.read_bytes() == o2_nocache.read_bytes(), "persistent ODR .o differs from uncached .o"

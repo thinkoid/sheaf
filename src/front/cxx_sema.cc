@@ -1402,11 +1402,25 @@ template_decl_t* sema_t::lookup_template_in_record(record_decl_t* rec, sym_id_t 
     }
 
     if (!rec->is_complete) {
-        if (auto it = m_live_member_tmpls.find(rec); it != m_live_member_tmpls.end()) {
-            for (template_decl_t* mt : it->second) {
-                if (mt != nullptr && !mt->is_ctor && mt->name == name)
-                    return mt;
+        if (!m_live_member_tmpls.empty()) {
+            if (auto it = m_live_member_tmpls.find(rec); it != m_live_member_tmpls.end()) {
+                for (template_decl_t* mt : it->second) {
+                    if (mt != nullptr && !mt->is_ctor && mt->name == name)
+                        return mt;
+                }
             }
+        }
+    } else {
+        u64 bh   = hash_u64(static_cast<u64>(name));
+        u64 bits = (u64{1} << (bh & 63u)) | (u64{1} << ((bh >> 6) & 63u));
+        if ((rec->member_bloom & bits) != bits) {
+#ifdef XF_VERIFY_MEMO
+            for (u32 i = 0; i < rec->member_template_count; ++i) {
+                assert((rec->member_templates[i]->is_ctor || rec->member_templates[i]->name != name)
+                       && "XF_VERIFY_MEMO: member_bloom false negative on member template");
+            }
+#endif
+            return nullptr;
         }
     }
 
@@ -2151,28 +2165,260 @@ void copy_to_shared_args(shared_tmpl_arg_t* dst, std::span<const template_arg_t>
 
 constexpr std::size_t k_shared_shard_slots = 256u;
 
+inline void mix_eval_h(u64& h1, u64& h2, u64 v) noexcept {
+    h1 = hash_u64(h1 ^ v);
+    h2 = hash_u64((h2 * 0x9e3779b97f4a7c15ULL) ^ (v + 0x517cc1b727220a95ULL));
+}
+
+inline void mix_eval_str(u64& h1, u64& h2, std::string_view sv) noexcept {
+    u64 sh = hash_str(sv);
+    mix_eval_h(h1, h2, sh ^ (static_cast<u64>(sv.size()) << 48));
+}
+
+bool mix_ns_chain(const ns_decl_t* ns, const interner_t& in, u64& h1, u64& h2, u32 depth = 0u) noexcept {
+    if (ns == nullptr)
+        return true;
+    if (depth >= 12u || ns->is_anonymous)
+        return false;
+    if (ns->parent != nullptr && !mix_ns_chain(ns->parent, in, h1, h2, depth + 1u))
+        return false;
+    if (ns->name != sym_invalid)
+        mix_eval_str(h1, h2, in.view(ns->name));
+    return true;
+}
+
+bool mix_canonical_type(const type_t* ty, const type_system_t& ts, const interner_t& in,
+                        u64& h1, u64& h2, u32 depth = 0u) noexcept;
+
+bool mix_canonical_arg(const template_arg_t& a, const type_system_t& ts, const interner_t& in,
+                       u64& h1, u64& h2, u32 depth) noexcept {
+    if (depth >= 8u)
+        return false;
+    mix_eval_h(h1, h2, static_cast<u64>(a.kind) + 0x100u);
+    switch (a.kind) {
+    case tmpl_arg_kind_t::type_arg:
+        return mix_canonical_type(a.type, ts, in, h1, h2, depth + 1u);
+    case tmpl_arg_kind_t::value_arg:
+        if (a.ref_decl != nullptr)
+            return false;
+        if (a.type != nullptr && !mix_canonical_type(a.type, ts, in, h1, h2, depth + 1u))
+            return false;
+        mix_eval_h(h1, h2, static_cast<u64>(a.ival));
+        mix_eval_h(h1, h2, a.is_unsigned ? 1u : 0u);
+        return true;
+    case tmpl_arg_kind_t::pack_arg:
+        if (a.pack_count > 6u)
+            return false;
+        mix_eval_h(h1, h2, a.pack_count + 0x300u);
+        for (u32 i = 0u; i < a.pack_count; ++i) {
+            if (!mix_canonical_arg(a.pack_items[i], ts, in, h1, h2, depth + 1u))
+                return false;
+        }
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool mix_canonical_type(const type_t* ty, const type_system_t& ts, const interner_t& in,
+                        u64& h1, u64& h2, u32 depth) noexcept {
+    if (ty == nullptr || depth >= 8u || ty->is_error() || ty->is_auto())
+        return false;
+    u8 top_q = ty->quals;
+    ty       = ts.resolve_type_unqual(ty);
+    mix_eval_h(h1, h2, (static_cast<u64>(ty->kind) << 24)
+                           | (static_cast<u64>(top_q) << 16)
+                           | static_cast<u64>(ty->flags & ~tyf_frozen));
+    if (ty->is_pointer() || ty->is_reference())
+        return mix_canonical_type(ty->pointee, ts, in, h1, h2, depth + 1u);
+    if (ty->is_array()) {
+        if ((ty->flags & tyf_vla) != 0u)
+            return false;
+        mix_eval_h(h1, h2, ty->arr.count);
+        return mix_canonical_type(ty->arr.elem, ts, in, h1, h2, depth + 1u);
+    }
+    if (ty->is_func()) {
+        if (!mix_canonical_type(ty->fn.ret, ts, in, h1, h2, depth + 1u))
+            return false;
+        mix_eval_h(h1, h2, ty->fn.param_count);
+        for (u32 i = 0u; i < ty->fn.param_count; ++i) {
+            if (!mix_canonical_type(ty->fn.params[i], ts, in, h1, h2, depth + 1u))
+                return false;
+        }
+        return true;
+    }
+    if (ty->is_member_ptr()) {
+        if (ty->mptr.cls == nullptr)
+            return false;
+        if (!mix_canonical_type(ty->mptr.cls->self_type, ts, in, h1, h2, depth + 1u))
+            return false;
+        return mix_canonical_type(ty->mptr.member, ts, in, h1, h2, depth + 1u);
+    }
+    if (ty->is_enum()) {
+        const enum_decl_t* e = ty->enm;
+        if (e == nullptr || !e->is_complete || e->name == sym_invalid || e->parent_rec != nullptr)
+            return false;
+        if (!mix_ns_chain(e->parent_ns, in, h1, h2))
+            return false;
+        mix_eval_str(h1, h2, in.view(e->name));
+        mix_eval_h(h1, h2, (e->is_scoped ? 1u : 0u) | (static_cast<u64>(e->item_count) << 8));
+        if (e->underlying != nullptr && !mix_canonical_type(e->underlying, ts, in, h1, h2, depth + 1u))
+            return false;
+        return true;
+    }
+    if (ty->is_record()) {
+        const record_decl_t* r = ty->record;
+        if (r == nullptr || !r->is_complete || r->is_lambda || r->parent_func != nullptr
+            || r->name == sym_invalid || r->anon_id != 0u) {
+            return false;
+        }
+        if (r->parent_rec != nullptr) {
+            if (!mix_canonical_type(r->parent_rec->self_type, ts, in, h1, h2, depth + 1u))
+                return false;
+        } else if (!mix_ns_chain(r->parent_ns, in, h1, h2)) {
+            return false;
+        }
+        mix_eval_str(h1, h2, in.view(r->name));
+        u64 rtraits = (r->is_union ? 1ULL : 0ULL)
+                    | (r->is_polymorphic ? 2ULL : 0ULL)
+                    | (r->is_abstract ? 4ULL : 0ULL)
+                    | (r->is_empty ? 8ULL : 0ULL)
+                    | (r->is_final ? 16ULL : 0ULL)
+                    | (r->is_trivially_copyable ? 32ULL : 0ULL)
+                    | (r->is_trivially_destructible ? 64ULL : 0ULL)
+                    | (r->is_trivial ? 128ULL : 0ULL)
+                    | (r->is_standard_layout ? 256ULL : 0ULL)
+                    | (r->is_aggregate ? 512ULL : 0ULL)
+                    | (r->has_user_ctor ? 1024ULL : 0ULL)
+                    | (r->has_user_dtor ? 2048ULL : 0ULL)
+                    | (static_cast<u64>(r->field_count) << 16)
+                    | (static_cast<u64>(r->method_count) << 32)
+                    | (static_cast<u64>(r->base_count) << 48);
+        mix_eval_h(h1, h2, r->size ^ (static_cast<u64>(r->align) << 32));
+        mix_eval_h(h1, h2, rtraits);
+        if (r->tmpl_info != nullptr) {
+            mix_eval_h(h1, h2, r->tmpl_info->arg_count + 0x700u);
+            for (u32 i = 0u; i < r->tmpl_info->arg_count; ++i) {
+                if (!mix_canonical_arg(r->tmpl_info->args[i], ts, in, h1, h2, depth + 1u))
+                    return false;
+            }
+        }
+        return true;
+    }
+    return true;
+}
+
+bool is_std_ns_chain(const ns_decl_t* ns, sym_id_t s_std) noexcept {
+    for (; ns != nullptr; ns = ns->parent) {
+        if (ns->name == s_std)
+            return true;
+    }
+    return false;
+}
+
+bool build_canonical_eval_key(const sema_t&                   sema,
+                              const type_system_t&            ts,
+                              const interner_t&               in,
+                              const template_decl_t*          tmpl,
+                              std::span<const template_arg_t> args,
+                              u64                             lookup_digest,
+                              u64                             dialect_flags,
+                              u64&                            out_h1,
+                              u64&                            out_h2) noexcept {
+    if (tmpl == nullptr || tmpl->parent_rec != nullptr || tmpl->name == sym_invalid
+        || tmpl->tok_base == nullptr || tmpl->decl_tok_end <= tmpl->decl_tok_start
+        || args.empty() || args.size() > 4u) {
+        return false;
+    }
+    // Restrict to templates declared in `namespace std` (closed against user ADL / ODR drift)
+    // and without TU-local specializations on variable templates.
+    if (!is_std_ns_chain(tmpl->parent_ns, sema.parser_syms().s_std))
+        return false;
+    if (tmpl->kind == tmpl_kind_t::var_tmpl
+        && (tmpl->specs != nullptr || sema.tmpl_local_specs(tmpl) != nullptr)) {
+        return false;
+    }
+
+    u64               h1 = 0x243f6a8885a308d3ULL ^ lookup_digest;
+    u64               h2 = 0x13198a2e03707344ULL ^ dialect_flags;
+
+    u64 def_h = tmpl->odr_def_hash;
+    if (def_h == 0u) {
+        def_h = hash_token_spellings(0x6a09e667f3bcc908ULL,
+                                     std::span<const token_t>(tmpl->tok_base + tmpl->decl_tok_start,
+                                                              tmpl->decl_tok_end - tmpl->decl_tok_start),
+                                     in);
+        if (def_h == 0u)
+            def_h = 1u;
+        if (!tmpl->is_frozen)
+            tmpl->odr_def_hash = def_h;
+    }
+    mix_eval_h(h1, h2, def_h ^ (static_cast<u64>(tmpl->kind) << 56));
+    if (!mix_ns_chain(tmpl->parent_ns, in, h1, h2))
+        return false;
+    mix_eval_str(h1, h2, in.view(tmpl->name));
+    mix_eval_h(h1, h2, static_cast<u64>(args.size()) ^ 0x428a2f98d728ae22ULL);
+
+    for (const template_arg_t& a : args) {
+        if (!mix_canonical_arg(a, ts, in, h1, h2, 0u))
+            return false;
+    }
+    if (h1 == 0u)
+        h1 = 1u;
+    out_h1 = h1;
+    out_h2 = h2;
+    return true;
+}
+
+type_t* builtin_type_from_kind(type_system_t& ts, type_kind_t k, u8 quals) {
+    type_t* base = nullptr;
+    switch (k) {
+    case type_kind_t::bool_ty:   base = ts.bool_ty();   break;
+    case type_kind_t::char_ty:   base = ts.char_ty();   break;
+    case type_kind_t::schar_ty:  base = ts.schar_ty();  break;
+    case type_kind_t::uchar_ty:  base = ts.uchar_ty();  break;
+    case type_kind_t::short_ty:  base = ts.short_ty();  break;
+    case type_kind_t::ushort_ty: base = ts.ushort_ty(); break;
+    case type_kind_t::int_ty:    base = ts.int_ty();    break;
+    case type_kind_t::uint_ty:   base = ts.uint_ty();   break;
+    case type_kind_t::long_ty:   base = ts.long_ty();   break;
+    case type_kind_t::ulong_ty:  base = ts.ulong_ty();  break;
+    case type_kind_t::llong_ty:  base = ts.llong_ty();  break;
+    case type_kind_t::ullong_ty: base = ts.ullong_ty(); break;
+    default:                     return nullptr;
+    }
+    return quals != qual_none ? ts.qual_of(base, quals) : base;
+}
+
 } // namespace
 
 bool sema_t::lookup_shared_concept_cache(const template_decl_t*          concept_d,
                                          std::span<const template_arg_t> args,
                                          bool&                           out_sat) const {
-    if (m_mounted_snap == nullptr || concept_d == nullptr || !concept_d->is_frozen
-        || m_frozen_spec_count != 0u || m_frozen_def_count != 0u || m_tu.types.has_frozen_rec_defs()
-        || !are_args_pure_frozen(args)) {
-        return false;
+    if (m_mounted_snap != nullptr && concept_d != nullptr && concept_d->is_frozen
+        && m_frozen_spec_count == 0u && m_frozen_def_count == 0u && !m_tu.types.has_frozen_rec_defs()
+        && are_args_pure_frozen(args)) {
+        u64         key   = hash_template_args(concept_d, args);
+        std::size_t sh_i  = static_cast<std::size_t>(key >> 16u) & (shared_tmpl_cache_t::num_shards - 1u);
+        std::size_t slot  = static_cast<std::size_t>(key) & (k_shared_shard_slots - 1u);
+        auto&       shard = m_mounted_snap->shared_tmpl_cache.shards[sh_i];
+        std::lock_guard<std::mutex> lk(shard.mu);
+        if (!shard.concepts.empty()) {
+            const shared_concept_entry_t& e = shard.concepts[slot];
+            if (e.key == key && e.concept_d == concept_d && shared_args_equal(m_tu.types, e.args, e.argc, args)) {
+                out_sat = e.satisfied;
+                m_mounted_snap->shared_tmpl_cache.concept_hits.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
     }
-    u64         key   = hash_template_args(concept_d, args);
-    std::size_t sh_i  = static_cast<std::size_t>(key >> 16u) & (shared_tmpl_cache_t::num_shards - 1u);
-    std::size_t slot  = static_cast<std::size_t>(key) & (k_shared_shard_slots - 1u);
-    auto&       shard = m_mounted_snap->shared_tmpl_cache.shards[sh_i];
-    std::lock_guard<std::mutex> lk(shard.mu);
-    if (shard.concepts.empty())
-        return false;
-    const shared_concept_entry_t& e = shard.concepts[slot];
-    if (e.key == key && e.concept_d == concept_d && shared_args_equal(m_tu.types, e.args, e.argc, args)) {
-        out_sat = e.satisfied;
-        m_mounted_snap->shared_tmpl_cache.concept_hits.fetch_add(1u, std::memory_order_relaxed);
-        return true;
+    if (m_shared_eval_cache != nullptr) {
+        u64 h1 = 0u;
+        u64 h2 = 0u;
+        if (build_canonical_eval_key(*this, m_tu.types, m_interner, concept_d, args,
+                                     m_eval_lookup_digest, m_eval_dialect_flags, h1, h2)) {
+            return m_shared_eval_cache->lookup_concept(h1, h2, out_sat);
+        }
     }
     return false;
 }
@@ -2180,24 +2426,80 @@ bool sema_t::lookup_shared_concept_cache(const template_decl_t*          concept
 void sema_t::store_shared_concept_cache(const template_decl_t*          concept_d,
                                         std::span<const template_arg_t> args,
                                         bool                            sat) const {
-    if (m_mounted_snap == nullptr || concept_d == nullptr || !concept_d->is_frozen
-        || m_frozen_spec_count != 0u || m_frozen_def_count != 0u || m_tu.types.has_frozen_rec_defs()
-        || !are_args_pure_frozen(args)) {
+    if (m_mounted_snap != nullptr && concept_d != nullptr && concept_d->is_frozen
+        && m_frozen_spec_count == 0u && m_frozen_def_count == 0u && !m_tu.types.has_frozen_rec_defs()
+        && are_args_pure_frozen(args)) {
+        u64         key   = hash_template_args(concept_d, args);
+        std::size_t sh_i  = static_cast<std::size_t>(key >> 16u) & (shared_tmpl_cache_t::num_shards - 1u);
+        std::size_t slot  = static_cast<std::size_t>(key) & (k_shared_shard_slots - 1u);
+        auto&       shard = m_mounted_snap->shared_tmpl_cache.shards[sh_i];
+        std::lock_guard<std::mutex> lk(shard.mu);
+        if (shard.concepts.empty())
+            shard.concepts.resize(k_shared_shard_slots);
+        shared_concept_entry_t& e = shard.concepts[slot];
+        e.key                     = key;
+        e.concept_d               = concept_d;
+        e.argc                    = static_cast<u8>(args.size());
+        e.satisfied               = sat;
+        copy_to_shared_args(e.args, args);
+    }
+    if (m_shared_eval_cache != nullptr) {
+        u64 h1 = 0u;
+        u64 h2 = 0u;
+        if (build_canonical_eval_key(*this, m_tu.types, m_interner, concept_d, args,
+                                     m_eval_lookup_digest, m_eval_dialect_flags, h1, h2)) {
+            m_shared_eval_cache->store_concept(h1, h2, sat);
+        }
+    }
+}
+
+bool sema_t::lookup_shared_var_cache(const template_decl_t*          tmpl,
+                                     std::span<const template_arg_t> args,
+                                     type_t*&                        out_ty,
+                                     i64&                            out_ival,
+                                     bool&                           out_unsigned) const {
+    if (m_shared_eval_cache == nullptr)
+        return false;
+    u64 h1 = 0u;
+    u64 h2 = 0u;
+    if (!build_canonical_eval_key(*this, m_tu.types, m_interner, tmpl, args,
+                                  m_eval_lookup_digest, m_eval_dialect_flags, h1, h2)) {
+        return false;
+    }
+    shared_tmpl_eval_cache_t::var_val_t vv{};
+    if (!m_shared_eval_cache->lookup_var(h1, h2, vv))
+        return false;
+    type_t* ty = builtin_type_from_kind(m_tu.types, vv.type_kind, vv.quals);
+    if (ty == nullptr)
+        return false;
+    out_ty       = ty;
+    out_ival     = vv.ival;
+    out_unsigned = vv.is_unsigned;
+    return true;
+}
+
+void sema_t::store_shared_var_cache(const template_decl_t*          tmpl,
+                                    std::span<const template_arg_t> args,
+                                    type_t*                         ty,
+                                    i64                             ival,
+                                    bool                            is_unsigned) const {
+    if (m_shared_eval_cache == nullptr || ty == nullptr)
+        return;
+    type_kind_t tk = ty->kind;
+    if (tk < type_kind_t::bool_ty || tk > type_kind_t::ullong_ty)
+        return;
+    u64 h1 = 0u;
+    u64 h2 = 0u;
+    if (!build_canonical_eval_key(*this, m_tu.types, m_interner, tmpl, args,
+                                  m_eval_lookup_digest, m_eval_dialect_flags, h1, h2)) {
         return;
     }
-    u64         key   = hash_template_args(concept_d, args);
-    std::size_t sh_i  = static_cast<std::size_t>(key >> 16u) & (shared_tmpl_cache_t::num_shards - 1u);
-    std::size_t slot  = static_cast<std::size_t>(key) & (k_shared_shard_slots - 1u);
-    auto&       shard = m_mounted_snap->shared_tmpl_cache.shards[sh_i];
-    std::lock_guard<std::mutex> lk(shard.mu);
-    if (shard.concepts.empty())
-        shard.concepts.resize(k_shared_shard_slots);
-    shared_concept_entry_t& e = shard.concepts[slot];
-    e.key                     = key;
-    e.concept_d               = concept_d;
-    e.argc                    = static_cast<u8>(args.size());
-    e.satisfied               = sat;
-    copy_to_shared_args(e.args, args);
+    shared_tmpl_eval_cache_t::var_val_t vv{};
+    vv.ival        = ival;
+    vv.type_kind   = tk;
+    vv.quals       = ty->quals;
+    vv.is_unsigned = is_unsigned;
+    m_shared_eval_cache->store_var(h1, h2, vv);
 }
 
 bool sema_t::lookup_shared_alias_cache(const template_decl_t*          tmpl,
@@ -4150,8 +4452,10 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
     (void)d;
     return false;
 #else
-    if (m_odr_probe.contains == nullptr
-        || (m_odr_probe.is_empty != nullptr && m_odr_probe.is_empty(m_odr_probe.ctx))
+    const bool has_ir_probe   = (m_odr_probe.contains != nullptr
+                                 && (m_odr_probe.is_empty == nullptr || !m_odr_probe.is_empty(m_odr_probe.ctx)));
+    const bool has_sema_probe = (m_allow_sema_odr_skip && m_shared_eval_cache != nullptr);
+    if ((!has_ir_probe && !has_sema_probe)
         || d == nullptr || d->kind != decl_kind_t::func_decl
         || m_tu.fn_body(d) != nullptr || d->is_deleted() || d->is_defaulted()
         || d->is_virtual() || (m_tu.fn_cxx_flags(d) & (df_consteval | df_odr_cached)) != 0
@@ -4181,26 +4485,40 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
     if (def_hash == 0u)
         return false;
 
-    bool hit = false;
+    auto probe_sym = [&](std::string_view sym) -> bool {
+        if (has_ir_probe
+            && m_odr_probe.contains(m_odr_probe.ctx, def_hash, sym,
+                                    m_odr_probe.lookup_digest, m_odr_probe.dialect_flags)) {
+            return true;
+        }
+        if (has_sema_probe) {
+            u64 sh = hash_str(sym);
+            u64 h1 = hash_u64(def_hash ^ sh ^ m_eval_lookup_digest);
+            u64 h2 = hash_u64((sh * 0x9e3779b97f4a7c15ULL) ^ m_eval_dialect_flags ^ (def_hash >> 7u));
+            if (h1 == 0u)
+                h1 = 1u;
+            if (m_shared_eval_cache->contains_sema_odr(h1, h2))
+                return true;
+        }
+        return false;
+    };
+
+    bool hit        = false;
     bool unify_base = d->parent_rec != nullptr && !d->parent_rec->has_virtual_bases
                    && (m_tu.fn_cxx_flags(d) & df_explicit_inst) == 0;
     if (d->is_ctor()) {
         std::string s2 = mangle_ctor(d, ctor_kind_t::base, m_interner);
-        hit            = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s2,
-                                              m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+        hit            = probe_sym(s2);
         if (hit && !unify_base) {
             std::string s1 = mangle_ctor(d, ctor_kind_t::complete, m_interner);
-            hit            = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s1,
-                                                  m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+            hit            = probe_sym(s1);
         }
     } else if (d->is_dtor()) {
         std::string s2 = mangle_dtor(d, dtor_kind_t::base, m_interner);
-        hit            = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s2,
-                                              m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+        hit            = probe_sym(s2);
         if (hit && !unify_base) {
             std::string s1 = mangle_dtor(d, dtor_kind_t::complete, m_interner);
-            hit            = m_odr_probe.contains(m_odr_probe.ctx, def_hash, s1,
-                                                  m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+            hit            = probe_sym(s1);
         }
     } else {
         std::string      ms_buf;
@@ -4215,8 +4533,7 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
             sym             = m_tu.sema_arena.copy_string(ms);
             d->mangled_name = sym.data();
         }
-        hit = m_odr_probe.contains(m_odr_probe.ctx, def_hash, sym,
-                                   m_odr_probe.lookup_digest, m_odr_probe.dialect_flags);
+        hit = probe_sym(sym);
     }
 
     if (!hit)
@@ -4227,6 +4544,60 @@ bool sema_t::try_odr_skip_func(decl_t* d) {
         m_odr_probe.on_skip(m_odr_probe.ctx);
 
     return true;
+#endif
+}
+
+void sema_t::publish_sema_odr_verified(decl_t* d) {
+#ifdef XF_VERIFY_MEMO
+    (void)d;
+#else
+    if (!m_allow_sema_odr_skip || m_shared_eval_cache == nullptr || d == nullptr
+        || d->kind != decl_kind_t::func_decl || m_diag.has_errors()
+        || m_speculating || m_in_unevaluated || d->is_deleted() || d->is_defaulted()
+        || d->is_virtual() || (m_tu.fn_cxx_flags(d) & (df_consteval | df_odr_cached)) != 0) {
+        return;
+    }
+    if ((d->storage & sc_static) != 0 && !d->is_method())
+        return;
+    if (d->type == nullptr || !d->type->is_func()
+        || (d->type->fn.ret != nullptr && d->type->fn.ret->contains_auto())) {
+        return;
+    }
+    u64 def_hash = hash_odr_decl_def(d, m_interner);
+    if (def_hash == 0u)
+        return;
+
+    auto pub_sym = [&](std::string_view sym) {
+        u64 sh = hash_str(sym);
+        u64 h1 = hash_u64(def_hash ^ sh ^ m_eval_lookup_digest);
+        u64 h2 = hash_u64((sh * 0x9e3779b97f4a7c15ULL) ^ m_eval_dialect_flags ^ (def_hash >> 7u));
+        if (h1 == 0u)
+            h1 = 1u;
+        m_shared_eval_cache->publish_sema_odr(h1, h2);
+    };
+    if (d->is_ctor()) {
+        pub_sym(mangle_ctor(d, ctor_kind_t::base, m_interner));
+        if (d->parent_rec != nullptr && d->parent_rec->has_virtual_bases)
+            pub_sym(mangle_ctor(d, ctor_kind_t::complete, m_interner));
+    } else if (d->is_dtor()) {
+        pub_sym(mangle_dtor(d, dtor_kind_t::base, m_interner));
+        if (d->parent_rec != nullptr && d->parent_rec->has_virtual_bases)
+            pub_sym(mangle_dtor(d, dtor_kind_t::complete, m_interner));
+    } else {
+        std::string      ms_buf;
+        std::string_view sym;
+        if (d->mangled_name != nullptr) {
+            sym = d->mangled_name;
+        } else if ((d->flags & decl_flag_frozen) != 0 || m_tu.has_snapshot) {
+            ms_buf = mangle_decl(d, m_interner);
+            sym    = ms_buf;
+        } else {
+            std::string ms  = mangle_decl(d, m_interner);
+            sym             = m_tu.sema_arena.copy_string(ms);
+            d->mangled_name = sym.data();
+        }
+        pub_sym(sym);
+    }
 #endif
 }
 
