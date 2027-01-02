@@ -32,8 +32,6 @@ x86-64 / System V AMD64) with Itanium C++ ABI and host library interop.
 
 ## Verification
 
-Once Phase 0 scaffolds the build:
-
 ```sh
 meson compile -C build
 meson test -C build --print-errorlogs

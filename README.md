@@ -32,8 +32,7 @@ specification and [TODO](TODO) for the phase-gated build runway.
 
 ## Build and test
 
-Implementation language is ISO C++23 built with Meson and Ninja (scaffolded in
-Phase 0 of [TODO](TODO)):
+Implementation language is ISO C++23 built with Meson and Ninja:
 
 ```sh
 meson setup build
